@@ -1,3 +1,4 @@
+use crate::bvh::Bvh;
 use crate::rng::Rng;
 use crate::vec3::{Color, Point, Vec3};
 
@@ -74,10 +75,35 @@ impl Sphere {
 pub struct Scene {
     pub spheres: Vec<Sphere>,
     pub sky: bool,
+    bvh: Option<Bvh>,
 }
 
 impl Scene {
+    /// Build a scene and its bounding volume hierarchy.
+    pub fn new(spheres: Vec<Sphere>, sky: bool) -> Scene {
+        let bvh = Some(Bvh::build(&spheres));
+        Scene { spheres, sky, bvh }
+    }
+
+    /// Same scene without acceleration (every ray tests every sphere); for benchmarks.
+    pub fn without_bvh(mut self) -> Scene {
+        self.bvh = None;
+        self
+    }
+
+    pub fn bvh(&self) -> Option<&Bvh> {
+        self.bvh.as_ref()
+    }
+
     pub fn hit(&self, ray: &Ray, t_min: f64, t_max: f64) -> Option<Hit> {
+        match &self.bvh {
+            Some(b) => b.hit(&self.spheres, ray, t_min, t_max),
+            None => self.hit_brute_force(ray, t_min, t_max),
+        }
+    }
+
+    /// Test every sphere: O(n) per ray.
+    pub fn hit_brute_force(&self, ray: &Ray, t_min: f64, t_max: f64) -> Option<Hit> {
         let mut closest = t_max;
         let mut best = None;
         for s in &self.spheres {
@@ -230,10 +256,7 @@ mod tests {
     fn scene_returns_closest_hit() {
         let mut far = sphere();
         far.center.z = -10.0;
-        let scene = Scene {
-            spheres: vec![far, sphere()],
-            sky: true,
-        };
+        let scene = Scene::new(vec![far, sphere()], true);
         let r = Ray {
             origin: Vec3::default(),
             dir: Vec3::new(0.0, 0.0, -1.0),

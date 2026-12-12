@@ -2,6 +2,7 @@
 //!
 //!     cargo run --release -- --width 800 --samples 100 --out render.ppm
 
+mod bvh;
 mod rng;
 mod scene;
 mod vec3;
@@ -125,7 +126,48 @@ fn demo_scene(seed: u64) -> Scene {
             fuzz: 0.0,
         },
     });
-    Scene { spheres, sky: true }
+    Scene::new(spheres, true)
+}
+
+/// A stress-test scene: a dense field of `n` small spheres. Without the BVH
+/// every ray would test all of them.
+fn field_scene(n: usize, seed: u64) -> Scene {
+    let mut rng = Rng::new(seed);
+    let mut spheres = vec![Sphere {
+        center: Vec3::new(0.0, -1000.0, 0.0),
+        radius: 1000.0,
+        material: Material::Lambertian {
+            albedo: Color::new(0.5, 0.5, 0.5),
+        },
+    }];
+    let side = (n as f64).sqrt().ceil() as usize;
+    let spacing = 24.0 / side as f64;
+    for k in 0..n {
+        let (a, b) = (k / side, k % side);
+        let x = -12.0 + (a as f64 + 0.5 + 0.3 * (rng.next_f64() - 0.5)) * spacing;
+        let z = -12.0 + (b as f64 + 0.5 + 0.3 * (rng.next_f64() - 0.5)) * spacing;
+        let r = 0.35 * spacing;
+        let material = if rng.next_f64() < 0.8 {
+            let c = Color::new(rng.next_f64(), rng.next_f64(), rng.next_f64());
+            Material::Lambertian { albedo: c.hadamard(c) }
+        } else {
+            Material::Metal {
+                albedo: Color::new(0.8, 0.8, 0.8),
+                fuzz: 0.1,
+            }
+        };
+        spheres.push(Sphere {
+            center: Vec3::new(x, r, z),
+            radius: r,
+            material,
+        });
+    }
+    spheres.push(Sphere {
+        center: Vec3::new(0.0, 1.0, 0.0),
+        radius: 1.0,
+        material: Material::Dielectric { ior: 1.5 },
+    });
+    Scene::new(spheres, true)
 }
 
 struct Args {
@@ -133,6 +175,9 @@ struct Args {
     samples: u32,
     depth: u32,
     out: String,
+    scene: String,
+    spheres: usize,
+    bvh: bool,
 }
 
 fn parse_args() -> Args {
@@ -141,16 +186,26 @@ fn parse_args() -> Args {
         samples: 50,
         depth: 30,
         out: "render.ppm".into(),
+        scene: "demo".into(),
+        spheres: 10_000,
+        bvh: true,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
-    while i + 1 < argv.len() {
-        let val = &argv[i + 1];
+    while i < argv.len() {
+        if argv[i] == "--no-bvh" {
+            a.bvh = false;
+            i += 1;
+            continue;
+        }
+        let val = argv.get(i + 1).unwrap_or_else(|| panic!("{} needs a value", argv[i]));
         match argv[i].as_str() {
             "--width" => a.width = val.parse().expect("width must be a number"),
             "--samples" => a.samples = val.parse().expect("samples must be a number"),
             "--depth" => a.depth = val.parse().expect("depth must be a number"),
             "--out" => a.out = val.clone(),
+            "--scene" => a.scene = val.clone(),
+            "--spheres" => a.spheres = val.parse().expect("spheres must be a number"),
             other => panic!("unknown flag {other}"),
         }
         i += 2;
@@ -203,14 +258,32 @@ fn to_rgb(c: Color) -> [u8; 3] {
 fn main() -> std::io::Result<()> {
     let args = parse_args();
     let (w, h) = (args.width, args.width * 9 / 16);
-    let cam = Camera::new(
-        Vec3::new(13.0, 2.0, 3.0),
-        Vec3::new(0.0, 0.0, 0.0),
-        20.0,
-        w as f64 / h as f64,
-        0.1,
-    );
-    let scene = demo_scene(2026);
+    let t_build = Instant::now();
+    let (scene, cam) = match args.scene.as_str() {
+        "demo" => (
+            demo_scene(2026),
+            Camera::new(Vec3::new(13.0, 2.0, 3.0), Vec3::new(0.0, 0.0, 0.0), 20.0, w as f64 / h as f64, 0.1),
+        ),
+        "field" => (
+            field_scene(args.spheres, 2026),
+            Camera::new(Vec3::new(9.0, 4.0, 9.0), Vec3::new(0.0, 0.5, 0.0), 35.0, w as f64 / h as f64, 0.05),
+        ),
+        other => panic!("unknown scene {other} (use demo or field)"),
+    };
+    let scene = if args.bvh {
+        let b = scene.bvh().expect("bvh");
+        eprintln!(
+            "{} spheres, BVH with {} nodes, depth {} (scene + BVH built in {:.2?})",
+            scene.spheres.len(),
+            b.node_count(),
+            b.depth(),
+            t_build.elapsed()
+        );
+        scene
+    } else {
+        eprintln!("{} spheres, brute-force intersection (no BVH)", scene.spheres.len());
+        scene.without_bvh()
+    };
 
     let t0 = Instant::now();
     let pixels = render(&scene, &cam, w, h, args.samples, args.depth);
