@@ -255,6 +255,236 @@ pub fn scatter(ray: &Ray, hit: &Hit, rng: &mut Rng) -> Scatter {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Camera {
+    pub origin: Point,
+    pub lower_left: Point,
+    pub horizontal: Vec3,
+    pub vertical: Vec3,
+    pub u: Vec3,
+    pub v: Vec3,
+    pub lens_radius: f64,
+}
+
+impl Camera {
+    pub fn new(from: Point, at: Point, vfov_deg: f64, aspect: f64, aperture: f64) -> Camera {
+        let h = (vfov_deg.to_radians() / 2.0).tan();
+        let view_h = 2.0 * h;
+        let view_w = aspect * view_h;
+        let w = (from - at).unit();
+        let u = Vec3::new(0.0, 1.0, 0.0).cross(w).unit();
+        let v = w.cross(u);
+        let focus = (from - at).length();
+        let horizontal = u * view_w * focus;
+        let vertical = v * view_h * focus;
+        Camera {
+            origin: from,
+            lower_left: from - horizontal / 2.0 - vertical / 2.0 - w * focus,
+            horizontal,
+            vertical,
+            u,
+            v,
+            lens_radius: aperture / 2.0,
+        }
+    }
+
+    /// Ray through image coordinates (s, t) in [0,1]². Jittering the origin
+    /// across a lens disk produces depth of field.
+    pub fn ray(&self, s: f64, t: f64, rng: &mut Rng) -> Ray {
+        let rd = rng.in_unit_disk() * self.lens_radius;
+        let offset = self.u * rd.x + self.v * rd.y;
+        Ray {
+            origin: self.origin + offset,
+            dir: self.lower_left + self.horizontal * s + self.vertical * t - self.origin - offset,
+        }
+    }
+}
+
+pub fn demo_scene(seed: u64, accel: AccelMode) -> Scene {
+    let mut rng = Rng::new(seed);
+    let mut spheres = vec![Sphere {
+        center: Vec3::new(0.0, -1000.0, 0.0),
+        radius: 1000.0,
+        material: Material::Lambertian {
+            albedo: Color::new(0.5, 0.5, 0.5),
+        },
+    }];
+    for a in -6..6 {
+        for b in -6..6 {
+            let center = Vec3::new(
+                a as f64 + 0.8 * rng.next_f64(),
+                0.2,
+                b as f64 + 0.8 * rng.next_f64(),
+            );
+            if (center - Vec3::new(4.0, 0.2, 0.0)).length() < 0.9 {
+                continue;
+            }
+            let pick = rng.next_f64();
+            let material = if pick < 0.7 {
+                let c = Color::new(rng.next_f64(), rng.next_f64(), rng.next_f64());
+                Material::Lambertian {
+                    albedo: c.hadamard(c),
+                }
+            } else if pick < 0.85 {
+                Material::Metal {
+                    albedo: Color::new(
+                        rng.range(0.5, 1.0),
+                        rng.range(0.5, 1.0),
+                        rng.range(0.5, 1.0),
+                    ),
+                    fuzz: rng.range(0.0, 0.4),
+                }
+            } else if pick < 0.95 {
+                Material::Dielectric { ior: 1.5 }
+            } else {
+                Material::Emissive {
+                    color: Color::new(4.0, 3.2, 2.0),
+                }
+            };
+            spheres.push(Sphere {
+                center,
+                radius: 0.2,
+                material,
+            });
+        }
+    }
+    spheres.push(Sphere {
+        center: Vec3::new(0.0, 1.0, 0.0),
+        radius: 1.0,
+        material: Material::Dielectric { ior: 1.5 },
+    });
+    spheres.push(Sphere {
+        center: Vec3::new(-4.0, 1.0, 0.0),
+        radius: 1.0,
+        material: Material::Lambertian {
+            albedo: Color::new(0.4, 0.2, 0.1),
+        },
+    });
+    spheres.push(Sphere {
+        center: Vec3::new(4.0, 1.0, 0.0),
+        radius: 1.0,
+        material: Material::Metal {
+            albedo: Color::new(0.7, 0.6, 0.5),
+            fuzz: 0.0,
+        },
+    });
+    Scene::with_accel(spheres, true, accel)
+}
+
+pub fn demo_camera(aspect: f64) -> Camera {
+    Camera::new(
+        Vec3::new(13.0, 2.0, 3.0),
+        Vec3::new(0.0, 0.0, 0.0),
+        20.0,
+        aspect,
+        0.1,
+    )
+}
+
+/// A stress-test scene: a dense field of `n` small spheres. Without the BVH
+/// every ray would test all of them.
+pub fn field_scene(n: usize, seed: u64, accel: AccelMode) -> Scene {
+    let mut rng = Rng::new(seed);
+    let mut spheres = vec![Sphere {
+        center: Vec3::new(0.0, -1000.0, 0.0),
+        radius: 1000.0,
+        material: Material::Lambertian {
+            albedo: Color::new(0.5, 0.5, 0.5),
+        },
+    }];
+    let side = (n as f64).sqrt().ceil() as usize;
+    let spacing = 24.0 / side as f64;
+    for k in 0..n {
+        let (a, b) = (k / side, k % side);
+        let x = -12.0 + (a as f64 + 0.5 + 0.3 * (rng.next_f64() - 0.5)) * spacing;
+        let z = -12.0 + (b as f64 + 0.5 + 0.3 * (rng.next_f64() - 0.5)) * spacing;
+        let r = 0.35 * spacing;
+        let material = if rng.next_f64() < 0.8 {
+            let c = Color::new(rng.next_f64(), rng.next_f64(), rng.next_f64());
+            Material::Lambertian { albedo: c.hadamard(c) }
+        } else {
+            Material::Metal {
+                albedo: Color::new(0.8, 0.8, 0.8),
+                fuzz: 0.1,
+            }
+        };
+        spheres.push(Sphere {
+            center: Vec3::new(x, r, z),
+            radius: r,
+            material,
+        });
+    }
+    spheres.push(Sphere {
+        center: Vec3::new(0.0, 1.0, 0.0),
+        radius: 1.0,
+        material: Material::Dielectric { ior: 1.5 },
+    });
+    Scene::with_accel(spheres, true, accel)
+}
+
+pub fn field_camera(aspect: f64) -> Camera {
+    Camera::new(
+        Vec3::new(9.0, 4.0, 9.0),
+        Vec3::new(0.0, 0.5, 0.0),
+        35.0,
+        aspect,
+        0.05,
+    )
+}
+
+/// Render the image in parallel across CPU threads. Returns the pixel buffer
+/// (linear RGB) and total rays traced (primary + all bounce rays).
+pub fn render_cpu(
+    scene: &Scene,
+    cam: &Camera,
+    w: usize,
+    h: usize,
+    samples: u32,
+    depth: u32,
+    threads: usize,
+) -> (Vec<Color>, u64) {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    let mut pixels = vec![Color::default(); w * h];
+    let next_row = AtomicUsize::new(0);
+    let total_rays = AtomicU64::new(0);
+    let rows: Vec<std::sync::Mutex<&mut [Color]>> =
+        pixels.chunks_mut(w).map(std::sync::Mutex::new).collect();
+
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                let mut local_rays = 0u64;
+                loop {
+                    let j = next_row.fetch_add(1, Ordering::Relaxed);
+                    if j >= h {
+                        break;
+                    }
+                    let mut rng = Rng::new(j as u64 + 1);
+                    let mut row = rows[j].lock().unwrap();
+                    for i in 0..w {
+                        let mut c = Color::default();
+                        for _ in 0..samples {
+                            let u = (i as f64 + rng.next_f64()) / (w.max(2) - 1) as f64;
+                            let v = ((h - 1 - j) as f64 + rng.next_f64()) / (h.max(2) - 1) as f64;
+                            c += scene.trace_counted(
+                                &cam.ray(u, v, &mut rng),
+                                depth,
+                                &mut rng,
+                                &mut local_rays,
+                            );
+                        }
+                        row[i] = c / samples.max(1) as f64;
+                    }
+                }
+                total_rays.fetch_add(local_rays, Ordering::Relaxed);
+            });
+        }
+    });
+    drop(rows);
+    (pixels, total_rays.load(Ordering::Relaxed))
+}
+
 /// Schlick's approximation of how much light glass reflects at a given angle.
 pub fn schlick(cos: f64, ratio: f64) -> f64 {
     let r0 = ((1.0 - ratio) / (1.0 + ratio)).powi(2);

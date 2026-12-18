@@ -3,7 +3,14 @@ name = "raytracer-rs"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = []
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+
 [dependencies]
+wgpu = { version = "31", optional = true }
+pollster = { version = "1", optional = true }
+bytemuck = { version = "1", features = ["derive"], optional = true }
 
 [profile.release]
 opt-level = 3

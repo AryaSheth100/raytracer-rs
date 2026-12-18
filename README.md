@@ -13,20 +13,23 @@ A multithreaded **path tracer** in Rust with **zero dependencies**. It simulates
 - Thin-lens camera with **depth of field**
 - Anti-aliasing via random sub-pixel sampling
 - **4-wide SIMD bounding volume hierarchy (BVH4)** collapsed from a binary SAH tree, with SoA `f32` child boxes and `x86_64` SSE intrinsics (plus a portable scalar fallback): renders a 10,000-sphere scene **178× faster** than brute force
-- **Parallel rendering** across all CPU cores using scoped threads and an atomic work queue
-- Hand-written vector math and PRNG (xorshift64\*)
-- 21 unit tests covering intersection math, Snell's law, the RNG, BVH2/BVH4 against brute force, and SIMD vs scalar box tests
+- **Parallel rendering** across all CPU cores using scoped threads and an atomic work queue, plus an optional **`wgpu` GPU compute backend** (`--features gpu --backend gpu`) reaching **2.76 Grays/s** on an AMD RX 9070 XT
+- Hand-written vector math and PRNG (xorshift64\* on CPU, PCG hash on GPU)
+- 22 default unit tests (26 with `--features gpu`) covering intersection math, Snell's law, the RNG, BVH2/BVH4/flattened GPU BVH against brute force, SIMD vs scalar box tests, PPM comparison, and CPU-vs-GPU statistical equivalence on both `demo` and `field`
 
 ## Usage
 
 ```bash
 cargo run --release -- --width 800 --samples 100 --out render.ppm
 cargo run --release -- --bench
+cargo run --release --features gpu -- --backend gpu --width 1920 --samples 256 --out render.ppm
+cargo run --release --features gpu -- --bench --backend gpu
 ./scripts/bench_scaling.sh
 cargo test --release
+cargo test --release --features gpu
 ```
 
-Flags: `--width` (height is 16:9), `--samples` per pixel, `--depth` (max bounces), `--out`, `--scene demo|field`, `--spheres N` (size of the field scene), `--accel bvh4|bvh2|none` (default `bvh4`), `--no-bvh` (alias for `--accel none`), `--threads N`, `--bench` (or `bench` subcommand — renders a fixed benchmark scene without writing a PPM and reports total primary + bounce rays and Mrays/s). Output is a binary PPM, which most image viewers open; convert with `magick render.ppm render.png` if needed.
+Flags: `--width` (height is 16:9), `--samples` per pixel, `--depth` (max bounces), `--out`, `--scene demo|field`, `--spheres N` (size of the field scene), `--accel bvh4|bvh2|none` (default `bvh4`), `--no-bvh` (alias for `--accel none`), `--threads N`, `--backend cpu|gpu` (default `cpu`; requires `--features gpu` for `gpu`), `--bench` (or `bench` subcommand — renders a fixed benchmark scene without writing a PPM and reports total primary + bounce rays and Mrays/s), `--compare a.ppm b.ppm` (computes RMSE and per-channel mean absolute difference between two binary PPMs). Output is a binary PPM, which most image viewers open; convert with Python PIL if needed.
 
 ## How it works
 
@@ -84,6 +87,21 @@ Fixed benchmark: `field` (10,002 spheres), 640×360 @ 128 spp, `bvh4`, **81,909,
 
 Scaling stays above 93% efficiency up to 16 physical cores and reaches 180.02 Mrays/s (23.04× speed-up) across all 32 SMT threads.
 
+### CPU (32 threads, `bvh4`) vs GPU (`AMD Radeon RX 9070 XT`, Vulkan RADV, `bvh2`)
+
+One-time GPU setup (Vulkan device initialization, WGSL shader compilation, and BVH/sphere buffer upload) takes **45–48 ms** and is excluded from the render times below:
+
+| Scene | Resolution & SPP | CPU wall time | CPU Mrays/s | GPU wall time | GPU Mrays/s | Speed-up |
+|---|---|---:|---:|---:|---:|---:|
+| `demo` (144 spheres) | 640×360 @ 128 spp | 0.2855 s | 254.30 | **0.0463 s** | **1567.22** | **6.17×** |
+| `demo` (144 spheres) | 1280×720 @ 128 spp | 1.1254 s | 258.31 | **0.1113 s** | **2610.65** | **10.11×** |
+| `demo` (144 spheres) | 1920×1080 @ 256 spp | 5.0587 s | 258.68 | **0.4746 s** | **2756.80** | **10.66×** |
+| `field` (10,002 spheres) | 640×360 @ 128 spp | 0.4535 s | 180.63 | **0.0969 s** | **845.67** | **4.68×** |
+| `field` (10,002 spheres) | 1280×720 @ 128 spp | 1.7762 s | 184.61 | **0.2892 s** | **1133.77** | **6.14×** |
+| `field` (10,002 spheres) | 1920×1080 @ 256 spp | 7.9023 s | 186.79 | **1.2018 s** | **1228.10** | **6.58×** |
+
+At 1920×1080 @ 256 spp (over 1.3 billion rays on `demo` and 1.47 billion rays on `field`), the GPU keeps all shader cores saturated and reaches **2.76 Grays/s** on `demo` (**10.7×** faster than 32 CPU threads) and **1.23 Grays/s** on `field` (**6.6×** faster).
+
 ### Bouncing light (`scene.rs`)
 When a ray hits something, the material decides what happens next:
 
@@ -97,7 +115,16 @@ When a ray hits something, the material decides what happens next:
 The color returned is the surface color multiplied by whatever light the bounced ray brings back, computed recursively up to `--depth` bounces. Rays that escape the scene pick up the sky gradient.
 
 ### Using every core
-Rows of the image are independent, so they can be rendered in parallel. `render()` spawns one thread per core with `std::thread::scope`. Each thread repeatedly claims the next unrendered row from an `AtomicUsize` counter, so faster threads naturally take more rows (dynamic load balancing). Each row gets its own RNG seeded by row number, so renders are reproducible.
+Rows of the image are independent, so they can be rendered in parallel. `render_cpu()` spawns one thread per core with `std::thread::scope`. Each thread repeatedly claims the next unrendered row from an `AtomicUsize` counter, so faster threads naturally take more rows (dynamic load balancing). Each row gets its own RNG seeded by row number, so renders are reproducible.
+
+### GPU backend (`src/gpu/`)
+Behind the optional `gpu` Cargo feature (`wgpu`, `pollster`, `bytemuck` — keeping the default build zero-dependency), `GpuRenderer` runs the entire path tracer inside a WGSL compute shader (`@workgroup_size(8, 8, 1)`), decoupled from the CLI (`GpuRenderer::new`, `render_samples(n)`, `read_image()`) so a future interactive window or WebGPU (`wasm32`) build can reuse it directly:
+
+- **Flattened binary BVH.** The CPU SAH binary BVH is flattened into two contiguous `16`-byte-aligned storage arrays: `GpuBvhNode` (64 bytes per inner node storing both children's conservative `f32` AABBs and child indices) and `GpuBvhLeaf`, with spheres reordered in leaf order so no index indirection buffer is needed. Traversal uses a fixed 64-entry stack in thread-private registers, testing both child AABBs up front, intersecting leaves immediately, and visiting the nearer inner child first while pruning stacked entries whose entry `t` exceeds the updated `closest`.
+- **Progressive sample batches.** Rather than tracing all samples in one giant dispatch (which can trigger OS/driver GPU TDR timeouts on high-resolution or high-spp renders), `render_samples(n)` splits work into bounded batches (targeting ~4M primary rays per submission, clamped to 1–16 samples) and accumulates linear RGB sums into a persistent `vec4<f32>` storage buffer.
+- **Per-pixel/sample PCG RNG.** Each sample initializes a 32-bit PCG hash from `(pixel_index, sample_index)` and uses branchless analytical sampling (`cos`/`sin` on the unit disk and sphere) to avoid warp divergence from rejection loops.
+- **`f32` precision notes.** All GPU math runs in `f32`. Two numerical safeguards keep `f32` accurate against the `f64` CPU reference: (1) `hit_sphere` uses the *Ray Tracing Gems* Ch. 7 formulation (`disc = r² − |oc − half_b·dir|²` plus Citardauq's `c / q`, `q` roots) so distant small spheres don't lose mantissa bits to `half_b² − c`; and (2) `hit_scene` tracks `ignore_idx` to skip the sphere just exited on outward bounces (reflection/Lambertian or exiting refraction, while still allowing internal dielectric hits), preventing `dot(oc, oc) − r²` quantization (~`0.0625` ULP around `10⁶` on the `r = 1000` floor) from causing grazing self-intersections. At 640×360 @ 256 spp, GPU and CPU total ray counts match within **0.007%** on `demo` and **0.032%** on `field`, with `RMSE = 0.0103` (`demo`) and `0.0120` (`field`) and per-channel mean differences `< 0.013 / 255`.
+- **Ray counting.** Threads accumulate their ray count in a register, reduce once per 8×8 workgroup via shared `workgroup` memory, and update a 64-bit emulated (`rays_lo`/`rays_hi`) global atomic counter so multi-billion-ray renders never overflow `u32` or contend on a single global atomic.
 
 ### Making it look right
 The renderer works in *linear* light, but monitors expect gamma-encoded values. Taking the square root of each channel (gamma 2) before converting to 0–255 is what keeps the image from looking too dark.
@@ -105,11 +132,13 @@ The renderer works in *linear* light, but monitors expect gamma-encoded values. 
 ## Project layout
 
 ```
-src/main.rs             # camera, scenes, parallel renderer, CLI, bench mode, PPM output
-src/scene.rs            # rays, spheres, materials, iterative ray trace + ray counting
+src/main.rs             # CLI, backend dispatch, PPM writer & --compare tool
+src/scene.rs            # camera, scenes, rays, spheres, materials, iterative CPU trace + parallel render
 src/bvh.rs              # AABB, SAH binary BVH2, collapsed SoA BVH4 + SSE/scalar 4-box test
 src/vec3.rs             # vector math, reflect/refract
 src/rng.rs              # xorshift64* PRNG + sampling helpers
+src/gpu/mod.rs          # wgpu GpuRenderer, BVH flattening, progressive batch dispatch & readback
+src/gpu/pathtracer.wgsl # WGSL compute path tracer (BVH traversal, materials, PCG RNG, ray counter)
 scripts/bench_scaling.sh # thread-scaling benchmark (1..32 threads, markdown table)
 ```
 
@@ -117,4 +146,5 @@ scripts/bench_scaling.sh # thread-scaling benchmark (1..32 threads, markdown tab
 
 - Triangle meshes and loading `.obj` models
 - Importance sampling toward lights to cut noise
-- GPU compute path tracer (`wgpu`) and WebAssembly build (`wasm32` using the scalar BVH4 path)
+- Interactive live viewer (`winit` + `GpuRenderer` progressive accumulation) and WebGPU/WebAssembly (`wasm32`) build
+- 4-wide (`bvh4`) traversal on GPU to compare against binary BVH traversal

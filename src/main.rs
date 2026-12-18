@@ -1,173 +1,25 @@
-//! A path tracer with no dependencies.
+//! A path tracer with no dependencies by default (optional `gpu` feature via `wgpu`).
 //!
 //!     cargo run --release -- --width 800 --samples 100 --out render.ppm
 
 mod bvh;
+#[cfg(feature = "gpu")]
+mod gpu;
 mod rng;
 mod scene;
 mod vec3;
 
-use rng::Rng;
-use scene::{Accel, AccelMode, Material, Ray, Scene, Sphere};
+use scene::{
+    demo_camera, demo_scene, field_camera, field_scene, render_cpu, Accel, AccelMode,
+};
 use std::io::{BufWriter, Write};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
-use vec3::{Color, Point, Vec3};
+use vec3::Color;
 
-struct Camera {
-    origin: Point,
-    lower_left: Point,
-    horizontal: Vec3,
-    vertical: Vec3,
-    u: Vec3,
-    v: Vec3,
-    lens_radius: f64,
-}
-
-impl Camera {
-    fn new(from: Point, at: Point, vfov_deg: f64, aspect: f64, aperture: f64) -> Camera {
-        let h = (vfov_deg.to_radians() / 2.0).tan();
-        let view_h = 2.0 * h;
-        let view_w = aspect * view_h;
-        let w = (from - at).unit();
-        let u = Vec3::new(0.0, 1.0, 0.0).cross(w).unit();
-        let v = w.cross(u);
-        let focus = (from - at).length();
-        let horizontal = u * view_w * focus;
-        let vertical = v * view_h * focus;
-        Camera {
-            origin: from,
-            lower_left: from - horizontal / 2.0 - vertical / 2.0 - w * focus,
-            horizontal,
-            vertical,
-            u,
-            v,
-            lens_radius: aperture / 2.0,
-        }
-    }
-
-    /// Ray through image coordinates (s, t) in [0,1]². Jittering the origin
-    /// across a lens disk produces depth of field.
-    fn ray(&self, s: f64, t: f64, rng: &mut Rng) -> Ray {
-        let rd = rng.in_unit_disk() * self.lens_radius;
-        let offset = self.u * rd.x + self.v * rd.y;
-        Ray {
-            origin: self.origin + offset,
-            dir: self.lower_left + self.horizontal * s + self.vertical * t - self.origin - offset,
-        }
-    }
-}
-
-fn demo_scene(seed: u64, accel: AccelMode) -> Scene {
-    let mut rng = Rng::new(seed);
-    let mut spheres = vec![Sphere {
-        center: Vec3::new(0.0, -1000.0, 0.0),
-        radius: 1000.0,
-        material: Material::Lambertian {
-            albedo: Color::new(0.5, 0.5, 0.5),
-        },
-    }];
-    for a in -6..6 {
-        for b in -6..6 {
-            let center = Vec3::new(
-                a as f64 + 0.8 * rng.next_f64(),
-                0.2,
-                b as f64 + 0.8 * rng.next_f64(),
-            );
-            if (center - Vec3::new(4.0, 0.2, 0.0)).length() < 0.9 {
-                continue;
-            }
-            let pick = rng.next_f64();
-            let material = if pick < 0.7 {
-                let c = Color::new(rng.next_f64(), rng.next_f64(), rng.next_f64());
-                Material::Lambertian {
-                    albedo: c.hadamard(c),
-                }
-            } else if pick < 0.85 {
-                Material::Metal {
-                    albedo: Color::new(
-                        rng.range(0.5, 1.0),
-                        rng.range(0.5, 1.0),
-                        rng.range(0.5, 1.0),
-                    ),
-                    fuzz: rng.range(0.0, 0.4),
-                }
-            } else if pick < 0.95 {
-                Material::Dielectric { ior: 1.5 }
-            } else {
-                Material::Emissive {
-                    color: Color::new(4.0, 3.2, 2.0),
-                }
-            };
-            spheres.push(Sphere {
-                center,
-                radius: 0.2,
-                material,
-            });
-        }
-    }
-    spheres.push(Sphere {
-        center: Vec3::new(0.0, 1.0, 0.0),
-        radius: 1.0,
-        material: Material::Dielectric { ior: 1.5 },
-    });
-    spheres.push(Sphere {
-        center: Vec3::new(-4.0, 1.0, 0.0),
-        radius: 1.0,
-        material: Material::Lambertian {
-            albedo: Color::new(0.4, 0.2, 0.1),
-        },
-    });
-    spheres.push(Sphere {
-        center: Vec3::new(4.0, 1.0, 0.0),
-        radius: 1.0,
-        material: Material::Metal {
-            albedo: Color::new(0.7, 0.6, 0.5),
-            fuzz: 0.0,
-        },
-    });
-    Scene::with_accel(spheres, true, accel)
-}
-
-/// A stress-test scene: a dense field of `n` small spheres. Without the BVH
-/// every ray would test all of them.
-fn field_scene(n: usize, seed: u64, accel: AccelMode) -> Scene {
-    let mut rng = Rng::new(seed);
-    let mut spheres = vec![Sphere {
-        center: Vec3::new(0.0, -1000.0, 0.0),
-        radius: 1000.0,
-        material: Material::Lambertian {
-            albedo: Color::new(0.5, 0.5, 0.5),
-        },
-    }];
-    let side = (n as f64).sqrt().ceil() as usize;
-    let spacing = 24.0 / side as f64;
-    for k in 0..n {
-        let (a, b) = (k / side, k % side);
-        let x = -12.0 + (a as f64 + 0.5 + 0.3 * (rng.next_f64() - 0.5)) * spacing;
-        let z = -12.0 + (b as f64 + 0.5 + 0.3 * (rng.next_f64() - 0.5)) * spacing;
-        let r = 0.35 * spacing;
-        let material = if rng.next_f64() < 0.8 {
-            let c = Color::new(rng.next_f64(), rng.next_f64(), rng.next_f64());
-            Material::Lambertian { albedo: c.hadamard(c) }
-        } else {
-            Material::Metal {
-                albedo: Color::new(0.8, 0.8, 0.8),
-                fuzz: 0.1,
-            }
-        };
-        spheres.push(Sphere {
-            center: Vec3::new(x, r, z),
-            radius: r,
-            material,
-        });
-    }
-    spheres.push(Sphere {
-        center: Vec3::new(0.0, 1.0, 0.0),
-        radius: 1.0,
-        material: Material::Dielectric { ior: 1.5 },
-    });
-    Scene::with_accel(spheres, true, accel)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Cpu,
+    Gpu,
 }
 
 struct Args {
@@ -180,6 +32,8 @@ struct Args {
     accel: AccelMode,
     threads: usize,
     bench: bool,
+    backend: Backend,
+    compare: Option<(String, String)>,
 }
 
 fn parse_accel(val: &str) -> AccelMode {
@@ -188,6 +42,14 @@ fn parse_accel(val: &str) -> AccelMode {
         "bvh2" => AccelMode::Bvh2,
         "none" => AccelMode::None,
         other => panic!("unknown accel {other} (use bvh2, bvh4, or none)"),
+    }
+}
+
+fn parse_backend(val: &str) -> Backend {
+    match val {
+        "cpu" => Backend::Cpu,
+        "gpu" => Backend::Gpu,
+        other => panic!("unknown backend {other} (use cpu or gpu)"),
     }
 }
 
@@ -204,6 +66,8 @@ fn parse_args() -> Args {
     let mut accel = AccelMode::Bvh4;
     let mut threads = default_threads;
     let mut bench = false;
+    let mut backend = Backend::Cpu;
+    let mut compare = None;
 
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -219,6 +83,19 @@ fn parse_args() -> Args {
                 i += 1;
                 continue;
             }
+            "--compare" => {
+                let a = argv
+                    .get(i + 1)
+                    .unwrap_or_else(|| panic!("--compare needs two PPM paths"))
+                    .clone();
+                let b = argv
+                    .get(i + 2)
+                    .unwrap_or_else(|| panic!("--compare needs two PPM paths"))
+                    .clone();
+                compare = Some((a, b));
+                i += 3;
+                continue;
+            }
             _ => {}
         }
         let val = argv
@@ -232,6 +109,7 @@ fn parse_args() -> Args {
             "--scene" => scene = Some(val.clone()),
             "--spheres" => spheres = Some(val.parse().expect("spheres must be a number")),
             "--accel" => accel = parse_accel(val),
+            "--backend" => backend = parse_backend(val),
             "--threads" => {
                 let t: usize = val.parse().expect("threads must be a number");
                 assert!(t >= 1, "threads must be >= 1");
@@ -252,59 +130,9 @@ fn parse_args() -> Args {
         accel,
         threads,
         bench,
+        backend,
+        compare,
     }
-}
-
-/// Render the image in parallel. Threads pull rows from a shared atomic
-/// counter, so fast threads automatically take more work. Returns the pixel
-/// buffer and total rays traced (primary + all bounce rays).
-fn render(
-    scene: &Scene,
-    cam: &Camera,
-    w: usize,
-    h: usize,
-    samples: u32,
-    depth: u32,
-    threads: usize,
-) -> (Vec<Color>, u64) {
-    let mut pixels = vec![Color::default(); w * h];
-    let next_row = AtomicUsize::new(0);
-    let total_rays = AtomicU64::new(0);
-    let rows: Vec<std::sync::Mutex<&mut [Color]>> =
-        pixels.chunks_mut(w).map(std::sync::Mutex::new).collect();
-
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| {
-                let mut local_rays = 0u64;
-                loop {
-                    let j = next_row.fetch_add(1, Ordering::Relaxed);
-                    if j >= h {
-                        break;
-                    }
-                    let mut rng = Rng::new(j as u64 + 1);
-                    let mut row = rows[j].lock().unwrap();
-                    for i in 0..w {
-                        let mut c = Color::default();
-                        for _ in 0..samples {
-                            let u = (i as f64 + rng.next_f64()) / (w - 1) as f64;
-                            let v = ((h - 1 - j) as f64 + rng.next_f64()) / (h - 1) as f64;
-                            c += scene.trace_counted(
-                                &cam.ray(u, v, &mut rng),
-                                depth,
-                                &mut rng,
-                                &mut local_rays,
-                            );
-                        }
-                        row[i] = c / samples as f64;
-                    }
-                }
-                total_rays.fetch_add(local_rays, Ordering::Relaxed);
-            });
-        }
-    });
-    drop(rows);
-    (pixels, total_rays.load(Ordering::Relaxed))
 }
 
 /// Gamma-correct (gamma 2) and clamp a linear color to 0..255.
@@ -313,19 +141,164 @@ fn to_rgb(c: Color) -> [u8; 3] {
     [f(c.x), f(c.y), f(c.z)]
 }
 
+struct PpmImage {
+    width: usize,
+    height: usize,
+    pixels: Vec<u8>,
+}
+
+fn parse_ppm(bytes: &[u8]) -> Result<PpmImage, String> {
+    let mut pos = 0;
+    let next_token = |pos: &mut usize| -> Result<String, String> {
+        loop {
+            while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+                *pos += 1;
+            }
+            if *pos < bytes.len() && bytes[*pos] == b'#' {
+                while *pos < bytes.len() && bytes[*pos] != b'\n' {
+                    *pos += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        let start = *pos;
+        while *pos < bytes.len() && !bytes[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        }
+        if start == *pos {
+            return Err("unexpected EOF in PPM header".into());
+        }
+        String::from_utf8(bytes[start..*pos].to_vec())
+            .map_err(|e| format!("invalid UTF-8 in PPM header: {e}"))
+    };
+
+    let magic = next_token(&mut pos)?;
+    if magic != "P6" {
+        return Err(format!("expected P6 PPM, got {magic}"));
+    }
+    let width: usize = next_token(&mut pos)?
+        .parse()
+        .map_err(|e| format!("invalid PPM width: {e}"))?;
+    let height: usize = next_token(&mut pos)?
+        .parse()
+        .map_err(|e| format!("invalid PPM height: {e}"))?;
+    let maxval: usize = next_token(&mut pos)?
+        .parse()
+        .map_err(|e| format!("invalid PPM maxval: {e}"))?;
+    if maxval != 255 {
+        return Err(format!("expected PPM maxval 255, got {maxval}"));
+    }
+    if pos >= bytes.len() || !bytes[pos].is_ascii_whitespace() {
+        return Err("missing whitespace before PPM pixel data".into());
+    }
+    pos += 1;
+    let expected = width * height * 3;
+    let data = &bytes[pos..];
+    if data.len() != expected {
+        return Err(format!(
+            "PPM pixel byte length mismatch: expected {expected}, got {}",
+            data.len()
+        ));
+    }
+    Ok(PpmImage {
+        width,
+        height,
+        pixels: data.to_vec(),
+    })
+}
+
+struct PpmDiff {
+    rmse_norm: f64,
+    rmse_u8: f64,
+    mean_abs_diff: [f64; 3],
+    max_abs_diff_u8: u8,
+}
+
+fn compare_ppm_bytes(a: &[u8], b: &[u8]) -> PpmDiff {
+    let mut sq_sum = 0.0f64;
+    let mut abs_sum = [0.0f64; 3];
+    let mut max_diff = 0u8;
+    let px_count = a.len() / 3;
+    for i in 0..px_count {
+        for c in 0..3 {
+            let va = a[i * 3 + c] as f64;
+            let vb = b[i * 3 + c] as f64;
+            let diff = (va - vb).abs();
+            sq_sum += diff * diff;
+            abs_sum[c] += diff;
+            max_diff = max_diff.max(diff as u8);
+        }
+    }
+    let rmse_u8 = (sq_sum / a.len() as f64).sqrt();
+    PpmDiff {
+        rmse_norm: rmse_u8 / 255.0,
+        rmse_u8,
+        mean_abs_diff: [
+            abs_sum[0] / (px_count as f64 * 255.0),
+            abs_sum[1] / (px_count as f64 * 255.0),
+            abs_sum[2] / (px_count as f64 * 255.0),
+        ],
+        max_abs_diff_u8: max_diff,
+    }
+}
+
+fn run_compare(path_a: &str, path_b: &str) -> std::io::Result<()> {
+    let bytes_a = std::fs::read(path_a)?;
+    let bytes_b = std::fs::read(path_b)?;
+    let img_a = parse_ppm(&bytes_a).unwrap_or_else(|e| panic!("{path_a}: {e}"));
+    let img_b = parse_ppm(&bytes_b).unwrap_or_else(|e| panic!("{path_b}: {e}"));
+    if (img_a.width, img_a.height) != (img_b.width, img_b.height) {
+        eprintln!(
+            "dimension mismatch: {path_a} is {}x{}, {path_b} is {}x{}",
+            img_a.width, img_a.height, img_b.width, img_b.height
+        );
+        std::process::exit(1);
+    }
+    let diff = compare_ppm_bytes(&img_a.pixels, &img_b.pixels);
+    println!(
+        "compare {} vs {} ({}x{}): rmse={:.5} ({:.2} / 255), mean_abs_rgb=({:.5}, {:.5}, {:.5}), max_u8_diff={}",
+        path_a,
+        path_b,
+        img_a.width,
+        img_a.height,
+        diff.rmse_norm,
+        diff.rmse_u8,
+        diff.mean_abs_diff[0],
+        diff.mean_abs_diff[1],
+        diff.mean_abs_diff[2],
+        diff.max_abs_diff_u8
+    );
+    Ok(())
+}
+
 fn main() -> std::io::Result<()> {
     let args = parse_args();
+    if let Some((ref path_a, ref path_b)) = args.compare {
+        return run_compare(path_a, path_b);
+    }
+
     let (w, h) = (args.width, args.width * 9 / 16);
+    let scene_accel = match args.backend {
+        Backend::Cpu => args.accel,
+        Backend::Gpu => {
+            #[cfg(not(feature = "gpu"))]
+            {
+                eprintln!(
+                    "error: GPU backend is not enabled in this build. Rebuild with `--features gpu` (e.g. `cargo run --release --features gpu -- --backend gpu`)."
+                );
+                std::process::exit(1);
+            }
+            #[cfg(feature = "gpu")]
+            AccelMode::Bvh2
+        }
+    };
+
     let t_build = Instant::now();
+    let aspect = w as f64 / h as f64;
     let (scene, cam) = match args.scene.as_str() {
-        "demo" => (
-            demo_scene(2026, args.accel),
-            Camera::new(Vec3::new(13.0, 2.0, 3.0), Vec3::new(0.0, 0.0, 0.0), 20.0, w as f64 / h as f64, 0.1),
-        ),
-        "field" => (
-            field_scene(args.spheres, 2026, args.accel),
-            Camera::new(Vec3::new(9.0, 4.0, 9.0), Vec3::new(0.0, 0.5, 0.0), 35.0, w as f64 / h as f64, 0.05),
-        ),
+        "demo" => (demo_scene(2026, scene_accel), demo_camera(aspect)),
+        "field" => (field_scene(args.spheres, 2026, scene_accel), field_camera(aspect)),
         other => panic!("unknown scene {other} (use demo or field)"),
     };
     let accel_name = match scene.accel() {
@@ -351,35 +324,101 @@ fn main() -> std::io::Result<()> {
             "bvh2"
         }
         Accel::None => {
-            eprintln!("{} spheres, brute-force intersection (no BVH)", scene.spheres.len());
+            eprintln!(
+                "{} spheres, brute-force intersection (no BVH)",
+                scene.spheres.len()
+            );
             "none"
         }
     };
 
-    let t0 = Instant::now();
-    let (_pixels, total_rays) = render(&scene, &cam, w, h, args.samples, args.depth, args.threads);
-    let elapsed = t0.elapsed();
+    let (pixels, total_rays, elapsed, threads_label) = match args.backend {
+        Backend::Cpu => {
+            let t0 = Instant::now();
+            let (pixels, total_rays) =
+                render_cpu(&scene, &cam, w, h, args.samples, args.depth, args.threads);
+            (pixels, total_rays, t0.elapsed(), args.threads.to_string())
+        }
+        Backend::Gpu => {
+            #[cfg(feature = "gpu")]
+            {
+                let t_setup = Instant::now();
+                let mut gpu = gpu::GpuRenderer::new(&scene, &cam, w as u32, h as u32)
+                    .unwrap_or_else(|e| {
+                        eprintln!("error: failed to initialize GPU renderer: {e}");
+                        std::process::exit(1);
+                    });
+                gpu.set_depth(args.depth);
+                let setup_elapsed = t_setup.elapsed();
+                eprintln!(
+                    "GPU adapter: {} (device init, shader compile, BVH upload in {:.2?})",
+                    gpu.adapter_name(),
+                    setup_elapsed
+                );
+
+                let t0 = Instant::now();
+                gpu.render_samples(args.samples);
+                let elapsed = t0.elapsed();
+                let total_rays = gpu.total_rays();
+                let pixels = if args.bench {
+                    Vec::new()
+                } else {
+                    gpu.read_image()
+                };
+                (pixels, total_rays, elapsed, "gpu".to_string())
+            }
+            #[cfg(not(feature = "gpu"))]
+            unreachable!()
+        }
+    };
+
     let secs = elapsed.as_secs_f64();
     let mrays = total_rays as f64 / secs / 1e6;
 
     if args.bench {
         println!(
             "bench scene={} accel={} threads={} res={}x{} spp={} time={:.4}s rays={} mrays_per_sec={:.2}",
-            args.scene, accel_name, args.threads, w, h, args.samples, secs, total_rays, mrays
+            args.scene, accel_name, threads_label, w, h, args.samples, secs, total_rays, mrays
         );
         return Ok(());
     }
 
     eprintln!(
-        "rendered {w}x{h} @ {} spp ({} threads, {accel_name}) in {:.2?} ({total_rays} rays, {mrays:.1} M rays/s)",
-        args.samples, args.threads, elapsed
+        "rendered {w}x{h} @ {} spp ({threads_label}, {accel_name}) in {:.2?} ({total_rays} rays, {mrays:.1} M rays/s)",
+        args.samples, elapsed
     );
 
     let mut out = BufWriter::new(std::fs::File::create(&args.out)?);
     write!(out, "P6\n{w} {h}\n255\n")?;
-    for p in _pixels {
+    for p in pixels {
         out.write_all(&to_rgb(p))?;
     }
     eprintln!("wrote {}", args.out);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ppm_parser_and_compare() {
+        let mut ppm_a = b"P6\n# comment\n2 1\n255\n".to_vec();
+        ppm_a.extend_from_slice(&[10, 20, 30, 100, 110, 120]);
+        let mut ppm_b = b"P6 2 1 255\n".to_vec();
+        ppm_b.extend_from_slice(&[10, 20, 30, 103, 114, 120]);
+
+        let parsed_a = parse_ppm(&ppm_a).unwrap();
+        let parsed_b = parse_ppm(&ppm_b).unwrap();
+        assert_eq!(parsed_a.width, 2);
+        assert_eq!(parsed_a.height, 1);
+
+        let same = compare_ppm_bytes(&parsed_a.pixels, &parsed_a.pixels);
+        assert_eq!(same.rmse_u8, 0.0);
+
+        let diff = compare_ppm_bytes(&parsed_a.pixels, &parsed_b.pixels);
+        // Squared diffs: 0 + 0 + 0 + 9 + 16 + 0 = 25 across 6 channels => sqrt(25/6)
+        assert!((diff.rmse_u8 - (25.0f64 / 6.0).sqrt()).abs() < 1e-9);
+        assert_eq!(diff.max_abs_diff_u8, 4);
+    }
 }

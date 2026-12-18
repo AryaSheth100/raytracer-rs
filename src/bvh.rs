@@ -93,12 +93,13 @@ fn axis(v: Vec3, a: usize) -> f64 {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Node {
+pub enum BvhNode {
     /// Primitives `order[start..start + count]`.
     Leaf { bounds: Aabb, start: usize, count: usize },
     /// Children at indices `left` and `right`; `axis` is the split axis.
     Inner { bounds: Aabb, left: usize, right: usize, axis: usize },
 }
+type Node = BvhNode;
 
 pub struct Bvh {
     nodes: Vec<Node>,
@@ -125,6 +126,16 @@ impl Bvh {
 
     pub fn node_count(&self) -> usize {
         self.nodes.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn nodes(&self) -> &[BvhNode] {
+        &self.nodes
+    }
+
+    #[allow(dead_code)]
+    pub fn order(&self) -> &[usize] {
+        &self.order
     }
 
     pub fn depth(&self) -> usize {
@@ -356,7 +367,7 @@ fn f64_to_f32_ceil(v: f64) -> f32 {
 /// margin so `f32` ray-box tests (using `f32` origin and `1/dir`) never miss
 /// a sphere that the exact `f64` test would hit.
 #[inline]
-fn aabb_to_f32_conservative(b: Aabb) -> ([f32; 3], [f32; 3]) {
+pub fn aabb_to_f32_conservative(b: Aabb) -> ([f32; 3], [f32; 3]) {
     let lo = [
         f64_to_f32_floor(b.min.x),
         f64_to_f32_floor(b.min.y),

@@ -1,0 +1,1078 @@
+//! GPU compute path tracer backend using `wgpu`.
+//!
+//! Designed to be independent of the CLI so it can be reused by an interactive
+//! viewer or a WebGPU (`wasm32`) build.
+
+use crate::bvh::{aabb_to_f32_conservative, Bvh, BvhNode, EMPTY_CHILD, LEAF_BIT};
+use crate::scene::{Accel, Camera, Material, Scene, Sphere};
+use crate::vec3::Color;
+use bytemuck::{Pod, Zeroable};
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuUniforms {
+    cam_origin_lens: [f32; 4],
+    cam_lower_left: [f32; 4],
+    cam_horizontal: [f32; 4],
+    cam_vertical: [f32; 4],
+    cam_u: [f32; 4],
+    cam_v: [f32; 4],
+    width: u32,
+    height: u32,
+    sample_offset: u32,
+    batch_samples: u32,
+    max_depth: u32,
+    sky: u32,
+    bvh_root: u32,
+    sphere_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuSphere {
+    center_radius: [f32; 4],
+    albedo_param: [f32; 4],
+    mat_type: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+impl From<&Sphere> for GpuSphere {
+    fn from(s: &Sphere) -> Self {
+        let (mat_type, albedo, param) = match s.material {
+            Material::Lambertian { albedo } => (0, albedo, 0.0),
+            Material::Metal { albedo, fuzz } => (1, albedo, fuzz as f32),
+            Material::Dielectric { ior } => (2, Color::new(1.0, 1.0, 1.0), ior as f32),
+            Material::Emissive { color } => (3, color, 0.0),
+        };
+        Self {
+            center_radius: [
+                s.center.x as f32,
+                s.center.y as f32,
+                s.center.z as f32,
+                s.radius as f32,
+            ],
+            albedo_param: [albedo.x as f32, albedo.y as f32, albedo.z as f32, param],
+            mat_type,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuBvhNode {
+    left_min: [f32; 3],
+    left_child: u32,
+    left_max: [f32; 3],
+    right_child: u32,
+    right_min: [f32; 3],
+    _pad0: u32,
+    right_max: [f32; 3],
+    _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuBvhLeaf {
+    start: u32,
+    count: u32,
+}
+
+struct FlattenedBvh {
+    spheres: Vec<GpuSphere>,
+    nodes: Vec<GpuBvhNode>,
+    leaves: Vec<GpuBvhLeaf>,
+    root: u32,
+}
+
+fn flatten_node(
+    src: &[BvhNode],
+    idx: usize,
+    out_nodes: &mut Vec<GpuBvhNode>,
+    out_leaves: &mut Vec<GpuBvhLeaf>,
+) -> (u32, [f32; 3], [f32; 3]) {
+    match src[idx] {
+        BvhNode::Leaf {
+            bounds,
+            start,
+            count,
+        } => {
+            let leaf_idx = out_leaves.len() as u32;
+            out_leaves.push(GpuBvhLeaf {
+                start: start as u32,
+                count: count as u32,
+            });
+            let (lo, hi) = aabb_to_f32_conservative(bounds);
+            (LEAF_BIT | leaf_idx, lo, hi)
+        }
+        BvhNode::Inner { left, right, .. } => {
+            let me = out_nodes.len();
+            out_nodes.push(GpuBvhNode::zeroed());
+            let (l_ref, l_min, l_max) = flatten_node(src, left, out_nodes, out_leaves);
+            let (r_ref, r_min, r_max) = flatten_node(src, right, out_nodes, out_leaves);
+            out_nodes[me] = GpuBvhNode {
+                left_min: l_min,
+                left_child: l_ref,
+                left_max: l_max,
+                right_child: r_ref,
+                right_min: r_min,
+                _pad0: 0,
+                right_max: r_max,
+                _pad1: 0,
+            };
+            let lo = [
+                l_min[0].min(r_min[0]),
+                l_min[1].min(r_min[1]),
+                l_min[2].min(r_min[2]),
+            ];
+            let hi = [
+                l_max[0].max(r_max[0]),
+                l_max[1].max(r_max[1]),
+                l_max[2].max(r_max[2]),
+            ];
+            (me as u32, lo, hi)
+        }
+    }
+}
+
+fn flatten_scene_bvh(scene: &Scene) -> FlattenedBvh {
+    if scene.spheres.is_empty() {
+        return FlattenedBvh {
+            spheres: Vec::new(),
+            nodes: Vec::new(),
+            leaves: Vec::new(),
+            root: EMPTY_CHILD,
+        };
+    }
+
+    let owned_bvh;
+    let bvh = match scene.accel() {
+        Accel::Bvh2(b) => b,
+        _ => {
+            owned_bvh = Bvh::build(&scene.spheres);
+            &owned_bvh
+        }
+    };
+
+    let spheres: Vec<GpuSphere> = bvh
+        .order()
+        .iter()
+        .map(|&idx| GpuSphere::from(&scene.spheres[idx]))
+        .collect();
+    let mut nodes = Vec::with_capacity(bvh.node_count());
+    let mut leaves = Vec::new();
+    let (root, _, _) = flatten_node(bvh.nodes(), 0, &mut nodes, &mut leaves);
+
+    FlattenedBvh {
+        spheres,
+        nodes,
+        leaves,
+        root,
+    }
+}
+
+fn camera_to_uniform_fields(cam: &Camera) -> [[f32; 4]; 6] {
+    [
+        [
+            cam.origin.x as f32,
+            cam.origin.y as f32,
+            cam.origin.z as f32,
+            cam.lens_radius as f32,
+        ],
+        [
+            cam.lower_left.x as f32,
+            cam.lower_left.y as f32,
+            cam.lower_left.z as f32,
+            0.0,
+        ],
+        [
+            cam.horizontal.x as f32,
+            cam.horizontal.y as f32,
+            cam.horizontal.z as f32,
+            0.0,
+        ],
+        [
+            cam.vertical.x as f32,
+            cam.vertical.y as f32,
+            cam.vertical.z as f32,
+            0.0,
+        ],
+        [cam.u.x as f32, cam.u.y as f32, cam.u.z as f32, 0.0],
+        [cam.v.x as f32, cam.v.y as f32, cam.v.z as f32, 0.0],
+    ]
+}
+
+/// Reusable GPU path tracer with progressive accumulation.
+pub struct GpuRenderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipeline: wgpu::ComputePipeline,
+    bind_group: wgpu::BindGroup,
+    uniform_buf: wgpu::Buffer,
+    accum_buf: wgpu::Buffer,
+    stats_buf: wgpu::Buffer,
+    readback_accum_buf: wgpu::Buffer,
+    readback_stats_buf: wgpu::Buffer,
+    uniforms: GpuUniforms,
+    width: u32,
+    height: u32,
+    total_samples: u32,
+    batch_size: u32,
+    adapter_name: String,
+}
+
+impl GpuRenderer {
+    /// Initialize `wgpu` device, compile the WGSL compute shader, and upload
+    /// the scene + flattened binary BVH.
+    pub fn new(scene: &Scene, camera: &Camera, width: u32, height: u32) -> Result<Self, String> {
+        pollster::block_on(Self::new_async(scene, camera, width, height))
+    }
+
+    /// Async constructor suitable for both native (`pollster::block_on`) and
+    /// WebGPU (`wasm32`) callers.
+    pub async fn new_async(
+        scene: &Scene,
+        camera: &Camera,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        if width == 0 || height == 0 {
+            return Err("image dimensions must be non-zero".to_string());
+        }
+
+        let instance = wgpu::Instance::default();
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| format!("no suitable GPU adapter found: {e}"))?;
+
+        let info = adapter.get_info();
+        let adapter_name = format!("{} ({:?})", info.name, info.backend);
+
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("raytracer-gpu-device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                memory_hints: wgpu::MemoryHints::Performance,
+                trace: wgpu::Trace::Off,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| format!("failed to request GPU device: {e}"))?;
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("pathtracer-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("pathtracer.wgsl").into()),
+        });
+
+        let flat = flatten_scene_bvh(scene);
+        let sphere_count = flat.spheres.len() as u32;
+
+        // WebGPU requires non-zero-sized storage buffers.
+        let spheres_upload = if flat.spheres.is_empty() {
+            vec![GpuSphere::zeroed()]
+        } else {
+            flat.spheres
+        };
+        let nodes_upload = if flat.nodes.is_empty() {
+            vec![GpuBvhNode::zeroed()]
+        } else {
+            flat.nodes
+        };
+        let leaves_upload = if flat.leaves.is_empty() {
+            vec![GpuBvhLeaf::zeroed()]
+        } else {
+            flat.leaves
+        };
+
+        let cam_fields = camera_to_uniform_fields(camera);
+        let uniforms = GpuUniforms {
+            cam_origin_lens: cam_fields[0],
+            cam_lower_left: cam_fields[1],
+            cam_horizontal: cam_fields[2],
+            cam_vertical: cam_fields[3],
+            cam_u: cam_fields[4],
+            cam_v: cam_fields[5],
+            width,
+            height,
+            sample_offset: 0,
+            batch_samples: 1,
+            max_depth: 30,
+            sky: u32::from(scene.sky),
+            bvh_root: flat.root,
+            sphere_count,
+        };
+
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("uniforms"),
+            size: std::mem::size_of::<GpuUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        let create_ro_storage = |label: &str, data: &[u8]| {
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: data.len() as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&buf, 0, data);
+            buf
+        };
+
+        let spheres_buf = create_ro_storage("spheres", bytemuck::cast_slice(&spheres_upload));
+        let nodes_buf = create_ro_storage("bvh-nodes", bytemuck::cast_slice(&nodes_upload));
+        let leaves_buf = create_ro_storage("bvh-leaves", bytemuck::cast_slice(&leaves_upload));
+
+        let accum_size = (width as u64) * (height as u64) * 16;
+        let accum_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("accum"),
+            size: accum_size,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let stats_size = 8u64;
+        let stats_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stats"),
+            size: stats_size,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let readback_accum_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback-accum"),
+            size: accum_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let readback_stats_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback-stats"),
+            size: stats_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pathtracer-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pathtracer-bg"),
+            layout: &bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: spheres_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: nodes_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: leaves_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: accum_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: stats_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pathtracer-pl"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("pathtracer-pipeline"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
+        // Aim for ~4M primary rays per batch (clamped to 1..=16) so large
+        // renders execute in short batches without hitting GPU TDR timeouts.
+        let pixels = (width as u64 * height as u64).max(1);
+        let batch_size = (4_000_000 / pixels).clamp(1, 16) as u32;
+
+        Ok(Self {
+            device,
+            queue,
+            pipeline,
+            bind_group,
+            uniform_buf,
+            accum_buf,
+            stats_buf,
+            readback_accum_buf,
+            readback_stats_buf,
+            uniforms,
+            width,
+            height,
+            total_samples: 0,
+            batch_size,
+            adapter_name,
+        })
+    }
+
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+
+    pub fn set_depth(&mut self, max_depth: u32) {
+        self.uniforms.max_depth = max_depth;
+    }
+
+    #[allow(dead_code)]
+    pub fn set_batch_size(&mut self, batch_size: u32) {
+        self.batch_size = batch_size.max(1);
+    }
+
+    #[allow(dead_code)]
+    pub fn total_samples(&self) -> u32 {
+        self.total_samples
+    }
+
+    /// Update the camera and clear the accumulation buffer (useful for an
+    /// interactive viewer when the camera moves).
+    #[allow(dead_code)]
+    pub fn reset_camera(&mut self, camera: &Camera) {
+        let cam_fields = camera_to_uniform_fields(camera);
+        self.uniforms.cam_origin_lens = cam_fields[0];
+        self.uniforms.cam_lower_left = cam_fields[1];
+        self.uniforms.cam_horizontal = cam_fields[2];
+        self.uniforms.cam_vertical = cam_fields[3];
+        self.uniforms.cam_u = cam_fields[4];
+        self.uniforms.cam_v = cam_fields[5];
+        self.reset_accumulation();
+    }
+
+    /// Zero out the accumulation buffer, sample counter, and ray counter.
+    #[allow(dead_code)]
+    pub fn reset_accumulation(&mut self) {
+        self.total_samples = 0;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("reset-encoder"),
+            });
+        encoder.clear_buffer(&self.accum_buf, 0, None);
+        encoder.clear_buffer(&self.stats_buf, 0, None);
+        self.queue.submit(Some(encoder.finish()));
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+
+    /// Dispatch `samples` additional samples per pixel in bounded batches into
+    /// the GPU accumulation buffer and wait for completion.
+    pub fn render_samples(&mut self, samples: u32) {
+        let mut remaining = samples;
+        let wg_x = self.width.div_ceil(8);
+        let wg_y = self.height.div_ceil(8);
+
+        while remaining > 0 {
+            let cur_batch = remaining.min(self.batch_size);
+            self.uniforms.sample_offset = self.total_samples;
+            self.uniforms.batch_samples = cur_batch;
+            self.queue
+                .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&self.uniforms));
+
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("pathtracer-encoder"),
+                });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("pathtracer-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+            self.queue.submit(Some(encoder.finish()));
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+
+            self.total_samples += cur_batch;
+            remaining -= cur_batch;
+        }
+    }
+
+    /// Read back the accumulated linear RGB image averaged over all rendered
+    /// samples so far.
+    pub fn read_image(&self) -> Vec<Color> {
+        pollster::block_on(self.read_image_async())
+    }
+
+    /// Async image readback for both native and WebGPU callers.
+    pub async fn read_image_async(&self) -> Vec<Color> {
+        let accum_size = (self.width as u64) * (self.height as u64) * 16;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("readback-image-encoder"),
+            });
+        encoder.copy_buffer_to_buffer(&self.accum_buf, 0, &self.readback_accum_buf, 0, accum_size);
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = self.readback_accum_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()
+            .expect("GPU readback channel closed")
+            .expect("failed to map GPU accumulation buffer");
+
+        let data = slice
+            .get_mapped_range()
+            .expect("failed to get mapped range for accumulation buffer");
+        let raw: &[[f32; 4]] = bytemuck::cast_slice(&data);
+        let inv = 1.0 / (self.total_samples.max(1) as f64);
+        let pixels = raw
+            .iter()
+            .map(|p| Color::new(p[0] as f64 * inv, p[1] as f64 * inv, p[2] as f64 * inv))
+            .collect();
+        drop(data);
+        self.readback_accum_buf.unmap();
+        pixels
+    }
+
+    /// Read back the total number of primary + bounce rays traced on the GPU.
+    pub fn total_rays(&self) -> u64 {
+        pollster::block_on(self.total_rays_async())
+    }
+
+    /// Async ray-counter readback.
+    pub async fn total_rays_async(&self) -> u64 {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("readback-stats-encoder"),
+            });
+        encoder.copy_buffer_to_buffer(&self.stats_buf, 0, &self.readback_stats_buf, 0, 8);
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = self.readback_stats_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()
+            .expect("GPU stats channel closed")
+            .expect("failed to map GPU stats buffer");
+
+        let data = slice
+            .get_mapped_range()
+            .expect("failed to get mapped range for stats buffer");
+        let words: &[u32] = bytemuck::cast_slice(&data);
+        let total = ((words[1] as u64) << 32) | (words[0] as u64);
+        drop(data);
+        self.readback_stats_buf.unmap();
+        total
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rng::Rng;
+    use crate::scene::{demo_camera, demo_scene, field_camera, field_scene, render_cpu, AccelMode, Ray};
+    use crate::vec3::Vec3;
+
+    fn safe_inv_dir_f32(d: [f32; 3]) -> [f32; 3] {
+        let f = |x: f32| {
+            if x.abs() < 1e-30 {
+                if x < 0.0 { -1e30 } else { 1e30 }
+            } else {
+                1.0 / x
+            }
+        };
+        [f(d[0]), f(d[1]), f(d[2])]
+    }
+
+    fn hit_aabb_f32(
+        box_min: [f32; 3],
+        box_max: [f32; 3],
+        origin: [f32; 3],
+        inv: [f32; 3],
+        t_min: f32,
+        t_max: f32,
+    ) -> f32 {
+        let mut t_enter = t_min;
+        let mut t_exit = t_max;
+        for a in 0..3 {
+            let t0 = (box_min[a] - origin[a]) * inv[a];
+            let t1 = (box_max[a] - origin[a]) * inv[a];
+            t_enter = t_enter.max(t0.min(t1));
+            t_exit = t_exit.min(t0.max(t1));
+        }
+        if t_enter <= t_exit { t_enter } else { 1e30 }
+    }
+
+    fn hit_sphere_f32(
+        center_radius: [f32; 4],
+        origin: [f32; 3],
+        unit_dir: [f32; 3],
+        t_min: f32,
+        t_max: f32,
+    ) -> Option<f32> {
+        let oc = [
+            origin[0] - center_radius[0],
+            origin[1] - center_radius[1],
+            origin[2] - center_radius[2],
+        ];
+        let r = center_radius[3];
+        let half_b = oc[0] * unit_dir[0] + oc[1] * unit_dir[1] + oc[2] * unit_dir[2];
+        let f_perp = [
+            oc[0] - half_b * unit_dir[0],
+            oc[1] - half_b * unit_dir[1],
+            oc[2] - half_b * unit_dir[2],
+        ];
+        let disc = r * r - (f_perp[0] * f_perp[0] + f_perp[1] * f_perp[1] + f_perp[2] * f_perp[2]);
+        if disc < 0.0 {
+            return None;
+        }
+        let sqrt_d = disc.sqrt();
+        let sign_b = if half_b >= 0.0 { 1.0f32 } else { -1.0f32 };
+        let q = -half_b - sign_b * sqrt_d;
+        if q == 0.0 {
+            return None;
+        }
+        let c = (oc[0] * oc[0] + oc[1] * oc[1] + oc[2] * oc[2]) - r * r;
+        let r0 = c / q;
+        let r1 = q;
+        let t_near = r0.min(r1);
+        let t_far = r0.max(r1);
+        if t_near > t_min && t_near < t_max {
+            return Some(t_near);
+        }
+        if t_far > t_min && t_far < t_max {
+            return Some(t_far);
+        }
+        None
+    }
+
+    /// CPU mirror of the WGSL `hit_scene` traversal for verifying flattened BVH correctness.
+    fn hit_flat_bvh(flat: &FlattenedBvh, origin: [f32; 3], unit_dir: [f32; 3], t_min: f32) -> Option<(f32, usize)> {
+        if flat.spheres.is_empty() || flat.root == EMPTY_CHILD {
+            return None;
+        }
+        let mut closest = 1e20f32;
+        let mut best_idx = None;
+
+        if (flat.root & LEAF_BIT) != 0 {
+            let leaf = &flat.leaves[(flat.root & !LEAF_BIT) as usize];
+            for i in leaf.start..(leaf.start + leaf.count) {
+                if let Some(t) = hit_sphere_f32(flat.spheres[i as usize].center_radius, origin, unit_dir, t_min, closest) {
+                    closest = t;
+                    best_idx = Some(i as usize);
+                }
+            }
+            return best_idx.map(|i| (closest, i));
+        }
+
+        let inv = safe_inv_dir_f32(unit_dir);
+        let mut stack_node = [0u32; 64];
+        let mut stack_t = [0.0f32; 64];
+        let mut sp = 0usize;
+        let mut cur = flat.root;
+
+        loop {
+            let node = &flat.nodes[cur as usize];
+            let t_l = hit_aabb_f32(node.left_min, node.left_max, origin, inv, t_min, closest);
+            let t_r = hit_aabb_f32(node.right_min, node.right_max, origin, inv, t_min, closest);
+            let mut hit_l = t_l <= closest;
+            let mut hit_r = t_r <= closest;
+
+            if hit_l && (node.left_child & LEAF_BIT) != 0 {
+                let leaf = &flat.leaves[(node.left_child & !LEAF_BIT) as usize];
+                for i in leaf.start..(leaf.start + leaf.count) {
+                    if let Some(t) = hit_sphere_f32(flat.spheres[i as usize].center_radius, origin, unit_dir, t_min, closest) {
+                        closest = t;
+                        best_idx = Some(i as usize);
+                    }
+                }
+                hit_l = false;
+            }
+            if hit_r && (node.right_child & LEAF_BIT) != 0 {
+                let leaf = &flat.leaves[(node.right_child & !LEAF_BIT) as usize];
+                for i in leaf.start..(leaf.start + leaf.count) {
+                    if let Some(t) = hit_sphere_f32(flat.spheres[i as usize].center_radius, origin, unit_dir, t_min, closest) {
+                        closest = t;
+                        best_idx = Some(i as usize);
+                    }
+                }
+                hit_r = false;
+            }
+
+            hit_l = hit_l && t_l <= closest;
+            hit_r = hit_r && t_r <= closest;
+
+            if hit_l && hit_r {
+                if t_l <= t_r {
+                    stack_node[sp] = node.right_child;
+                    stack_t[sp] = t_r;
+                    sp += 1;
+                    cur = node.left_child;
+                } else {
+                    stack_node[sp] = node.left_child;
+                    stack_t[sp] = t_l;
+                    sp += 1;
+                    cur = node.right_child;
+                }
+            } else if hit_l {
+                cur = node.left_child;
+            } else if hit_r {
+                cur = node.right_child;
+            } else {
+                let mut found = false;
+                while sp > 0 {
+                    sp -= 1;
+                    if stack_t[sp] <= closest {
+                        cur = stack_node[sp];
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    break;
+                }
+            }
+        }
+
+        best_idx.map(|i| (closest, i))
+    }
+
+    #[test]
+    fn flattened_bvh_matches_brute_force() {
+        // Empty and single-sphere edge cases
+        let empty = Scene::with_accel(vec![], true, AccelMode::Bvh2);
+        let flat_empty = flatten_scene_bvh(&empty);
+        assert_eq!(flat_empty.root, EMPTY_CHILD);
+        assert!(hit_flat_bvh(&flat_empty, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], 0.001).is_none());
+
+        let single = Scene::with_accel(
+            vec![Sphere {
+                center: Vec3::new(0.0, 0.0, -5.0),
+                radius: 1.0,
+                material: Material::Dielectric { ior: 1.5 },
+            }],
+            true,
+            AccelMode::Bvh2,
+        );
+        let flat_single = flatten_scene_bvh(&single);
+        assert_ne!(flat_single.root & LEAF_BIT, 0);
+        let hit = hit_flat_bvh(&flat_single, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], 0.001).unwrap();
+        assert!((hit.0 - 4.0).abs() < 1e-5);
+
+        // Dense scene vs brute-force f64
+        let scene = field_scene(1500, 99, AccelMode::Bvh2);
+        let flat = flatten_scene_bvh(&scene);
+        let mut rng = Rng::new(777);
+        let mut dirs = vec![
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, -1.0),
+        ];
+        for _ in 0..5000 {
+            dirs.push(rng.unit_vector());
+        }
+        for d in dirs {
+            let origin = Vec3::new(
+                rng.range(-15.0, 15.0),
+                rng.range(0.05, 8.0),
+                rng.range(-15.0, 15.0),
+            );
+            let ray = Ray { origin, dir: d };
+            let cpu_hit = scene.hit_brute_force(&ray, 0.001, f64::INFINITY);
+            let gpu_hit = hit_flat_bvh(
+                &flat,
+                [origin.x as f32, origin.y as f32, origin.z as f32],
+                [d.x as f32, d.y as f32, d.z as f32],
+                0.001,
+            );
+            match (cpu_hit, gpu_hit) {
+                (None, None) => {}
+                (Some(ch), Some((gt, _))) => {
+                    assert!(
+                        (ch.t as f32 - gt).abs() < 1e-2,
+                        "hit distance mismatch: cpu={} vs flat_bvh={}",
+                        ch.t,
+                        gt
+                    );
+                }
+                (c, g) => panic!(
+                    "hit presence mismatch for origin={origin:?} dir={d:?}: cpu={:?}, flat_bvh={:?}",
+                    c.map(|h| h.t),
+                    g
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_demo_scene_matches_cpu_statistically() {
+        let (w, h) = (320usize, 180usize);
+        let spp = 128u32;
+        let depth = 30u32;
+        let aspect = w as f64 / h as f64;
+        let cam = demo_camera(aspect);
+
+        let scene = demo_scene(2026, AccelMode::Bvh4);
+        let Ok(mut gpu) = GpuRenderer::new(&scene, &cam, w as u32, h as u32) else {
+            eprintln!("skipping gpu_demo_scene_matches_cpu_statistically: no GPU adapter available");
+            return;
+        };
+        gpu.set_depth(depth);
+        gpu.render_samples(spp);
+        let gpu_pixels = gpu.read_image();
+        let gpu_rays = gpu.total_rays();
+
+        let (cpu_pixels, cpu_rays) = render_cpu(&scene, &cam, w, h, spp, depth, 8);
+        assert_eq!(gpu_pixels.len(), cpu_pixels.len());
+        assert!(gpu_rays > (w * h) as u64 * spp as u64);
+
+        // Compare gamma-2 normalized channels [0, 1] (the final output image space)
+        // since linear HDR highlights from emissive spheres can have high variance.
+        let to_gamma = |v: f64| v.clamp(0.0, 1.0).sqrt();
+        let mut mean_cpu = [0.0f64; 3];
+        let mut mean_gpu = [0.0f64; 3];
+        let mut sq_err = 0.0f64;
+
+        for (c, g) in cpu_pixels.iter().zip(gpu_pixels.iter()) {
+            assert!(g.x.is_finite() && g.y.is_finite() && g.z.is_finite());
+            let cg = [to_gamma(c.x), to_gamma(c.y), to_gamma(c.z)];
+            let gg = [to_gamma(g.x), to_gamma(g.y), to_gamma(g.z)];
+            for k in 0..3 {
+                mean_cpu[k] += cg[k];
+                mean_gpu[k] += gg[k];
+                let d = cg[k] - gg[k];
+                sq_err += d * d;
+            }
+        }
+
+        let n = cpu_pixels.len() as f64;
+        for k in 0..3 {
+            mean_cpu[k] /= n;
+            mean_gpu[k] /= n;
+        }
+        let rmse = (sq_err / (n * 3.0)).sqrt();
+        let mean_diff = [
+            (mean_cpu[0] - mean_gpu[0]).abs(),
+            (mean_cpu[1] - mean_gpu[1]).abs(),
+            (mean_cpu[2] - mean_gpu[2]).abs(),
+        ];
+
+        eprintln!(
+            "CPU vs GPU demo ({w}x{h} @ {spp} spp): rmse={rmse:.5}, mean_diff={mean_diff:?}, cpu_rays={cpu_rays}, gpu_rays={gpu_rays}"
+        );
+
+        // At 128 spp with independent RNG streams, Monte Carlo noise RMSE is ~0.02-0.03
+        // and mean per-channel difference is O(RMSE / sqrt(W*H)) < 0.002.
+        assert!(
+            mean_diff.iter().all(|&d| d < 0.005),
+            "mean per-channel difference too high: {mean_diff:?}"
+        );
+        assert!(rmse < 0.05, "RMSE too high: {rmse}");
+
+        let ray_ratio = gpu_rays as f64 / cpu_rays as f64;
+        assert!(
+            (0.9..=1.1).contains(&ray_ratio),
+            "ray count mismatch: cpu={cpu_rays}, gpu={gpu_rays}, ratio={ray_ratio:.3}"
+        );
+    }
+
+    #[test]
+    fn gpu_progressive_accumulation_and_field_scene() {
+        let (w, h) = (160u32, 90u32);
+        let aspect = w as f64 / h as f64;
+        let scene = field_scene(1000, 2026, AccelMode::Bvh2);
+        let cam = field_camera(aspect);
+
+        let Ok(mut gpu) = GpuRenderer::new(&scene, &cam, w, h) else {
+            eprintln!("skipping gpu_progressive_accumulation_and_field_scene: no GPU adapter");
+            return;
+        };
+        gpu.set_batch_size(2);
+        gpu.render_samples(4);
+        let rays_4 = gpu.total_rays();
+        assert_eq!(gpu.total_samples(), 4);
+        assert!(rays_4 > (w * h * 4) as u64);
+
+        gpu.render_samples(4);
+        let rays_8 = gpu.total_rays();
+        assert_eq!(gpu.total_samples(), 8);
+        assert!(rays_8 > rays_4);
+
+        let img = gpu.read_image();
+        assert_eq!(img.len(), (w * h) as usize);
+        let avg_luma: f64 = img.iter().map(|c| c.x + c.y + c.z).sum::<f64>() / img.len() as f64;
+        assert!(avg_luma.is_finite() && avg_luma > 0.1, "unexpected avg luma {avg_luma}");
+
+        gpu.reset_accumulation();
+        assert_eq!(gpu.total_samples(), 0);
+        assert_eq!(gpu.total_rays(), 0);
+    }
+
+    #[test]
+    fn gpu_field_scene_matches_cpu_statistically() {
+        let (w, h) = (160usize, 90usize);
+        let spp = 128u32;
+        let depth = 30u32;
+        let aspect = w as f64 / h as f64;
+        let cam = field_camera(aspect);
+
+        let scene = field_scene(10_000, 2026, AccelMode::Bvh4);
+        let Ok(mut gpu) = GpuRenderer::new(&scene, &cam, w as u32, h as u32) else {
+            eprintln!("skipping gpu_field_scene_matches_cpu_statistically: no GPU adapter");
+            return;
+        };
+        gpu.set_depth(depth);
+        gpu.render_samples(spp);
+        let gpu_pixels = gpu.read_image();
+        let gpu_rays = gpu.total_rays();
+
+        let (cpu_pixels, cpu_rays) = render_cpu(&scene, &cam, w, h, spp, depth, 8);
+        let to_gamma = |v: f64| v.clamp(0.0, 1.0).sqrt();
+        let mut mean_cpu = [0.0f64; 3];
+        let mut mean_gpu = [0.0f64; 3];
+        let mut sq_err = 0.0f64;
+
+        for (c, g) in cpu_pixels.iter().zip(gpu_pixels.iter()) {
+            assert!(g.x.is_finite() && g.y.is_finite() && g.z.is_finite());
+            let cg = [to_gamma(c.x), to_gamma(c.y), to_gamma(c.z)];
+            let gg = [to_gamma(g.x), to_gamma(g.y), to_gamma(g.z)];
+            for k in 0..3 {
+                mean_cpu[k] += cg[k];
+                mean_gpu[k] += gg[k];
+                let d = cg[k] - gg[k];
+                sq_err += d * d;
+            }
+        }
+
+        let n = cpu_pixels.len() as f64;
+        for k in 0..3 {
+            mean_cpu[k] /= n;
+            mean_gpu[k] /= n;
+        }
+        let rmse = (sq_err / (n * 3.0)).sqrt();
+        let mean_diff = [
+            (mean_cpu[0] - mean_gpu[0]).abs(),
+            (mean_cpu[1] - mean_gpu[1]).abs(),
+            (mean_cpu[2] - mean_gpu[2]).abs(),
+        ];
+        let ray_ratio = gpu_rays as f64 / cpu_rays as f64;
+
+        eprintln!(
+            "CPU vs GPU field ({w}x{h} @ {spp} spp): rmse={rmse:.5}, mean_diff={mean_diff:?}, cpu_rays={cpu_rays}, gpu_rays={gpu_rays}, ratio={ray_ratio:.4}"
+        );
+
+        assert!(
+            mean_diff.iter().all(|&d| d < 0.005),
+            "field mean per-channel difference too high: {mean_diff:?}"
+        );
+        assert!(rmse < 0.05, "field RMSE too high: {rmse}");
+        assert!(
+            (0.99..=1.01).contains(&ray_ratio),
+            "field ray count mismatch: cpu={cpu_rays}, gpu={gpu_rays}, ratio={ray_ratio:.4}"
+        );
+    }
+}
