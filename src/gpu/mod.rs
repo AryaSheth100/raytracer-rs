@@ -4,7 +4,7 @@
 //! viewer or a WebGPU (`wasm32`) build.
 
 use crate::bvh::{aabb_to_f32_conservative, Bvh, BvhNode, EMPTY_CHILD, LEAF_BIT};
-use crate::scene::{Accel, Camera, Material, Scene, Sphere};
+use crate::scene::{Accel, Camera, Integrator, Material, Scene, Sphere};
 use crate::vec3::Color;
 use bytemuck::{Pod, Zeroable};
 
@@ -25,6 +25,14 @@ struct GpuUniforms {
     sky: u32,
     bvh_root: u32,
     sphere_count: u32,
+    integrator: u32,
+    light_count: u32,
+    has_env: u32,
+    env_width: u32,
+    env_height: u32,
+    env_intensity: f32,
+    _pad_u0: u32,
+    _pad_u1: u32,
 }
 
 #[repr(C)]
@@ -33,18 +41,29 @@ struct GpuSphere {
     center_radius: [f32; 4],
     albedo_param: [f32; 4],
     mat_type: u32,
-    _pad0: u32,
+    param2: f32,
     _pad1: u32,
     _pad2: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuLight {
+    sphere_idx: u32,
+    select_prob: f32,
+    cdf: f32,
+    _pad: u32,
+}
+
 impl From<&Sphere> for GpuSphere {
     fn from(s: &Sphere) -> Self {
-        let (mat_type, albedo, param) = match s.material {
-            Material::Lambertian { albedo } => (0, albedo, 0.0),
-            Material::Metal { albedo, fuzz } => (1, albedo, fuzz as f32),
-            Material::Dielectric { ior } => (2, Color::new(1.0, 1.0, 1.0), ior as f32),
-            Material::Emissive { color } => (3, color, 0.0),
+        let (mat_type, albedo, param, param2) = match s.material {
+            Material::Lambertian { albedo } => (0, albedo, 0.0, 0.0),
+            Material::Metal { albedo, roughness } => (1, albedo, roughness as f32, 0.0),
+            Material::Dielectric { ior, roughness } => {
+                (2, Color::new(1.0, 1.0, 1.0), ior as f32, roughness as f32)
+            }
+            Material::Emissive { color } => (3, color, 0.0, 0.0),
         };
         Self {
             center_radius: [
@@ -55,7 +74,7 @@ impl From<&Sphere> for GpuSphere {
             ],
             albedo_param: [albedo.x as f32, albedo.y as f32, albedo.z as f32, param],
             mat_type,
-            _pad0: 0,
+            param2,
             _pad1: 0,
             _pad2: 0,
         }
@@ -86,6 +105,7 @@ struct FlattenedBvh {
     spheres: Vec<GpuSphere>,
     nodes: Vec<GpuBvhNode>,
     leaves: Vec<GpuBvhLeaf>,
+    lights: Vec<GpuLight>,
     root: u32,
 }
 
@@ -145,6 +165,7 @@ fn flatten_scene_bvh(scene: &Scene) -> FlattenedBvh {
             spheres: Vec::new(),
             nodes: Vec::new(),
             leaves: Vec::new(),
+            lights: Vec::new(),
             root: EMPTY_CHILD,
         };
     }
@@ -158,11 +179,27 @@ fn flatten_scene_bvh(scene: &Scene) -> FlattenedBvh {
         }
     };
 
-    let spheres: Vec<GpuSphere> = bvh
-        .order()
+    let mut orig_to_gpu = vec![0u32; scene.spheres.len()];
+    let mut spheres: Vec<GpuSphere> = Vec::with_capacity(scene.spheres.len());
+    for (gpu_idx, &orig_idx) in bvh.order().iter().enumerate() {
+        orig_to_gpu[orig_idx] = gpu_idx as u32;
+        spheres.push(GpuSphere::from(&scene.spheres[orig_idx]));
+    }
+    let lights: Vec<GpuLight> = scene
+        .lights
         .iter()
-        .map(|&idx| GpuSphere::from(&scene.spheres[idx]))
+        .map(|l| {
+            let gpu_idx = orig_to_gpu[l.sphere_idx];
+            spheres[gpu_idx as usize].param2 = l.select_prob as f32;
+            GpuLight {
+                sphere_idx: gpu_idx,
+                select_prob: l.select_prob as f32,
+                cdf: l.cdf as f32,
+                _pad: 0,
+            }
+        })
         .collect();
+
     let mut nodes = Vec::with_capacity(bvh.node_count());
     let mut leaves = Vec::new();
     let (root, _, _) = flatten_node(bvh.nodes(), 0, &mut nodes, &mut leaves);
@@ -171,6 +208,7 @@ fn flatten_scene_bvh(scene: &Scene) -> FlattenedBvh {
         spheres,
         nodes,
         leaves,
+        lights,
         root,
     }
 }
@@ -278,6 +316,7 @@ impl GpuRenderer {
 
         let flat = flatten_scene_bvh(scene);
         let sphere_count = flat.spheres.len() as u32;
+        let light_count = flat.lights.len() as u32;
 
         // WebGPU requires non-zero-sized storage buffers.
         let spheres_upload = if flat.spheres.is_empty() {
@@ -294,6 +333,33 @@ impl GpuRenderer {
             vec![GpuBvhLeaf::zeroed()]
         } else {
             flat.leaves
+        };
+        let lights_upload = if flat.lights.is_empty() {
+            vec![GpuLight::zeroed()]
+        } else {
+            flat.lights
+        };
+
+        let (has_env, env_width, env_height, env_pixels_upload, env_cdfs_upload) =
+            if let Some(ref env) = scene.env {
+                let px: Vec<[f32; 4]> = env
+                    .pixels
+                    .iter()
+                    .zip(env.p_uv.iter())
+                    .map(|(c, &p)| [c.x as f32, c.y as f32, c.z as f32, p as f32])
+                    .collect();
+                let mut cdfs = Vec::with_capacity(env.marginal_cdf.len() + env.cond_cdf.len());
+                cdfs.extend(env.marginal_cdf.iter().map(|&v| v as f32));
+                cdfs.extend(env.cond_cdf.iter().map(|&v| v as f32));
+                (1u32, env.width as u32, env.height as u32, px, cdfs)
+            } else {
+                (0u32, 1u32, 1u32, vec![[0.0f32; 4]], vec![0.0f32])
+            };
+
+        let integrator_id = match scene.integrator {
+            Integrator::Naive => 0u32,
+            Integrator::Nee => 1u32,
+            Integrator::Mis => 2u32,
         };
 
         let cam_fields = camera_to_uniform_fields(camera);
@@ -312,6 +378,14 @@ impl GpuRenderer {
             sky: u32::from(scene.sky),
             bvh_root: flat.root,
             sphere_count,
+            integrator: integrator_id,
+            light_count,
+            has_env,
+            env_width,
+            env_height,
+            env_intensity: scene.env_intensity as f32,
+            _pad_u0: 0,
+            _pad_u1: 0,
         };
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -336,6 +410,9 @@ impl GpuRenderer {
         let spheres_buf = create_ro_storage("spheres", bytemuck::cast_slice(&spheres_upload));
         let nodes_buf = create_ro_storage("bvh-nodes", bytemuck::cast_slice(&nodes_upload));
         let leaves_buf = create_ro_storage("bvh-leaves", bytemuck::cast_slice(&leaves_upload));
+        let lights_buf = create_ro_storage("lights", bytemuck::cast_slice(&lights_upload));
+        let env_pixels_buf = create_ro_storage("env-pixels", bytemuck::cast_slice(&env_pixels_upload));
+        let env_cdfs_buf = create_ro_storage("env-cdfs", bytemuck::cast_slice(&env_cdfs_upload));
 
         let accum_size = (width as u64) * (height as u64) * 16;
         let accum_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -434,6 +511,36 @@ impl GpuRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -464,6 +571,18 @@ impl GpuRenderer {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: stats_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: lights_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: env_pixels_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: env_cdfs_buf.as_entire_binding(),
                 },
             ],
         });
@@ -670,9 +789,15 @@ impl GpuRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hdr::EnvMap;
     use crate::rng::Rng;
-    use crate::scene::{demo_camera, demo_scene, field_camera, field_scene, render_cpu, AccelMode, Ray};
+    use crate::scene::{
+        cornell_camera, cornell_scene, demo_camera, demo_scene, field_camera, field_scene,
+        materials_camera, materials_scene, render_cpu, AccelMode, Ray,
+    };
     use crate::vec3::Vec3;
+    use std::path::Path;
+    use std::sync::Arc;
 
     fn safe_inv_dir_f32(d: [f32; 3]) -> [f32; 3] {
         let f = |x: f32| {
@@ -850,7 +975,7 @@ mod tests {
             vec![Sphere {
                 center: Vec3::new(0.0, 0.0, -5.0),
                 radius: 1.0,
-                material: Material::Dielectric { ior: 1.5 },
+                material: Material::Dielectric { ior: 1.5, roughness: 0.0 },
             }],
             true,
             AccelMode::Bvh2,
@@ -1074,5 +1199,99 @@ mod tests {
             (0.99..=1.01).contains(&ray_ratio),
             "field ray count mismatch: cpu={cpu_rays}, gpu={gpu_rays}, ratio={ray_ratio:.4}"
         );
+    }
+
+    fn assert_cpu_gpu_match(
+        label: &str,
+        scene: &Scene,
+        cam: &Camera,
+        res: (usize, usize),
+        spp: u32,
+        depth: u32,
+        ray_tol: f64,
+    ) {
+        let (w, h) = res;
+        let Ok(mut gpu) = GpuRenderer::new(scene, cam, w as u32, h as u32) else {
+            eprintln!("skipping {label}: no GPU adapter available");
+            return;
+        };
+        gpu.set_depth(depth);
+        gpu.render_samples(spp);
+        let gpu_pixels = gpu.read_image();
+        let gpu_rays = gpu.total_rays();
+
+        let (cpu_pixels, cpu_rays) = render_cpu(scene, cam, w, h, spp, depth, 8);
+        assert_eq!(gpu_pixels.len(), cpu_pixels.len());
+        assert!(gpu_rays > (w * h) as u64 * spp as u64);
+
+        let to_gamma = |v: f64| v.clamp(0.0, 1.0).sqrt();
+        let mut mean_cpu = [0.0f64; 3];
+        let mut mean_gpu = [0.0f64; 3];
+        let mut sq_err = 0.0f64;
+
+        for (c, g) in cpu_pixels.iter().zip(gpu_pixels.iter()) {
+            assert!(g.x.is_finite() && g.y.is_finite() && g.z.is_finite());
+            let cg = [to_gamma(c.x), to_gamma(c.y), to_gamma(c.z)];
+            let gg = [to_gamma(g.x), to_gamma(g.y), to_gamma(g.z)];
+            for k in 0..3 {
+                mean_cpu[k] += cg[k];
+                mean_gpu[k] += gg[k];
+                let d = cg[k] - gg[k];
+                sq_err += d * d;
+            }
+        }
+
+        let n = cpu_pixels.len() as f64;
+        for k in 0..3 {
+            mean_cpu[k] /= n;
+            mean_gpu[k] /= n;
+        }
+        let rmse = (sq_err / (n * 3.0)).sqrt();
+        let mean_diff = [
+            (mean_cpu[0] - mean_gpu[0]).abs(),
+            (mean_cpu[1] - mean_gpu[1]).abs(),
+            (mean_cpu[2] - mean_gpu[2]).abs(),
+        ];
+        let ray_ratio = gpu_rays as f64 / cpu_rays as f64;
+
+        eprintln!(
+            "CPU vs GPU {label} ({w}x{h} @ {spp} spp): rmse={rmse:.5}, mean_diff={mean_diff:?}, cpu_rays={cpu_rays}, gpu_rays={gpu_rays}, ratio={ray_ratio:.4}"
+        );
+
+        assert!(
+            mean_diff.iter().all(|&d| d < 0.005),
+            "{label} mean per-channel difference too high: {mean_diff:?}"
+        );
+        assert!(rmse < 0.05, "{label} RMSE too high: {rmse}");
+        assert!(
+            (1.0 - ray_tol..=1.0 + ray_tol).contains(&ray_ratio),
+            "{label} ray count mismatch: cpu={cpu_rays}, gpu={gpu_rays}, ratio={ray_ratio:.4}"
+        );
+    }
+
+    #[test]
+    fn gpu_cornell_scene_matches_cpu_statistically() {
+        let (w, h) = (128usize, 72usize);
+        let cam = cornell_camera(w as f64 / h as f64);
+        let scene = cornell_scene(AccelMode::Bvh4);
+        assert_cpu_gpu_match("cornell", &scene, &cam, (w, h), 1024, 30, 0.02);
+    }
+
+    #[test]
+    fn gpu_materials_scene_matches_cpu_statistically() {
+        let (w, h) = (160usize, 90usize);
+        let cam = materials_camera(w as f64 / h as f64);
+        let hdr_path = Path::new("assets/venice_sunset_1k.hdr");
+        let env = if hdr_path.exists() {
+            Some(Arc::new(EnvMap::load_hdr(hdr_path).unwrap()))
+        } else {
+            Some(Arc::new(EnvMap::from_pixels(
+                16,
+                8,
+                vec![Color::new(0.8, 0.9, 1.0); 16 * 8],
+            )))
+        };
+        let scene = materials_scene(AccelMode::Bvh4).with_env(env, 1.0);
+        assert_cpu_gpu_match("materials", &scene, &cam, (w, h), 128, 30, 0.02);
     }
 }

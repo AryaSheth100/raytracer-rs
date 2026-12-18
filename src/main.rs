@@ -2,17 +2,23 @@
 //!
 //!     cargo run --release -- --width 800 --samples 100 --out render.ppm
 
+mod bsdf;
 mod bvh;
 #[cfg(feature = "gpu")]
 mod gpu;
+mod hdr;
 mod rng;
 mod scene;
 mod vec3;
 
+use hdr::EnvMap;
 use scene::{
-    demo_camera, demo_scene, field_camera, field_scene, render_cpu, Accel, AccelMode,
+    cornell_camera, cornell_scene, demo_camera, demo_scene, field_camera, field_scene,
+    materials_camera, materials_scene, render_cpu, Accel, AccelMode, Integrator,
 };
 use std::io::{BufWriter, Write};
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 use vec3::Color;
 
@@ -33,7 +39,19 @@ struct Args {
     threads: usize,
     bench: bool,
     backend: Backend,
+    integrator: Integrator,
+    env: Option<String>,
+    env_intensity: f64,
     compare: Option<(String, String)>,
+}
+
+fn parse_integrator(val: &str) -> Integrator {
+    match val {
+        "naive" => Integrator::Naive,
+        "nee" => Integrator::Nee,
+        "mis" => Integrator::Mis,
+        other => panic!("unknown integrator {other} (use naive, nee, or mis)"),
+    }
 }
 
 fn parse_accel(val: &str) -> AccelMode {
@@ -67,6 +85,9 @@ fn parse_args() -> Args {
     let mut threads = default_threads;
     let mut bench = false;
     let mut backend = Backend::Cpu;
+    let mut integrator = Integrator::Mis;
+    let mut env = None;
+    let mut env_intensity = 1.0f64;
     let mut compare = None;
 
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -110,6 +131,11 @@ fn parse_args() -> Args {
             "--spheres" => spheres = Some(val.parse().expect("spheres must be a number")),
             "--accel" => accel = parse_accel(val),
             "--backend" => backend = parse_backend(val),
+            "--integrator" => integrator = parse_integrator(val),
+            "--env" => env = Some(val.clone()),
+            "--env-intensity" => {
+                env_intensity = val.parse().expect("env-intensity must be a number");
+            }
             "--threads" => {
                 let t: usize = val.parse().expect("threads must be a number");
                 assert!(t >= 1, "threads must be >= 1");
@@ -131,6 +157,9 @@ fn parse_args() -> Args {
         threads,
         bench,
         backend,
+        integrator,
+        env,
+        env_intensity,
         compare,
     }
 }
@@ -294,13 +323,25 @@ fn main() -> std::io::Result<()> {
         }
     };
 
+    let env_map = args.env.as_ref().map(|p| {
+        let e = EnvMap::load_hdr(Path::new(p)).unwrap_or_else(|err| panic!("{err}"));
+        eprintln!(
+            "loaded HDR env {} ({}x{}, intensity={})",
+            p, e.width, e.height, args.env_intensity
+        );
+        Arc::new(e)
+    });
+
     let t_build = Instant::now();
     let aspect = w as f64 / h as f64;
-    let (scene, cam) = match args.scene.as_str() {
+    let (mut scene, cam) = match args.scene.as_str() {
         "demo" => (demo_scene(2026, scene_accel), demo_camera(aspect)),
         "field" => (field_scene(args.spheres, 2026, scene_accel), field_camera(aspect)),
-        other => panic!("unknown scene {other} (use demo or field)"),
+        "cornell" => (cornell_scene(scene_accel), cornell_camera(aspect)),
+        "materials" => (materials_scene(scene_accel), materials_camera(aspect)),
+        other => panic!("unknown scene {other} (use demo, field, cornell, or materials)"),
     };
+    scene = scene.with_env(env_map, args.env_intensity).with_integrator(args.integrator);
     let accel_name = match scene.accel() {
         Accel::Bvh4(b) => {
             eprintln!(

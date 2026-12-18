@@ -288,7 +288,7 @@ impl Bvh {
         if best_idx == usize::MAX {
             None
         } else {
-            Some(spheres[best_idx].make_hit(ray, closest))
+            Some(spheres[best_idx].make_hit(ray, closest, best_idx))
         }
     }
 }
@@ -722,7 +722,7 @@ impl Bvh4 {
         if best_idx == usize::MAX {
             None
         } else {
-            Some(spheres[best_idx].make_hit(ray, closest))
+            Some(spheres[best_idx].make_hit(ray, closest, best_idx))
         }
     }
 }

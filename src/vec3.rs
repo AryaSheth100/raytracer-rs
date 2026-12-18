@@ -35,6 +35,7 @@ impl Vec3 {
     pub fn hadamard(self, o: Vec3) -> Vec3 {
         Vec3::new(self.x * o.x, self.y * o.y, self.z * o.z)
     }
+    #[allow(dead_code)]
     pub fn near_zero(self) -> bool {
         self.x.abs() < 1e-8 && self.y.abs() < 1e-8 && self.z.abs() < 1e-8
     }
@@ -43,6 +44,7 @@ impl Vec3 {
         self - n * 2.0 * self.dot(n)
     }
     /// Refraction by Snell's law. `ratio` = n1 / n2. `self` and `n` must be unit vectors.
+    #[allow(dead_code)]
     pub fn refract(self, n: Vec3, ratio: f64) -> Vec3 {
         let cos_theta = (-self).dot(n).min(1.0);
         let perp = (self + n * cos_theta) * ratio;

@@ -27,6 +27,7 @@ impl Rng {
         lo + (hi - lo) * self.next_f64()
     }
 
+    #[allow(dead_code)]
     pub fn in_unit_sphere(&mut self) -> Vec3 {
         loop {
             let p = Vec3::new(
@@ -40,6 +41,7 @@ impl Rng {
         }
     }
 
+    #[allow(dead_code)]
     pub fn unit_vector(&mut self) -> Vec3 {
         self.in_unit_sphere().unit()
     }
