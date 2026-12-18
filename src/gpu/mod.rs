@@ -792,8 +792,9 @@ mod tests {
     use crate::hdr::EnvMap;
     use crate::rng::Rng;
     use crate::scene::{
-        cornell_camera, cornell_scene, demo_camera, demo_scene, field_camera, field_scene,
-        materials_camera, materials_scene, render_cpu, AccelMode, Ray,
+        cornell_camera, cornell_diffuse_scene, cornell_scene, demo_camera, demo_scene,
+        diffuse_env_camera, diffuse_env_scene, field_camera, field_scene, materials_camera,
+        materials_scene, render_cpu, AccelMode, Ray,
     };
     use crate::vec3::Vec3;
     use std::path::Path;
@@ -1293,5 +1294,31 @@ mod tests {
         };
         let scene = materials_scene(AccelMode::Bvh4).with_env(env, 1.0);
         assert_cpu_gpu_match("materials", &scene, &cam, (w, h), 128, 30, 0.02);
+    }
+
+    #[test]
+    fn gpu_cornell_diffuse_scene_matches_cpu_statistically() {
+        let (w, h) = (128usize, 72usize);
+        let cam = cornell_camera(w as f64 / h as f64);
+        let scene = cornell_diffuse_scene(AccelMode::Bvh4);
+        assert_cpu_gpu_match("cornell-diffuse", &scene, &cam, (w, h), 1024, 30, 0.02);
+    }
+
+    #[test]
+    fn gpu_diffuse_env_scene_matches_cpu_statistically() {
+        let (w, h) = (160usize, 90usize);
+        let cam = diffuse_env_camera(w as f64 / h as f64);
+        let hdr_path = Path::new("assets/venice_sunset_1k.hdr");
+        let env = if hdr_path.exists() {
+            Some(Arc::new(EnvMap::load_hdr(hdr_path).unwrap()))
+        } else {
+            Some(Arc::new(EnvMap::from_pixels(
+                16,
+                8,
+                vec![Color::new(0.8, 0.9, 1.0); 16 * 8],
+            )))
+        };
+        let scene = diffuse_env_scene(AccelMode::Bvh4).with_env(env, 1.0);
+        assert_cpu_gpu_match("diffuse-env", &scene, &cam, (w, h), 128, 30, 0.02);
     }
 }

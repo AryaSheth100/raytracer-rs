@@ -1,4 +1,7 @@
 /target
 *.ppm
+*.pfm
 *.png
 !docs/*.png
+validation/out/
+__pycache__/

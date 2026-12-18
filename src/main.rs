@@ -13,8 +13,9 @@ mod vec3;
 
 use hdr::EnvMap;
 use scene::{
-    cornell_camera, cornell_scene, demo_camera, demo_scene, field_camera, field_scene,
-    materials_camera, materials_scene, render_cpu, Accel, AccelMode, Integrator,
+    cornell_camera, cornell_diffuse_scene, cornell_scene, demo_camera, demo_scene,
+    diffuse_env_camera, diffuse_env_scene, field_camera, field_scene, materials_camera,
+    materials_scene, render_cpu, Accel, AccelMode, ExportConfig, Integrator,
 };
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -42,6 +43,8 @@ struct Args {
     integrator: Integrator,
     env: Option<String>,
     env_intensity: f64,
+    no_dof: bool,
+    export_scene: Option<String>,
     compare: Option<(String, String)>,
 }
 
@@ -88,6 +91,8 @@ fn parse_args() -> Args {
     let mut integrator = Integrator::Mis;
     let mut env = None;
     let mut env_intensity = 1.0f64;
+    let mut no_dof = false;
+    let mut export_scene = None;
     let mut compare = None;
 
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -96,6 +101,11 @@ fn parse_args() -> Args {
         match argv[i].as_str() {
             "--no-bvh" => {
                 accel = AccelMode::None;
+                i += 1;
+                continue;
+            }
+            "--no-dof" => {
+                no_dof = true;
                 i += 1;
                 continue;
             }
@@ -136,6 +146,7 @@ fn parse_args() -> Args {
             "--env-intensity" => {
                 env_intensity = val.parse().expect("env-intensity must be a number");
             }
+            "--export-scene" => export_scene = Some(val.clone()),
             "--threads" => {
                 let t: usize = val.parse().expect("threads must be a number");
                 assert!(t >= 1, "threads must be >= 1");
@@ -160,6 +171,8 @@ fn parse_args() -> Args {
         integrator,
         env,
         env_intensity,
+        no_dof,
+        export_scene,
         compare,
     }
 }
@@ -272,9 +285,139 @@ fn compare_ppm_bytes(a: &[u8], b: &[u8]) -> PpmDiff {
     }
 }
 
+/// Encode linear RGB pixels (top-to-bottom) as binary PFM (`PF`, little-endian `-1.0`,
+/// stored bottom-to-top per the Netpbm PFM convention).
+fn write_pfm<W: Write>(out: &mut W, w: usize, h: usize, pixels: &[Color]) -> std::io::Result<()> {
+    write!(out, "PF\n{w} {h}\n-1.0\n")?;
+    for j in (0..h).rev() {
+        let row = &pixels[j * w..(j + 1) * w];
+        for c in row {
+            out.write_all(&(c.x as f32).to_le_bytes())?;
+            out.write_all(&(c.y as f32).to_le_bytes())?;
+            out.write_all(&(c.z as f32).to_le_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+struct PfmImage {
+    width: usize,
+    height: usize,
+    /// Top-to-bottom linear RGB pixels.
+    pixels: Vec<[f32; 3]>,
+}
+
+fn parse_pfm(bytes: &[u8]) -> Result<PfmImage, String> {
+    let mut lines = Vec::new();
+    let mut pos = 0usize;
+    for _ in 0..3 {
+        let start = pos;
+        while pos < bytes.len() && bytes[pos] != b'\n' {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return Err("unexpected EOF in PFM header".into());
+        }
+        let s = std::str::from_utf8(&bytes[start..pos])
+            .map_err(|e| format!("invalid UTF-8 in PFM header: {e}"))?
+            .trim();
+        lines.push(s);
+        pos += 1;
+    }
+    if lines[0] != "PF" {
+        return Err(format!("expected PF PFM, got {:?}", lines[0]));
+    }
+    let dims: Vec<&str> = lines[1].split_whitespace().collect();
+    if dims.len() != 2 {
+        return Err(format!("invalid PFM dimensions line: {:?}", lines[1]));
+    }
+    let width: usize = dims[0].parse().map_err(|e| format!("invalid PFM width: {e}"))?;
+    let height: usize = dims[1]
+        .parse()
+        .map_err(|e| format!("invalid PFM height: {e}"))?;
+    let scale: f32 = lines[2]
+        .parse()
+        .map_err(|e| format!("invalid PFM scale: {e}"))?;
+    if scale == 0.0 || !scale.is_finite() {
+        return Err(format!("invalid PFM scale: {scale}"));
+    }
+    let little_endian = scale < 0.0;
+    let abs_scale = scale.abs();
+    let data = &bytes[pos..];
+    let expected = width * height * 12;
+    if data.len() != expected {
+        return Err(format!(
+            "PFM pixel byte length mismatch: expected {expected}, got {}",
+            data.len()
+        ));
+    }
+    let mut pixels = vec![[0.0f32; 3]; width * height];
+    for j in 0..height {
+        let dst_row = height - 1 - j;
+        for i in 0..width {
+            let off = (j * width + i) * 12;
+            let mut rgb = [0.0f32; 3];
+            for c in 0..3 {
+                let b: [u8; 4] = data[off + c * 4..off + (c + 1) * 4].try_into().unwrap();
+                let v = if little_endian {
+                    f32::from_le_bytes(b)
+                } else {
+                    f32::from_be_bytes(b)
+                };
+                rgb[c] = v * abs_scale;
+            }
+            pixels[dst_row * width + i] = rgb;
+        }
+    }
+    Ok(PfmImage {
+        width,
+        height,
+        pixels,
+    })
+}
+
 fn run_compare(path_a: &str, path_b: &str) -> std::io::Result<()> {
     let bytes_a = std::fs::read(path_a)?;
     let bytes_b = std::fs::read(path_b)?;
+    if bytes_a.starts_with(b"PF\n") || bytes_b.starts_with(b"PF\n") {
+        let img_a = parse_pfm(&bytes_a).unwrap_or_else(|e| panic!("{path_a}: {e}"));
+        let img_b = parse_pfm(&bytes_b).unwrap_or_else(|e| panic!("{path_b}: {e}"));
+        if (img_a.width, img_a.height) != (img_b.width, img_b.height) {
+            eprintln!(
+                "dimension mismatch: {path_a} is {}x{}, {path_b} is {}x{}",
+                img_a.width, img_a.height, img_b.width, img_b.height
+            );
+            std::process::exit(1);
+        }
+        let mut sq_sum = 0.0f64;
+        let mut bias_sum = [0.0f64; 3];
+        let mut abs_sum = [0.0f64; 3];
+        for (a, b) in img_a.pixels.iter().zip(img_b.pixels.iter()) {
+            for c in 0..3 {
+                let d = a[c] as f64 - b[c] as f64;
+                sq_sum += d * d;
+                bias_sum[c] += d;
+                abs_sum[c] += d.abs();
+            }
+        }
+        let n = img_a.pixels.len() as f64;
+        let rmse = (sq_sum / (n * 3.0)).sqrt();
+        println!(
+            "compare {} vs {} ({}x{}, linear PFM): rmse={:.5}, bias_rgb=({:+.5}, {:+.5}, {:+.5}), mean_abs_rgb=({:.5}, {:.5}, {:.5})",
+            path_a,
+            path_b,
+            img_a.width,
+            img_a.height,
+            rmse,
+            bias_sum[0] / n,
+            bias_sum[1] / n,
+            bias_sum[2] / n,
+            abs_sum[0] / n,
+            abs_sum[1] / n,
+            abs_sum[2] / n,
+        );
+        return Ok(());
+    }
     let img_a = parse_ppm(&bytes_a).unwrap_or_else(|e| panic!("{path_a}: {e}"));
     let img_b = parse_ppm(&bytes_b).unwrap_or_else(|e| panic!("{path_b}: {e}"));
     if (img_a.width, img_a.height) != (img_b.width, img_b.height) {
@@ -334,14 +477,38 @@ fn main() -> std::io::Result<()> {
 
     let t_build = Instant::now();
     let aspect = w as f64 / h as f64;
-    let (mut scene, cam) = match args.scene.as_str() {
+    let (mut scene, mut cam) = match args.scene.as_str() {
         "demo" => (demo_scene(2026, scene_accel), demo_camera(aspect)),
         "field" => (field_scene(args.spheres, 2026, scene_accel), field_camera(aspect)),
         "cornell" => (cornell_scene(scene_accel), cornell_camera(aspect)),
+        "cornell-diffuse" => (cornell_diffuse_scene(scene_accel), cornell_camera(aspect)),
         "materials" => (materials_scene(scene_accel), materials_camera(aspect)),
-        other => panic!("unknown scene {other} (use demo, field, cornell, or materials)"),
+        "diffuse-env" => (diffuse_env_scene(scene_accel), diffuse_env_camera(aspect)),
+        other => panic!(
+            "unknown scene {other} (use demo, field, cornell, cornell-diffuse, materials, or diffuse-env)"
+        ),
     };
+    if args.no_dof {
+        cam = cam.without_dof();
+    }
     scene = scene.with_env(env_map, args.env_intensity).with_integrator(args.integrator);
+
+    if let Some(ref json_path) = args.export_scene {
+        let json = scene.to_json(
+            &cam,
+            &ExportConfig {
+                name: &args.scene,
+                width: w,
+                height: h,
+                samples: args.samples,
+                depth: args.depth,
+                env_path: args.env.as_deref(),
+            },
+        );
+        std::fs::write(json_path, json)?;
+        eprintln!("exported scene JSON to {json_path}");
+        return Ok(());
+    }
     let accel_name = match scene.accel() {
         Accel::Bvh4(b) => {
             eprintln!(
@@ -430,9 +597,13 @@ fn main() -> std::io::Result<()> {
     );
 
     let mut out = BufWriter::new(std::fs::File::create(&args.out)?);
-    write!(out, "P6\n{w} {h}\n255\n")?;
-    for p in pixels {
-        out.write_all(&to_rgb(p))?;
+    if args.out.to_ascii_lowercase().ends_with(".pfm") {
+        write_pfm(&mut out, w, h, &pixels)?;
+    } else {
+        write!(out, "P6\n{w} {h}\n255\n")?;
+        for p in pixels {
+            out.write_all(&to_rgb(p))?;
+        }
     }
     eprintln!("wrote {}", args.out);
     Ok(())
@@ -461,5 +632,25 @@ mod tests {
         // Squared diffs: 0 + 0 + 0 + 9 + 16 + 0 = 25 across 6 channels => sqrt(25/6)
         assert!((diff.rmse_u8 - (25.0f64 / 6.0).sqrt()).abs() < 1e-9);
         assert_eq!(diff.max_abs_diff_u8, 4);
+    }
+
+    #[test]
+    fn pfm_write_and_parse_roundtrip() {
+        let pixels = vec![
+            Color::new(0.1, 0.2, 0.3),   // top-left (j=0, i=0)
+            Color::new(1.5, 2.5, 3.5),   // top-right (j=0, i=1)
+            Color::new(4.0, 0.0, 0.5),   // bottom-left (j=1, i=0)
+            Color::new(0.25, 0.5, 0.75), // bottom-right (j=1, i=1)
+        ];
+        let mut buf = Vec::new();
+        write_pfm(&mut buf, 2, 2, &pixels).unwrap();
+        let parsed = parse_pfm(&buf).unwrap();
+        assert_eq!(parsed.width, 2);
+        assert_eq!(parsed.height, 2);
+        for (orig, read) in pixels.iter().zip(parsed.pixels.iter()) {
+            assert!((orig.x as f32 - read[0]).abs() < 1e-6);
+            assert!((orig.y as f32 - read[1]).abs() < 1e-6);
+            assert!((orig.z as f32 - read[2]).abs() < 1e-6);
+        }
     }
 }

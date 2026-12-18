@@ -121,6 +121,15 @@ pub struct Scene {
     accel: Accel,
 }
 
+pub struct ExportConfig<'a> {
+    pub name: &'a str,
+    pub width: usize,
+    pub height: usize,
+    pub samples: u32,
+    pub depth: u32,
+    pub env_path: Option<&'a str>,
+}
+
 impl Scene {
     /// Build a scene and its default 4-wide bounding volume hierarchy (BVH4).
     #[allow(dead_code)]
@@ -375,6 +384,74 @@ impl Scene {
         self.trace_counted(ray, depth, rng, &mut count)
     }
 
+    /// Export scene and camera description as JSON for independent reference renderers.
+    pub fn to_json(&self, cam: &Camera, cfg: &ExportConfig<'_>) -> String {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(2048);
+        let integrator_str = match self.integrator {
+            Integrator::Naive => "naive",
+            Integrator::Nee => "nee",
+            Integrator::Mis => "mis",
+        };
+        let env_json = match cfg.env_path {
+            Some(p) => format!("\"{}\"", p.replace('\\', "\\\\").replace('"', "\\\"")),
+            None => "null".to_string(),
+        };
+        writeln!(out, "{{").unwrap();
+        writeln!(out, "  \"scene\": \"{}\",", cfg.name).unwrap();
+        writeln!(out, "  \"width\": {},", cfg.width).unwrap();
+        writeln!(out, "  \"height\": {},", cfg.height).unwrap();
+        writeln!(out, "  \"samples\": {},", cfg.samples).unwrap();
+        writeln!(out, "  \"depth\": {},", cfg.depth).unwrap();
+        writeln!(out, "  \"integrator\": \"{integrator_str}\",").unwrap();
+        writeln!(out, "  \"sky\": {},", self.sky).unwrap();
+        writeln!(out, "  \"env\": {env_json},").unwrap();
+        writeln!(out, "  \"env_intensity\": {},", self.env_intensity).unwrap();
+        writeln!(out, "  \"camera\": {{").unwrap();
+        writeln!(
+            out,
+            "    \"from\": [{}, {}, {}],",
+            cam.origin.x, cam.origin.y, cam.origin.z
+        )
+        .unwrap();
+        writeln!(out, "    \"at\": [{}, {}, {}],", cam.at.x, cam.at.y, cam.at.z).unwrap();
+        writeln!(out, "    \"up\": [0.0, 1.0, 0.0],").unwrap();
+        writeln!(out, "    \"vfov_deg\": {},", cam.vfov_deg).unwrap();
+        writeln!(out, "    \"aspect\": {},", cam.aspect).unwrap();
+        writeln!(out, "    \"aperture\": {}", cam.aperture).unwrap();
+        writeln!(out, "  }},").unwrap();
+        writeln!(out, "  \"spheres\": [").unwrap();
+        for (idx, sp) in self.spheres.iter().enumerate() {
+            let comma = if idx + 1 < self.spheres.len() { "," } else { "" };
+            let mat_json = match sp.material {
+                Material::Lambertian { albedo } => format!(
+                    "{{\"type\": \"lambertian\", \"albedo\": [{}, {}, {}]}}",
+                    albedo.x, albedo.y, albedo.z
+                ),
+                Material::Metal { albedo, roughness } => format!(
+                    "{{\"type\": \"metal\", \"albedo\": [{}, {}, {}], \"roughness\": {roughness}}}",
+                    albedo.x, albedo.y, albedo.z
+                ),
+                Material::Dielectric { ior, roughness } => {
+                    format!("{{\"type\": \"dielectric\", \"ior\": {ior}, \"roughness\": {roughness}}}")
+                }
+                Material::Emissive { color } => format!(
+                    "{{\"type\": \"emissive\", \"color\": [{}, {}, {}]}}",
+                    color.x, color.y, color.z
+                ),
+            };
+            writeln!(
+                out,
+                "    {{\"center\": [{}, {}, {}], \"radius\": {}, \"material\": {mat_json}}}{comma}",
+                sp.center.x, sp.center.y, sp.center.z, sp.radius
+            )
+            .unwrap();
+        }
+        writeln!(out, "  ]").unwrap();
+        writeln!(out, "}}").unwrap();
+        out
+    }
+
     fn background(&self, ray: &Ray) -> Color {
         if let Some(ref env) = self.env {
             return env.eval(ray.dir.unit()) * self.env_intensity;
@@ -513,6 +590,10 @@ fn sphere_cone_pdf_on_hit(origin: Point, center: Point, radius: f64) -> f64 {
 #[derive(Clone, Copy, Debug)]
 pub struct Camera {
     pub origin: Point,
+    pub at: Point,
+    pub vfov_deg: f64,
+    pub aspect: f64,
+    pub aperture: f64,
     pub lower_left: Point,
     pub horizontal: Vec3,
     pub vertical: Vec3,
@@ -534,6 +615,10 @@ impl Camera {
         let vertical = v * view_h * focus;
         Camera {
             origin: from,
+            at,
+            vfov_deg,
+            aspect,
+            aperture,
             lower_left: from - horizontal / 2.0 - vertical / 2.0 - w * focus,
             horizontal,
             vertical,
@@ -541,6 +626,12 @@ impl Camera {
             v,
             lens_radius: aperture / 2.0,
         }
+    }
+
+    pub fn without_dof(mut self) -> Camera {
+        self.aperture = 0.0;
+        self.lens_radius = 0.0;
+        self
     }
 
     /// Ray through image coordinates (s, t) in [0,1]². Jittering the origin
@@ -699,11 +790,9 @@ pub fn field_camera(aspect: f64) -> Camera {
     )
 }
 
-/// Smallpt-style Cornell box built from large spheres, with one small emissive
-/// sphere light, a rough GGX metal ball, and a glass ball.
-pub fn cornell_scene(accel: AccelMode) -> Scene {
+fn cornell_base_spheres() -> Vec<Sphere> {
     let r = 1000.0;
-    let spheres = vec![
+    vec![
         // Left wall (red)
         Sphere {
             center: Vec3::new(-2.5 - r, 2.5, -2.5),
@@ -752,25 +841,31 @@ pub fn cornell_scene(accel: AccelMode) -> Scene {
                 color: Color::new(110.0, 92.0, 72.0),
             },
         },
-        // Rough GGX metal ball
-        Sphere {
-            center: Vec3::new(-1.05, 0.9, -3.2),
-            radius: 0.9,
-            material: Material::Metal {
-                albedo: Color::new(0.95, 0.76, 0.45),
-                roughness: 0.22,
-            },
+    ]
+}
+
+/// Smallpt-style Cornell box built from large spheres, with one small emissive
+/// sphere light, a rough GGX metal ball, and a glass ball.
+pub fn cornell_scene(accel: AccelMode) -> Scene {
+    let mut spheres = cornell_base_spheres();
+    // Rough GGX metal ball
+    spheres.push(Sphere {
+        center: Vec3::new(-1.05, 0.9, -3.2),
+        radius: 0.9,
+        material: Material::Metal {
+            albedo: Color::new(0.95, 0.76, 0.45),
+            roughness: 0.22,
         },
-        // Glass ball
-        Sphere {
-            center: Vec3::new(1.05, 0.9, -2.1),
-            radius: 0.9,
-            material: Material::Dielectric {
-                ior: 1.5,
-                roughness: 0.0,
-            },
+    });
+    // Glass ball
+    spheres.push(Sphere {
+        center: Vec3::new(1.05, 0.9, -2.1),
+        radius: 0.9,
+        material: Material::Dielectric {
+            ior: 1.5,
+            roughness: 0.0,
         },
-    ];
+    });
     Scene::with_accel(spheres, false, accel)
 }
 
@@ -779,6 +874,48 @@ pub fn cornell_camera(aspect: f64) -> Camera {
         Vec3::new(0.0, 2.5, 4.3),
         Vec3::new(0.0, 2.45, -2.5),
         42.0,
+        aspect,
+        0.0,
+    )
+}
+
+/// Diffuse-only variant of the Cornell box (no metal or glass spheres).
+pub fn cornell_diffuse_scene(accel: AccelMode) -> Scene {
+    let mut spheres = cornell_base_spheres();
+    spheres.push(Sphere {
+        center: Vec3::new(-1.05, 0.9, -3.2),
+        radius: 0.9,
+        material: Material::Lambertian {
+            albedo: Color::new(0.73, 0.73, 0.73),
+        },
+    });
+    spheres.push(Sphere {
+        center: Vec3::new(1.05, 0.9, -2.1),
+        radius: 0.9,
+        material: Material::Lambertian {
+            albedo: Color::new(0.73, 0.73, 0.73),
+        },
+    });
+    Scene::with_accel(spheres, false, accel)
+}
+
+/// Simple diffuse sphere lit by an HDR environment map (for HDRI validation).
+pub fn diffuse_env_scene(accel: AccelMode) -> Scene {
+    let spheres = vec![Sphere {
+        center: Vec3::new(0.0, 0.0, 0.0),
+        radius: 1.0,
+        material: Material::Lambertian {
+            albedo: Color::new(0.7, 0.7, 0.7),
+        },
+    }];
+    Scene::with_accel(spheres, false, accel)
+}
+
+pub fn diffuse_env_camera(aspect: f64) -> Camera {
+    Camera::new(
+        Vec3::new(0.0, 0.0, 3.6),
+        Vec3::new(0.0, 0.0, 0.0),
+        40.0,
         aspect,
         0.0,
     )
@@ -866,8 +1003,8 @@ pub fn render_cpu(
                     for i in 0..w {
                         let mut c = Color::default();
                         for _ in 0..samples {
-                            let u = (i as f64 + rng.next_f64()) / (w.max(2) - 1) as f64;
-                            let v = ((h - 1 - j) as f64 + rng.next_f64()) / (h.max(2) - 1) as f64;
+                            let u = (i as f64 + rng.next_f64()) / w as f64;
+                            let v = ((h - 1 - j) as f64 + rng.next_f64()) / h as f64;
                             c += scene.trace_counted(
                                 &cam.ray(u, v, &mut rng),
                                 depth,
@@ -1098,6 +1235,69 @@ mod tests {
         assert!(
             dx < 0.03 && dy < 0.03 && dz < 0.03,
             "cornell naive vs mis mean diverged: mis={m_mis:?}, naive={m_naive:?}, diff=({dx}, {dy}, {dz})"
+        );
+    }
+
+    #[test]
+    fn scene_export_json_contains_camera_and_materials() {
+        let cam = cornell_camera(16.0 / 9.0);
+        let scene = cornell_scene(AccelMode::Bvh4);
+        let json = scene.to_json(
+            &cam,
+            &ExportConfig {
+                name: "cornell",
+                width: 320,
+                height: 180,
+                samples: 64,
+                depth: 30,
+                env_path: Some("assets/venice_sunset_1k.hdr"),
+            },
+        );
+        assert!(json.contains("\"scene\": \"cornell\""));
+        assert!(json.contains("\"vfov_deg\": 42"));
+        assert!(json.contains("\"type\": \"lambertian\""));
+        assert!(json.contains("\"type\": \"metal\""));
+        assert!(json.contains("\"type\": \"dielectric\""));
+        assert!(json.contains("\"type\": \"emissive\""));
+        assert!(json.contains("\"env\": \"assets/venice_sunset_1k.hdr\""));
+    }
+
+    #[test]
+    fn subpixel_uv_covers_unit_square_without_off_by_one_shift() {
+        // Regression test: pixel sampling must divide by (w, h), not (w-1, h-1),
+        // so that u, v stay in [0, 1) and match standard box-filter pixel centers.
+        // Place a camera looking at -Z with an orthographic-like check on pixel (w-1, 0)
+        // vs a symmetric scene: left half white, right half black? Better: check a
+        // tiny 2x2 render of a centered white emissive sphere where symmetric pixels
+        // (0,0), (1,0), (0,1), (1,1) must all have identical expected radiance.
+        let cam = Camera::new(
+            Vec3::new(0.0, 0.0, 4.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            45.0,
+            1.0,
+            0.0,
+        );
+        let scene = Scene::with_accel(
+            vec![Sphere {
+                center: Vec3::new(0.0, 0.0, 0.0),
+                radius: 1.0,
+                material: Material::Emissive {
+                    color: Color::new(1.0, 1.0, 1.0),
+                },
+            }],
+            false,
+            AccelMode::Bvh4,
+        );
+        let (px, _) = render_cpu(&scene, &cam, 4, 4, 512, 2, 2);
+        // Top-left (0,0) and bottom-right (3,3) must match by symmetry!
+        // With the old (w-1) bug, pixel (3,0) mapped outside [0,1) and broke symmetry.
+        let tl = px[0].x;
+        let tr = px[3].x;
+        let bl = px[3 * 4].x;
+        let br = px[3 * 4 + 3].x;
+        assert!(
+            (tl - tr).abs() < 0.05 && (tl - bl).abs() < 0.05 && (tl - br).abs() < 0.05,
+            "camera pixel symmetry broken: tl={tl}, tr={tr}, bl={bl}, br={br}"
         );
     }
 }

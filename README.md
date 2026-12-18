@@ -15,7 +15,7 @@ A multithreaded **path tracer** in Rust with **zero dependencies**. It simulates
 - **4-wide SIMD bounding volume hierarchy (BVH4)** collapsed from a binary SAH tree, with SoA `f32` child boxes and `x86_64` SSE intrinsics (plus a portable scalar fallback): renders a 10,000-sphere scene **178× faster** than brute force
 - **Parallel rendering** across all CPU cores using scoped threads and an atomic work queue, plus an optional **`wgpu` GPU compute backend** (`--features gpu --backend gpu`) reaching **2.76 Grays/s** on an AMD RX 9070 XT
 - Hand-written vector math and PRNG (xorshift64\* on CPU, PCG hash on GPU)
-- 34 default unit tests (40 with `--features gpu`) covering intersection math, Snell's law, the RNG, GGX VNDF integration & reciprocity, white furnace energy conservation (`naive`/`nee`/`mis`), sphere cone & HDR CDF sampling, BVH2/BVH4/flattened GPU BVH against brute force, SIMD vs scalar box tests, PPM comparison, and CPU-vs-GPU statistical equivalence across `demo`, `field`, `cornell`, and `materials`
+- 37 default unit tests (45 with `--features gpu`) covering intersection math, Snell's law, the RNG, GGX VNDF integration & reciprocity, white furnace energy conservation (`naive`/`nee`/`mis`), sphere cone & HDR CDF sampling, BVH2/BVH4/flattened GPU BVH against brute force, SIMD vs scalar box tests, PPM/PFM comparison, scene JSON export, sub-pixel UV symmetry, and CPU-vs-GPU statistical equivalence across `demo`, `field`, `cornell`, `cornell-diffuse`, `materials`, and `diffuse-env`
 
 ## Usage
 
@@ -31,7 +31,7 @@ cargo test --release
 cargo test --release --features gpu
 ```
 
-Flags: `--width` (height is 16:9), `--samples` per pixel, `--depth` (max bounces), `--out`, `--scene demo|field|cornell|materials`, `--spheres N` (size of the `field` scene), `--integrator naive|nee|mis` (default `mis`), `--env path.hdr` (Radiance `.hdr` equirectangular environment map), `--env-intensity F` (default `1.0`), `--accel bvh4|bvh2|none` (default `bvh4`), `--no-bvh` (alias for `--accel none`), `--threads N`, `--backend cpu|gpu` (default `cpu`; requires `--features gpu` for `gpu`), `--bench` (or `bench` subcommand — renders a fixed benchmark scene without writing a PPM and reports total primary + bounce rays and Mrays/s), `--compare a.ppm b.ppm` (computes RMSE and per-channel mean absolute difference between two binary PPMs). Output is a binary PPM, which most image viewers open; convert with Python PIL if needed.
+Flags: `--width` (height is 16:9), `--samples` per pixel, `--depth` (max bounces), `--out` (`.ppm` for gamma-2 8-bit PPM, or `.pfm` for linear float32 Portable Float Map), `--scene demo|field|cornell|cornell-diffuse|materials|diffuse-env`, `--spheres N` (size of the `field` scene), `--integrator naive|nee|mis` (default `mis`), `--env path.hdr` (Radiance `.hdr` equirectangular environment map), `--env-intensity F` (default `1.0`), `--no-dof` (force pinhole camera), `--export-scene scene.json` (export scene/camera/materials as JSON and exit), `--accel bvh4|bvh2|none` (default `bvh4`), `--no-bvh` (alias for `--accel none`), `--threads N`, `--backend cpu|gpu` (default `cpu`; requires `--features gpu` for `gpu`), `--bench` (or `bench` subcommand — renders a fixed benchmark scene without writing an image and reports total primary + bounce rays and Mrays/s), `--compare a b` (compares two binary PPMs or two linear PFMs and prints RMSE and per-channel bias/difference). Output defaults to binary PPM (`.ppm`), or linear float32 PFM when `--out` ends with `.pfm`.
 
 ## How it works
 
@@ -146,11 +146,85 @@ Behind the optional `gpu` Cargo feature (`wgpu`, `pollster`, `bytemuck` — keep
 ### Making it look right
 The renderer works in *linear* light, but monitors expect gamma-encoded values. Taking the square root of each channel (gamma 2) before converting to 0–255 is what keeps the image from looking too dark.
 
+## Validation
+
+Both CPU and GPU backends are validated in **linear HDR space** (`.pfm`, 32-bit float per channel) against **Mitsuba 3** (`3.9.1`, `scalar_rgb` variant).
+
+### Methodology
+
+- **Single source of truth (`--export-scene`)**: Scenes are exported directly from `raytracer-rs` to JSON (`--export-scene scene.json`) and loaded by [`validation/mitsuba_scenes.py`](validation/mitsuba_scenes.py), ensuring identical camera parameters (pinhole, vertical FOV), sphere geometry, materials, and environment paths.
+- **Exact BSDF & integrator mapping**:
+  - `Lambertian` → Mitsuba `diffuse`, `Emissive` → `area` emitter on a black `diffuse` sphere (so the light does not reflect bounce rays), `Dielectric` → `dielectric` (`roughness < 1e-3`) or GGX `roughdielectric` ($\alpha = \text{roughness}^2$).
+  - `Metal` → Mitsuba `principled` (`metallic = 1.0`, `specular = 0.5`, `base_color = albedo`, `roughness = r`), which uses $\alpha = r^2$ and Schlick Fresnel ($F_0 = \text{albedo}$) matching our `Material::Metal`. (Unlike Mitsuba's `roughconductor`, `principled` matches our Schlick Fresnel.)
+  - Environment map → Mitsuba `envmap` with `to_world` rotated $-90^\circ$ around $+Y$ (our `EnvMap` places $u = 0$ at $+X$ via $\text{atan2}(z, x)$, whereas Mitsuba places $u = 0$ at $-Z$).
+  - Path depth & RR → Mitsuba `path` integrator with `max_depth = depth + 1` (Mitsuba `max_depth = 1` evaluates only direct emission on primary hits, whereas our `depth = 1` includes primary misses and NEE) and `rr_depth = 1000` (Russian roulette disabled in the reference; our RR is unbiased).
+- **Bug found & fixed during validation**: `render_cpu` and `pathtracer.wgsl` originally divided jittered sub-pixel coordinates `(i + rand)` and `(h - 1 - j + rand)` by `(w - 1, h - 1)` instead of `(w, h)`. That shifted and stretched pixel centers by ~0.5–1 px relative to standard `[0, 1)` box-filter sampling, causing high-contrast edge rings (RMSE `1.66` on `cornell-diffuse` at 512 spp). Fixing the divisor to `(w, h)` on both CPU and GPU (with a symmetry regression test) reduced `cornell-diffuse` RMSE by **15×** (`1.66 → 0.11` at 512 spp) and `diffuse-env` RMSE by **3.6×** (`0.032 → 0.009`).
+- **Remaining convention difference**: Mitsuba uses separable Smith masking-shadowing $G_1(w_o)G_1(w_i)$ in `principled` and `roughdielectric`, whereas our BSDF uses height-correlated Smith $G_2(w_o, w_i) = (1 + \Lambda(w_o) + \Lambda(w_i))^{-1}$. At grazing angles on high-roughness spheres (`materials`), $G_2$ predicts slightly higher reflectance than $G_1 G_1$, visible as a faint rim in the `materials` error heatmap.
+
+### Mitsuba 3 comparison (320×180, linear PFM)
+
+Measured on **AMD Ryzen 9 5900XT (32 threads)** and **AMD Radeon RX 9070 XT (Vulkan RADV)**:
+
+| Scene | SPP | Backend | Linear RMSE | NRMSE | relMSE ($\epsilon = 10^{-3}$) | Mean bias (R, G, B) |
+|---|---:|---|---:|---:|---:|---:|
+| `diffuse-env` (HDRI) | 4096 | CPU | 0.00319 | 0.52% | 0.00013 | (-0.00021, +0.00006, +0.00031) |
+| `diffuse-env` (HDRI) | 4096 | GPU | 0.00353 | 0.58% | 0.00017 | (-0.00026, +0.00009, +0.00040) |
+| `cornell-diffuse` | 2048 | CPU | 0.04061 | 5.23% | 0.00420 | (-0.00038, -0.00022, -0.00018) |
+| `cornell-diffuse` | 2048 | GPU | 0.04319 | 5.56% | 0.00414 | (-0.00026, -0.00022, -0.00016) |
+| `cornell` (metal + glass) | 2048 | CPU | 0.05504 | 6.98% | 0.00824 | (-0.00033, -0.00029, -0.00027) |
+| `cornell` (metal + glass) | 2048 | GPU | 0.05063 | 6.42% | 0.00829 | (-0.00001, -0.00015, -0.00011) |
+| `materials` (HDRI) | 4096 | CPU | 0.03469 | 11.45% | 0.00261 | (-0.00015, +0.00014, +0.00027) |
+| `materials` (HDRI) | 4096 | GPU | 0.02570 | 8.48% | 0.00308 | (+0.00015, +0.00019, +0.00030) |
+
+Per-channel mean bias is within **0.08%** across all four scenes on both CPU and GPU.
+
+![Diffuse sphere HDRI validation heatmap](docs/heatmap_diffuse_env.jpg)
+![Cornell diffuse validation heatmap](docs/heatmap_cornell_diffuse.jpg)
+![Cornell full validation heatmap](docs/heatmap_cornell.jpg)
+![Materials HDRI validation heatmap](docs/heatmap_materials.jpg)
+
+### Monte Carlo convergence analysis
+
+[`validation/convergence.py`](validation/convergence.py) renders `cornell` (320×180, GPU RX 9070 XT) with `naive`, `nee`, and `mis` from `1` to `1024` spp and measures linear RMSE against both a `32,768`-spp `mis` self-reference and the `2,048`-spp Mitsuba reference:
+
+![Monte Carlo convergence plot](docs/convergence.png)
+
+| Integrator | Slope (RMSE vs spp, self ref) | Slope (RMSE vs spp, Mitsuba 1–128 spp) | Slope (RMSE vs GPU time) | RMSE @ 1024 spp |
+|---|---:|---:|---:|---:|
+| `naive` | **-0.4952** | -0.4914 | -0.6709 | 0.15608 |
+| `nee` | **-0.5049** | -0.5036 | -0.6560 | 0.05465 |
+| `mis` | **-0.5058** | -0.5051 | -0.6539 | **0.05459** |
+
+All three integrators closely follow the theoretical Monte Carlo $O(N^{-1/2})$ slope (`-0.50`), with `mis` achieving **2.86× lower RMSE** than `naive` at equal spp (and ~2.15× lower RMSE at ~0.15–0.16 s equal GPU time: `0.0726` at 512 spp in `0.152 s` vs `0.1561` at 1024 spp in `0.161 s`). The GPU time slope is slightly steeper than `-0.50` because low-spp dispatches (`1–4` spp) include ~0.8 ms of fixed command-submission latency and boost clocks ramp up on longer runs.
+
+### Reproducing validation & convergence
+
+```bash
+# 1. Create Python venv outside the repo and install Mitsuba 3 + plotting deps
+python3 -m venv /tmp/rt-mitsuba-venv
+/tmp/rt-mitsuba-venv/bin/pip install mitsuba numpy matplotlib pillow
+
+# 2. Build with GPU support
+cargo build --release --features gpu
+mkdir -p validation/out
+
+# 3. Export scene JSON, render CPU + GPU + Mitsuba PFMs, and compare (example: cornell)
+./target/release/raytracer-rs --scene cornell --width 320 --samples 2048 --export-scene validation/out/cornell.json
+./target/release/raytracer-rs --scene cornell --width 320 --samples 2048 --backend cpu --out validation/out/cornell_cpu.pfm
+./target/release/raytracer-rs --scene cornell --width 320 --samples 2048 --backend gpu --out validation/out/cornell_gpu.pfm
+/tmp/rt-mitsuba-venv/bin/python validation/mitsuba_scenes.py --scene-json validation/out/cornell.json --samples 2048 --out validation/out/cornell_mi.pfm
+/tmp/rt-mitsuba-venv/bin/python validation/compare.py --ref validation/out/cornell_mi.pfm --test cpu=validation/out/cornell_cpu.pfm gpu=validation/out/cornell_gpu.pfm --heatmap-dir validation/out --prefix cornell
+
+# For HDRI scenes (diffuse-env, materials), pass --env assets/venice_sunset_1k.hdr (4096 spp)
+# 4. Run convergence sweep and regenerate docs/convergence.png
+/tmp/rt-mitsuba-venv/bin/python validation/convergence.py
+```
+
 ## Project layout
 
 ```
-src/main.rs             # CLI, backend dispatch, PPM writer & --compare tool
-src/scene.rs            # camera, scenes (demo/field/cornell/materials), NEE/MIS path tracer
+src/main.rs             # CLI, backend dispatch, PPM/PFM writers & --compare tool
+src/scene.rs            # camera, scenes (demo/field/cornell/cornell-diffuse/materials/diffuse-env), JSON export, NEE/MIS path tracer
 src/bsdf.rs             # BSDF interface, GGX microfacet (Heitz VNDF, Smith G2, Walter 2007)
 src/hdr.rs              # zero-dependency Radiance .hdr loader & 2D CDF env-map importance sampling
 src/bvh.rs              # AABB, SAH binary BVH2, collapsed SoA BVH4 + SSE/scalar 4-box test
@@ -158,6 +232,9 @@ src/vec3.rs             # vector math, reflect/refract
 src/rng.rs              # xorshift64* PRNG + sampling helpers
 src/gpu/mod.rs          # wgpu GpuRenderer, BVH/light/env-CDF upload, progressive dispatch & readback
 src/gpu/pathtracer.wgsl # WGSL compute path tracer (BVH, GGX VNDF, NEE+MIS, env CDFs, PCG, ray counter)
+validation/mitsuba_scenes.py # Mitsuba 3 (scalar_rgb) scene builder from --export-scene JSON
+validation/compare.py   # linear PFM RMSE / NRMSE / relMSE / bias & false-color error heatmaps
+validation/convergence.py # naive/nee/mis log-log convergence sweep & docs/convergence.png
 assets/                 # CC0 Poly Haven 1k HDRI (venice_sunset_1k.hdr)
 scripts/bench_scaling.sh # thread-scaling benchmark (1..32 threads, markdown table)
 ```

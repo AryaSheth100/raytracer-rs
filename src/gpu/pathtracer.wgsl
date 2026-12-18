@@ -1050,8 +1050,8 @@ fn main(
 
     if (px < params.width && py < params.height) {
         let pixel_idx = py * params.width + px;
-        let denom_w = f32(max(params.width, 2u) - 1u);
-        let denom_h = f32(max(params.height, 2u) - 1u);
+        let denom_w = f32(params.width);
+        let denom_h = f32(params.height);
         var color_sum = vec3<f32>(0.0, 0.0, 0.0);
 
         for (var s: u32 = 0u; s < params.batch_samples; s = s + 1u) {
