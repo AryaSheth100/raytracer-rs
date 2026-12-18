@@ -37,6 +37,8 @@ enum Backend {
 
 struct Args {
     width: usize,
+    height: Option<usize>,
+    aspect: Option<f64>,
     samples: u32,
     depth: u32,
     out: String,
@@ -56,6 +58,32 @@ struct Args {
     denoise: DenoiseMode,
     aov_out: Option<String>,
     firefly_threshold: Option<f64>,
+}
+
+fn parse_aspect(val: &str) -> f64 {
+    if let Some((a, b)) = val.split_once(':') {
+        let w: f64 = a.parse().expect("aspect numerator must be a number");
+        let h: f64 = b.parse().expect("aspect denominator must be a number");
+        assert!(w > 0.0 && h > 0.0, "aspect ratio must be > 0");
+        w / h
+    } else {
+        let r: f64 = val.parse().expect("aspect must be a number or W:H");
+        assert!(r > 0.0, "aspect ratio must be > 0");
+        r
+    }
+}
+
+fn resolve_dimensions(width: usize, height: Option<usize>, aspect: Option<f64>) -> (usize, usize) {
+    assert!(width >= 1, "width must be >= 1");
+    let h = if let Some(h) = height {
+        assert!(h >= 1, "height must be >= 1");
+        h
+    } else if let Some(a) = aspect {
+        ((width as f64 / a).round() as usize).max(1)
+    } else {
+        (width * 9 / 16).max(1)
+    };
+    (width, h)
 }
 
 fn parse_denoise(val: &str) -> DenoiseMode {
@@ -97,6 +125,8 @@ fn parse_args() -> Args {
         .map(|n| n.get())
         .unwrap_or(4);
     let mut width = None;
+    let mut height = None;
+    let mut aspect = None;
     let mut samples = None;
     let mut depth = None;
     let mut out = None;
@@ -161,6 +191,8 @@ fn parse_args() -> Args {
             .unwrap_or_else(|| panic!("{} needs a value", argv[i]));
         match argv[i].as_str() {
             "--width" => width = Some(val.parse().expect("width must be a number")),
+            "--height" => height = Some(val.parse().expect("height must be a number")),
+            "--aspect" => aspect = Some(parse_aspect(val)),
             "--samples" => samples = Some(val.parse().expect("samples must be a number")),
             "--depth" => depth = Some(val.parse().expect("depth must be a number")),
             "--out" => out = Some(val.clone()),
@@ -194,6 +226,8 @@ fn parse_args() -> Args {
 
     Args {
         width: width.unwrap_or(if bench { 640 } else { 600 }),
+        height,
+        aspect,
         samples: samples.unwrap_or(if bench { 128 } else { 50 }),
         depth: depth.unwrap_or(30),
         out: out.unwrap_or_else(|| "render.ppm".into()),
@@ -518,7 +552,7 @@ fn main() -> std::io::Result<()> {
         return run_compare(path_a, path_b);
     }
 
-    let (w, h) = (args.width, args.width * 9 / 16);
+    let (w, h) = resolve_dimensions(args.width, args.height, args.aspect);
     let scene_accel = match args.backend {
         Backend::Cpu => args.accel,
         Backend::Gpu => {
@@ -819,5 +853,16 @@ mod tests {
             assert!((orig.y as f32 - read[1]).abs() < 1e-6);
             assert!((orig.z as f32 - read[2]).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn height_and_aspect_resolution() {
+        assert_eq!(resolve_dimensions(1280, None, None), (1280, 720));
+        assert_eq!(resolve_dimensions(1024, Some(1024), None), (1024, 1024));
+        assert_eq!(resolve_dimensions(1024, Some(512), Some(1.0)), (1024, 512));
+        assert_eq!(resolve_dimensions(960, None, Some(parse_aspect("1:1"))), (960, 960));
+        assert_eq!(resolve_dimensions(800, None, Some(parse_aspect("4:3"))), (800, 600));
+        assert!((parse_aspect("16:9") - 16.0 / 9.0).abs() < 1e-12);
+        assert!((parse_aspect("1.5") - 1.5).abs() < 1e-12);
     }
 }

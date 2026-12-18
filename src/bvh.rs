@@ -9,12 +9,16 @@
 //! portable scalar fallback).
 
 use crate::image::Texture;
-use crate::scene::{Hit, Ray, Sphere, TriAttrib, TriGeom, WoopRay};
+use crate::scene::{Hit, Ray, Sphere, TriAttrib, TriGeom, WoopRay, NO_TEX};
 use crate::vec3::Vec3;
 
 /// High bit set on primitive references in `Bvh::order` / `Bvh4::order` / `Hit::prim_ref`
 /// to distinguish triangles (`idx | PRIM_TRI_BIT`) from spheres (`idx`).
 pub const PRIM_TRI_BIT: u32 = 0x8000_0000;
+/// Bit 30 set in `Bvh::order` / `Bvh4::order` for triangles with an opacity mask (`map_d`).
+/// Not included in `Hit::prim_ref` or `AreaLight::prim_ref`.
+pub const PRIM_ALPHA_BIT: u32 = 0x4000_0000;
+pub const PRIM_INDEX_MASK: u32 = 0x3FFF_FFFF;
 pub const NO_PRIM: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -125,8 +129,9 @@ type Node = BvhNode;
 
 pub struct Bvh {
     nodes: Vec<Node>,
-    /// Encoded primitive references (`sphere_idx` or `tri_idx | PRIM_TRI_BIT`).
+    /// Encoded primitive references (`sphere_idx` or `tri_idx | PRIM_TRI_BIT | optional PRIM_ALPHA_BIT`).
     order: Vec<u32>,
+    has_alpha: bool,
 }
 
 const BINS: usize = 12;
@@ -142,7 +147,7 @@ fn prim_slot(prim_ref: u32, n_spheres: usize) -> usize {
     if (prim_ref & PRIM_TRI_BIT) == 0 {
         prim_ref as usize
     } else {
-        n_spheres + (prim_ref & !PRIM_TRI_BIT) as usize
+        n_spheres + (prim_ref & PRIM_INDEX_MASK) as usize
     }
 }
 
@@ -255,7 +260,7 @@ fn eval_bins(
         if ln == 0 || rn == 0 {
             continue;
         }
-        let cost = 0.125 + (left_area[k - 1] * ln as f64 + acc.surface_area() * rn as f64) * inv_area;
+        let cost = 0.5 + (left_area[k - 1] * ln as f64 + acc.surface_area() * rn as f64) * inv_area;
         if cost < best.0 {
             *best = (cost, a, k);
         }
@@ -372,7 +377,12 @@ fn build_subtree(
 }
 
 impl Bvh {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn build(spheres: &[Sphere], tris: &[TriGeom]) -> Bvh {
+        Self::build_with_attribs(spheres, tris, &[])
+    }
+
+    pub fn build_with_attribs(spheres: &[Sphere], tris: &[TriGeom], attribs: &[TriAttrib]) -> Bvh {
         let n_spheres = spheres.len();
         let n_tris = tris.len();
         let total = n_spheres + n_tris;
@@ -380,6 +390,7 @@ impl Bvh {
             return Bvh {
                 nodes: Vec::new(),
                 order: Vec::new(),
+                has_alpha: false,
             };
         }
 
@@ -426,17 +437,31 @@ impl Bvh {
             }
         }
 
+        let mut has_alpha = false;
         let mut order = Vec::with_capacity(total);
         for i in 0..n_spheres {
             order.push(i as u32);
         }
         for i in 0..n_tris {
-            order.push((i as u32) | PRIM_TRI_BIT);
+            let alpha_flag = if attribs
+                .get(i)
+                .is_some_and(|a| a.has_alpha && a.tex_id != NO_TEX)
+            {
+                has_alpha = true;
+                PRIM_ALPHA_BIT
+            } else {
+                0
+            };
+            order.push((i as u32) | PRIM_TRI_BIT | alpha_flag);
         }
 
         let mut nodes = Vec::with_capacity(2 * total);
         build_subtree(&boxes, &centers, n_spheres, &mut order, 0, 0, &mut nodes);
-        Bvh { nodes, order }
+        Bvh {
+            nodes,
+            order,
+            has_alpha,
+        }
     }
 
     pub fn node_count(&self) -> usize {
@@ -453,9 +478,18 @@ impl Bvh {
         &self.nodes
     }
 
-    #[allow(dead_code)]
     pub fn order(&self) -> &[u32] {
         &self.order
+    }
+
+    pub fn remap_tris(&mut self, old_to_new: &[u32]) {
+        for r in &mut self.order {
+            if (*r & PRIM_TRI_BIT) != 0 {
+                let alpha_bit = *r & PRIM_ALPHA_BIT;
+                let old = (*r & PRIM_INDEX_MASK) as usize;
+                *r = old_to_new[old] | PRIM_TRI_BIT | alpha_bit;
+            }
+        }
     }
 
     pub fn depth(&self) -> usize {
@@ -480,6 +514,102 @@ impl Bvh {
         out
     }
 
+    /// Any-hit query in `(t_min, t_max)`, returning `true` immediately on the first hit
+    /// (excluding `ignore1` and `ignore2`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn occluded(
+        &self,
+        spheres: &[Sphere],
+        tris: &[TriGeom],
+        attribs: &[TriAttrib],
+        textures: &[Texture],
+        ray: &Ray,
+        t_min: f64,
+        t_max: f64,
+        ignore1: u32,
+        ignore2: u32,
+    ) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        if tris.is_empty() {
+            self.occluded_inner::<false, false>(
+                spheres, tris, attribs, textures, ray, t_min, t_max, ignore1, ignore2,
+            )
+        } else if self.has_alpha {
+            self.occluded_inner::<true, true>(
+                spheres, tris, attribs, textures, ray, t_min, t_max, ignore1, ignore2,
+            )
+        } else {
+            self.occluded_inner::<true, false>(
+                spheres, tris, attribs, textures, ray, t_min, t_max, ignore1, ignore2,
+            )
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn occluded_inner<const HAS_TRIS: bool, const HAS_ALPHA: bool>(
+        &self,
+        spheres: &[Sphere],
+        tris: &[TriGeom],
+        attribs: &[TriAttrib],
+        textures: &[Texture],
+        ray: &Ray,
+        t_min: f64,
+        t_max: f64,
+        ignore1: u32,
+        ignore2: u32,
+    ) -> bool {
+        let inv = Vec3::new(1.0 / ray.dir.x, 1.0 / ray.dir.y, 1.0 / ray.dir.z);
+        let woop = if HAS_TRIS { Some(WoopRay::new(ray)) } else { None };
+        let mut stack = [0usize; 128];
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let n = stack[sp];
+            match self.nodes[n] {
+                Node::Leaf { bounds, start, count } => {
+                    if !bounds.hit(ray.origin, inv, t_min, t_max) {
+                        continue;
+                    }
+                    for &k in &self.order[start..start + count] {
+                        let prim_id = k & !PRIM_ALPHA_BIT;
+                        if prim_id == ignore1 || prim_id == ignore2 {
+                            continue;
+                        }
+                        if !HAS_TRIS || (k & PRIM_TRI_BIT) == 0 {
+                            if spheres[k as usize].hit_t(ray, t_min, t_max).is_some() {
+                                return true;
+                            }
+                        } else {
+                            let ti = (k & PRIM_INDEX_MASK) as usize;
+                            let wr = woop.as_ref().unwrap();
+                            if HAS_ALPHA && (k & PRIM_ALPHA_BIT) != 0 {
+                                if let Some((_, b0, b1)) = tris[ti].hit_woop(wr, t_min, t_max) {
+                                    if attribs[ti].alpha_pass(b0, b1, textures) {
+                                        return true;
+                                    }
+                                }
+                            } else if tris[ti].hit_woop_any(wr, t_min, t_max) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                Node::Inner { bounds, left, right, .. } => {
+                    if !bounds.hit(ray.origin, inv, t_min, t_max) {
+                        continue;
+                    }
+                    stack[sp] = right;
+                    stack[sp + 1] = left;
+                    sp += 2;
+                }
+            }
+        }
+        false
+    }
+
     /// Closest hit in (t_min, t_max), or None.
     #[allow(clippy::too_many_arguments)]
     pub fn hit(
@@ -497,15 +627,23 @@ impl Bvh {
             return None;
         }
         if tris.is_empty() {
-            self.hit_inner::<false>(spheres, tris, attribs, textures, ray, t_min, t_max, ignore_prim)
+            self.hit_inner::<false, false>(
+                spheres, tris, attribs, textures, ray, t_min, t_max, ignore_prim,
+            )
+        } else if self.has_alpha {
+            self.hit_inner::<true, true>(
+                spheres, tris, attribs, textures, ray, t_min, t_max, ignore_prim,
+            )
         } else {
-            self.hit_inner::<true>(spheres, tris, attribs, textures, ray, t_min, t_max, ignore_prim)
+            self.hit_inner::<true, false>(
+                spheres, tris, attribs, textures, ray, t_min, t_max, ignore_prim,
+            )
         }
     }
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn hit_inner<const HAS_TRIS: bool>(
+    fn hit_inner<const HAS_TRIS: bool, const HAS_ALPHA: bool>(
         &self,
         spheres: &[Sphere],
         tris: &[TriGeom],
@@ -534,7 +672,8 @@ impl Bvh {
                         continue;
                     }
                     for &k in &self.order[start..start + count] {
-                        if HAS_TRIS && k == ignore_prim {
+                        let prim_id = k & !PRIM_ALPHA_BIT;
+                        if HAS_TRIS && prim_id == ignore_prim {
                             continue;
                         }
                         if !HAS_TRIS || (k & PRIM_TRI_BIT) == 0 {
@@ -543,11 +682,17 @@ impl Bvh {
                                 best_prim = k;
                             }
                         } else {
-                            let ti = (k & !PRIM_TRI_BIT) as usize;
+                            let ti = (k & PRIM_INDEX_MASK) as usize;
                             let wr = woop.as_ref().unwrap();
                             if let Some((t, b0, b1)) = tris[ti].hit_woop(wr, t_min, closest) {
+                                if HAS_ALPHA
+                                    && (k & PRIM_ALPHA_BIT) != 0
+                                    && !attribs[ti].alpha_pass(b0, b1, textures)
+                                {
+                                    continue;
+                                }
                                 closest = t;
-                                best_prim = k;
+                                best_prim = prim_id;
                                 best_b0 = b0;
                                 best_b1 = b1;
                             }
@@ -627,6 +772,7 @@ pub struct Bvh4 {
     leaves: Vec<Bvh4Leaf>,
     order: Vec<u32>,
     root: u32,
+    has_alpha: bool,
 }
 
 #[inline]
@@ -769,8 +915,13 @@ pub fn intersect4(
 }
 
 impl Bvh4 {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn build(spheres: &[Sphere], tris: &[TriGeom]) -> Bvh4 {
-        let bvh2 = Bvh::build(spheres, tris);
+        Self::build_with_attribs(spheres, tris, &[])
+    }
+
+    pub fn build_with_attribs(spheres: &[Sphere], tris: &[TriGeom], attribs: &[TriAttrib]) -> Bvh4 {
+        let bvh2 = Bvh::build_with_attribs(spheres, tris, attribs);
         Self::from_bvh2(bvh2)
     }
 
@@ -781,6 +932,7 @@ impl Bvh4 {
                 leaves: Vec::new(),
                 order: Vec::new(),
                 root: EMPTY_CHILD,
+                has_alpha: false,
             };
         }
         let mut nodes = Vec::with_capacity(bvh2.nodes.len() / 2 + 1);
@@ -800,6 +952,7 @@ impl Bvh4 {
             leaves,
             order: bvh2.order,
             root,
+            has_alpha: bvh2.has_alpha,
         }
     }
 
@@ -872,6 +1025,20 @@ impl Bvh4 {
         self.leaves.len()
     }
 
+    pub fn order(&self) -> &[u32] {
+        &self.order
+    }
+
+    pub fn remap_tris(&mut self, old_to_new: &[u32]) {
+        for r in &mut self.order {
+            if (*r & PRIM_TRI_BIT) != 0 {
+                let alpha_bit = *r & PRIM_ALPHA_BIT;
+                let old = (*r & PRIM_INDEX_MASK) as usize;
+                *r = old_to_new[old] | PRIM_TRI_BIT | alpha_bit;
+            }
+        }
+    }
+
     pub fn memory_bytes(&self) -> usize {
         self.nodes.len() * std::mem::size_of::<Bvh4Node>()
             + self.leaves.len() * std::mem::size_of::<Bvh4Leaf>()
@@ -910,6 +1077,126 @@ impl Bvh4 {
         out
     }
 
+    /// Any-hit query in `(t_min, t_max)`, returning `true` immediately on the first hit
+    /// (excluding `ignore1` and `ignore2`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn occluded(
+        &self,
+        spheres: &[Sphere],
+        tris: &[TriGeom],
+        attribs: &[TriAttrib],
+        textures: &[Texture],
+        ray: &Ray,
+        t_min: f64,
+        t_max: f64,
+        ignore1: u32,
+        ignore2: u32,
+    ) -> bool {
+        if self.root == EMPTY_CHILD {
+            return false;
+        }
+        if tris.is_empty() {
+            self.occluded_inner::<false, false>(
+                spheres, tris, attribs, textures, ray, t_min, t_max, ignore1, ignore2,
+            )
+        } else if self.has_alpha {
+            self.occluded_inner::<true, true>(
+                spheres, tris, attribs, textures, ray, t_min, t_max, ignore1, ignore2,
+            )
+        } else {
+            self.occluded_inner::<true, false>(
+                spheres, tris, attribs, textures, ray, t_min, t_max, ignore1, ignore2,
+            )
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn occluded_inner<const HAS_TRIS: bool, const HAS_ALPHA: bool>(
+        &self,
+        spheres: &[Sphere],
+        tris: &[TriGeom],
+        attribs: &[TriAttrib],
+        textures: &[Texture],
+        ray: &Ray,
+        t_min: f64,
+        t_max: f64,
+        ignore1: u32,
+        ignore2: u32,
+    ) -> bool {
+        let origin_f32 = [ray.origin.x as f32, ray.origin.y as f32, ray.origin.z as f32];
+        let inv_f32 = [
+            (1.0 / ray.dir.x) as f32,
+            (1.0 / ray.dir.y) as f32,
+            (1.0 / ray.dir.z) as f32,
+        ];
+        let t_min_f32 = f64_to_f32_floor(t_min);
+        let t_max_f32 = f64_to_f32_ceil(t_max);
+        let woop = if HAS_TRIS { Some(WoopRay::new(ray)) } else { None };
+
+        let test_leaf = |leaf_idx: usize| -> bool {
+            let leaf = &self.leaves[leaf_idx];
+            let start = leaf.start as usize;
+            let end = start + leaf.count as usize;
+            for &k in &self.order[start..end] {
+                let prim_id = k & !PRIM_ALPHA_BIT;
+                if prim_id == ignore1 || prim_id == ignore2 {
+                    continue;
+                }
+                if !HAS_TRIS || (k & PRIM_TRI_BIT) == 0 {
+                    if spheres[k as usize].hit_t(ray, t_min, t_max).is_some() {
+                        return true;
+                    }
+                } else {
+                    let ti = (k & PRIM_INDEX_MASK) as usize;
+                    let wr = woop.as_ref().unwrap();
+                    if HAS_ALPHA && (k & PRIM_ALPHA_BIT) != 0 {
+                        if let Some((_, b0, b1)) = tris[ti].hit_woop(wr, t_min, t_max) {
+                            if attribs[ti].alpha_pass(b0, b1, textures) {
+                                return true;
+                            }
+                        }
+                    } else if tris[ti].hit_woop_any(wr, t_min, t_max) {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        if (self.root & LEAF_BIT) != 0 {
+            return test_leaf((self.root & !LEAF_BIT) as usize);
+        }
+
+        let mut stack = [0u32; 256];
+        let mut sp = 1usize;
+        stack[0] = self.root;
+
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.nodes[stack[sp] as usize];
+            let (mask, _) = intersect4(node, origin_f32, inv_f32, t_min_f32, t_max_f32);
+            let mut m = mask;
+            while m != 0 {
+                let k = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let child = node.children[k];
+                if child == EMPTY_CHILD {
+                    continue;
+                }
+                if (child & LEAF_BIT) != 0 {
+                    if test_leaf((child & !LEAF_BIT) as usize) {
+                        return true;
+                    }
+                } else {
+                    stack[sp] = child;
+                    sp += 1;
+                }
+            }
+        }
+        false
+    }
+
     /// Closest hit in (t_min, t_max), or None.
     #[allow(clippy::too_many_arguments)]
     pub fn hit(
@@ -927,15 +1214,23 @@ impl Bvh4 {
             return None;
         }
         if tris.is_empty() {
-            self.hit_inner::<false>(spheres, tris, attribs, textures, ray, t_min, t_max, ignore_prim)
+            self.hit_inner::<false, false>(
+                spheres, tris, attribs, textures, ray, t_min, t_max, ignore_prim,
+            )
+        } else if self.has_alpha {
+            self.hit_inner::<true, true>(
+                spheres, tris, attribs, textures, ray, t_min, t_max, ignore_prim,
+            )
         } else {
-            self.hit_inner::<true>(spheres, tris, attribs, textures, ray, t_min, t_max, ignore_prim)
+            self.hit_inner::<true, false>(
+                spheres, tris, attribs, textures, ray, t_min, t_max, ignore_prim,
+            )
         }
     }
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn hit_inner<const HAS_TRIS: bool>(
+    fn hit_inner<const HAS_TRIS: bool, const HAS_ALPHA: bool>(
         &self,
         spheres: &[Sphere],
         tris: &[TriGeom],
@@ -975,7 +1270,8 @@ impl Bvh4 {
                 let start = leaf.start as usize;
                 let end = start + leaf.count as usize;
                 for &k in &self.order[start..end] {
-                    if HAS_TRIS && k == ignore_prim {
+                    let prim_id = k & !PRIM_ALPHA_BIT;
+                    if HAS_TRIS && prim_id == ignore_prim {
                         continue;
                     }
                     if !HAS_TRIS || (k & PRIM_TRI_BIT) == 0 {
@@ -985,11 +1281,17 @@ impl Bvh4 {
                             closest_f32 = f64_to_f32_ceil(closest);
                         }
                     } else {
-                        let ti = (k & !PRIM_TRI_BIT) as usize;
+                        let ti = (k & PRIM_INDEX_MASK) as usize;
                         let wr = woop.as_ref().unwrap();
                         if let Some((t, b0, b1)) = tris[ti].hit_woop(wr, t_min, closest) {
+                            if HAS_ALPHA
+                                && (k & PRIM_ALPHA_BIT) != 0
+                                && !attribs[ti].alpha_pass(b0, b1, textures)
+                            {
+                                continue;
+                            }
                             closest = t;
-                            best_prim = k;
+                            best_prim = prim_id;
                             best_b0 = b0;
                             best_b1 = b1;
                             closest_f32 = f64_to_f32_ceil(closest);
@@ -1180,6 +1482,51 @@ mod tests {
     }
 
     #[test]
+    fn occluded_matches_closest_hit_presence() {
+        let spheres = random_spheres(400, 71);
+        let (geoms, attribs) = random_triangles(2000, 83);
+        for mode in [
+            crate::scene::AccelMode::Bvh2,
+            crate::scene::AccelMode::Bvh4,
+            crate::scene::AccelMode::None,
+        ] {
+            let scene = Scene::with_prims(
+                spheres.clone(),
+                geoms.clone(),
+                attribs.clone(),
+                Vec::new(),
+                Vec::new(),
+                true,
+                mode,
+            );
+            let mut rng = Rng::new(901);
+            for k in 0..8_000 {
+                let ray = Ray {
+                    origin: Vec3::new(
+                        rng.range(-25.0, 25.0),
+                        rng.range(-25.0, 25.0),
+                        rng.range(-25.0, 25.0),
+                    ),
+                    dir: rng.unit_vector(),
+                };
+                let t_max = if k % 3 == 0 {
+                    f64::INFINITY
+                } else {
+                    rng.range(1.0, 30.0)
+                };
+                let ignore1 = if k % 4 == 0 { 0 } else { NO_PRIM };
+                let closest = scene.hit_ignoring(&ray, 1e-4, t_max, ignore1);
+                let occ = scene.occluded(&ray, 1e-4, t_max, ignore1, NO_PRIM);
+                assert_eq!(
+                    occ,
+                    closest.is_some(),
+                    "occluded mismatch for mode={mode:?} k={k}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn bvh4_every_sphere_in_exactly_one_leaf() {
         let s = random_spheres(5000, 7);
         let bvh4 = Bvh4::build(&s, &[]);
@@ -1322,5 +1669,120 @@ mod tests {
             }
         }
         assert_same(&node, [0.0, 0.0, 5.0], [f32::NAN, 1.0, -1.0], 0.001, f32::INFINITY);
+    }
+
+    #[test]
+    fn alpha_cutout_bvh_matches_brute_force() {
+        use crate::vec3::Point;
+        // 2x2 alpha mask: top-left & bottom-right opaque (255), other two transparent (0)
+        let mask_tex = Texture::from_rgba_srgb(
+            2,
+            2,
+            vec![
+                50, 180, 50, 255, 50, 180, 50, 0,
+                50, 180, 50, 0, 50, 180, 50, 255,
+            ],
+        );
+        let n = Vec3::new(0.0, 0.0, 1.0);
+        let mat = Material::Lambertian {
+            albedo: Vec3::new(1.0, 1.0, 1.0),
+        };
+        let geoms = vec![
+            // Front alpha-cutout quad at z = 0
+            TriGeom {
+                p0: Point::new(-1.0, -1.0, 0.0),
+                p1: Point::new(1.0, -1.0, 0.0),
+                p2: Point::new(1.0, 1.0, 0.0),
+            },
+            TriGeom {
+                p0: Point::new(-1.0, -1.0, 0.0),
+                p1: Point::new(1.0, 1.0, 0.0),
+                p2: Point::new(-1.0, 1.0, 0.0),
+            },
+            // Opaque backdrop quad at z = -2
+            TriGeom {
+                p0: Point::new(-2.0, -2.0, -2.0),
+                p1: Point::new(2.0, -2.0, -2.0),
+                p2: Point::new(2.0, 2.0, -2.0),
+            },
+            TriGeom {
+                p0: Point::new(-2.0, -2.0, -2.0),
+                p1: Point::new(2.0, 2.0, -2.0),
+                p2: Point::new(-2.0, 2.0, -2.0),
+            },
+        ];
+        let attribs = vec![
+            TriAttrib {
+                n0: n,
+                n1: n,
+                n2: n,
+                uv0: [0.0, 0.0],
+                uv1: [1.0, 0.0],
+                uv2: [1.0, 1.0],
+                material: mat,
+                tex_id: 0,
+                has_alpha: true,
+            },
+            TriAttrib {
+                n0: n,
+                n1: n,
+                n2: n,
+                uv0: [0.0, 0.0],
+                uv1: [1.0, 1.0],
+                uv2: [0.0, 1.0],
+                material: mat,
+                tex_id: 0,
+                has_alpha: true,
+            },
+            TriAttrib::flat(mat),
+            TriAttrib::flat(mat),
+        ];
+        for mode in [crate::scene::AccelMode::Bvh2, crate::scene::AccelMode::Bvh4] {
+            let scene = Scene::with_prims(
+                Vec::new(),
+                geoms.clone(),
+                attribs.clone(),
+                vec![mask_tex.clone()],
+                Vec::new(),
+                false,
+                mode,
+            );
+            let mut rng = Rng::new(42);
+            for _ in 0..2000 {
+                let target = Point::new(rng.range(-1.2, 1.2), rng.range(-1.2, 1.2), 0.0);
+                let origin = Point::new(rng.range(-0.5, 0.5), rng.range(-0.5, 0.5), 3.0);
+                let ray = Ray {
+                    origin,
+                    dir: (target - origin).unit(),
+                };
+                let a = scene.hit(&ray, 1e-4, f64::INFINITY).map(|h| (h.t, h.prim_ref));
+                let b = scene
+                    .hit_brute_force(&ray, 1e-4, f64::INFINITY, NO_PRIM)
+                    .map(|h| (h.t, h.prim_ref));
+                assert_eq!(a, b, "alpha cutout hit mismatch for {mode:?}");
+                assert_eq!(
+                    scene.occluded(&ray, 1e-4, 4.0, NO_PRIM, NO_PRIM),
+                    scene.occluded_brute_force(&ray, 1e-4, 4.0, NO_PRIM, NO_PRIM),
+                    "alpha cutout occluded mismatch for {mode:?}"
+                );
+            }
+            // Ray through transparent quadrant (-0.5, -0.5) passes through z=0 and hits z=-2 (t=5.0)
+            let pass_ray = Ray {
+                origin: Point::new(-0.5, -0.5, 3.0),
+                dir: Vec3::new(0.0, 0.0, -1.0),
+            };
+            let h_pass = scene.hit(&pass_ray, 1e-4, f64::INFINITY).unwrap();
+            assert!((h_pass.t - 5.0).abs() < 1e-9);
+            assert!(!scene.occluded(&pass_ray, 1e-4, 4.0, NO_PRIM, NO_PRIM));
+
+            // Ray through opaque quadrant (0.5, -0.5) stops at z=0 (t=3.0)
+            let block_ray = Ray {
+                origin: Point::new(0.5, -0.5, 3.0),
+                dir: Vec3::new(0.0, 0.0, -1.0),
+            };
+            let h_block = scene.hit(&block_ray, 1e-4, f64::INFINITY).unwrap();
+            assert!((h_block.t - 3.0).abs() < 1e-9);
+            assert!(scene.occluded(&block_ray, 1e-4, 4.0, NO_PRIM, NO_PRIM));
+        }
     }
 }

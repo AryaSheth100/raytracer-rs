@@ -5,7 +5,10 @@
 
 pub mod denoise;
 
-use crate::bvh::{aabb_to_f32_conservative, Bvh, BvhNode, EMPTY_CHILD, LEAF_BIT, PRIM_TRI_BIT};
+use crate::bvh::{
+    aabb_to_f32_conservative, Bvh, BvhNode, EMPTY_CHILD, LEAF_BIT, PRIM_ALPHA_BIT,
+    PRIM_INDEX_MASK, PRIM_TRI_BIT,
+};
 use crate::denoise::{compute_spatial_variance_cpu, AovBuffers, DenoiseConfig};
 use crate::image::Texture;
 use crate::scene::{Accel, Camera, Integrator, Material, Scene, Sphere, NO_TEX};
@@ -61,9 +64,15 @@ struct GpuSphere {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuTriGeom {
-    p0: [f32; 4],
-    p1: [f32; 4],
-    p2: [f32; 4],
+    p0x: f32,
+    p0y: f32,
+    p0z: f32,
+    p1x: f32,
+    p1y: f32,
+    p1z: f32,
+    p2x: f32,
+    p2y: f32,
+    p2z: f32,
 }
 
 #[repr(C)]
@@ -121,6 +130,11 @@ impl From<&Sphere> for GpuSphere {
     }
 }
 
+const MIXED_LEAF_BIT: u32 = 0x4000_0000;
+const LEAF_TRI_BIT: u32 = 0x2000_0000;
+const DIRECT_LEAF_MAX_COUNT: usize = 8;
+const DIRECT_LEAF_INDEX_LIMIT: u32 = 1 << 26;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuBvhNode {
@@ -146,9 +160,38 @@ struct FlattenedBvh {
     root: u32,
 }
 
+fn encode_leaf_ref(
+    prim_order: &[u32],
+    start: usize,
+    count: usize,
+    out_leaves: &mut Vec<u32>,
+) -> u32 {
+    if (1..=DIRECT_LEAF_MAX_COUNT).contains(&count) {
+        let slice = &prim_order[start..start + count];
+        let first = slice[0];
+        let is_tri = (first & PRIM_TRI_BIT) != 0;
+        let base = first & !PRIM_TRI_BIT;
+        if base < DIRECT_LEAF_INDEX_LIMIT
+            && slice.iter().enumerate().all(|(i, &p)| {
+                (p & PRIM_ALPHA_BIT) == 0
+                    && ((p & PRIM_TRI_BIT) != 0) == is_tri
+                    && (p & PRIM_INDEX_MASK) == base + i as u32
+            })
+        {
+            let tri_flag = if is_tri { LEAF_TRI_BIT } else { 0 };
+            return LEAF_BIT | tri_flag | (((count as u32) - 1) << 26) | base;
+        }
+    }
+    let leaf_idx = (out_leaves.len() / 2) as u32;
+    out_leaves.push(start as u32);
+    out_leaves.push(count as u32);
+    LEAF_BIT | MIXED_LEAF_BIT | leaf_idx
+}
+
 fn flatten_node(
     src: &[BvhNode],
     idx: usize,
+    prim_order: &[u32],
     out_nodes: &mut Vec<GpuBvhNode>,
     out_leaves: &mut Vec<u32>,
 ) -> (u32, [f32; 3], [f32; 3]) {
@@ -158,17 +201,15 @@ fn flatten_node(
             start,
             count,
         } => {
-            let leaf_idx = (out_leaves.len() / 2) as u32;
-            out_leaves.push(start as u32);
-            out_leaves.push(count as u32);
+            let leaf_ref = encode_leaf_ref(prim_order, start, count, out_leaves);
             let (lo, hi) = aabb_to_f32_conservative(bounds);
-            (LEAF_BIT | leaf_idx, lo, hi)
+            (leaf_ref, lo, hi)
         }
         BvhNode::Inner { left, right, .. } => {
             let me = out_nodes.len();
             out_nodes.push(GpuBvhNode::zeroed());
-            let (l_ref, l_min, l_max) = flatten_node(src, left, out_nodes, out_leaves);
-            let (r_ref, r_min, r_max) = flatten_node(src, right, out_nodes, out_leaves);
+            let (l_ref, l_min, l_max) = flatten_node(src, left, prim_order, out_nodes, out_leaves);
+            let (r_ref, r_min, r_max) = flatten_node(src, right, prim_order, out_nodes, out_leaves);
             out_nodes[me] = GpuBvhNode {
                 left_min: l_min,
                 left_child: l_ref,
@@ -246,7 +287,7 @@ fn flatten_scene_bvh(scene: &Scene) -> FlattenedBvh {
     let bvh = match scene.accel() {
         Accel::Bvh2(b) => b,
         _ => {
-            owned_bvh = Bvh::build(&scene.spheres, &scene.tri_geoms);
+            owned_bvh = Bvh::build_with_attribs(&scene.spheres, &scene.tri_geoms, &scene.tri_attribs);
             &owned_bvh
         }
     };
@@ -276,7 +317,8 @@ fn flatten_scene_bvh(scene: &Scene) -> FlattenedBvh {
             spheres.push(GpuSphere::from(&scene.spheres[si]));
             prim_order.push(gpu_idx);
         } else {
-            let ti = (orig_ref & !PRIM_TRI_BIT) as usize;
+            let ti = (orig_ref & PRIM_INDEX_MASK) as usize;
+            let alpha_bit = orig_ref & PRIM_ALPHA_BIT;
             let gpu_idx = tri_geoms.len() as u32;
             orig_to_gpu_tri[ti] = gpu_idx;
             let g = &scene.tri_geoms[ti];
@@ -303,9 +345,15 @@ fn flatten_scene_bvh(scene: &Scene) -> FlattenedBvh {
             };
 
             tri_geoms.push(GpuTriGeom {
-                p0: [g.p0.x as f32, g.p0.y as f32, g.p0.z as f32, 0.0],
-                p1: [g.p1.x as f32, g.p1.y as f32, g.p1.z as f32, 0.0],
-                p2: [g.p2.x as f32, g.p2.y as f32, g.p2.z as f32, 0.0],
+                p0x: g.p0.x as f32,
+                p0y: g.p0.y as f32,
+                p0z: g.p0.z as f32,
+                p1x: g.p1.x as f32,
+                p1y: g.p1.y as f32,
+                p1z: g.p1.z as f32,
+                p2x: g.p2.x as f32,
+                p2y: g.p2.y as f32,
+                p2z: g.p2.z as f32,
             });
             tri_attribs.push(GpuTriAttrib {
                 n0_u0: [a.n0.x as f32, a.n0.y as f32, a.n0.z as f32, a.uv0[0] as f32],
@@ -318,7 +366,7 @@ fn flatten_scene_bvh(scene: &Scene) -> FlattenedBvh {
                     f32::from_bits(mat_id),
                 ],
             });
-            prim_order.push(gpu_idx | PRIM_TRI_BIT);
+            prim_order.push(gpu_idx | PRIM_TRI_BIT | alpha_bit);
         }
     }
 
@@ -344,9 +392,11 @@ fn flatten_scene_bvh(scene: &Scene) -> FlattenedBvh {
 
     let mut nodes = Vec::with_capacity(bvh.node_count());
     let mut leaves = Vec::new();
-    let (root, _, _) = flatten_node(bvh.nodes(), 0, &mut nodes, &mut leaves);
+    let (root, _, _) = flatten_node(bvh.nodes(), 0, &prim_order, &mut nodes, &mut leaves);
     let prim_order_offset = leaves.len() as u32;
-    leaves.extend(prim_order);
+    if !leaves.is_empty() {
+        leaves.extend(prim_order);
+    }
 
     FlattenedBvh {
         spheres,
@@ -549,9 +599,14 @@ impl GpuRenderer {
             .await
             .map_err(|e| format!("failed to request GPU device: {e}"))?;
 
+        let has_alpha = scene
+            .tri_attribs
+            .iter()
+            .any(|a| a.has_alpha && a.tex_id != NO_TEX);
         let wgsl_src = format!(
-            "const HAS_TRIS: bool = {};\n{}",
+            "const HAS_TRIS: bool = {};\nconst HAS_ALPHA: bool = {};\n{}",
             !scene.tri_geoms.is_empty(),
+            has_alpha,
             include_str!("pathtracer.wgsl")
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1009,7 +1064,7 @@ impl GpuRenderer {
     pub fn render_samples(&mut self, samples: u32) {
         let mut remaining = samples;
         let wg_x = self.width.div_ceil(8);
-        let wg_y = self.height.div_ceil(8);
+        let wg_y = self.height.div_ceil(4);
 
         while remaining > 0 {
             let cur_batch = remaining.min(self.batch_size);
@@ -1286,9 +1341,9 @@ mod tests {
         let sx = dir[kx] * sz;
         let sy = dir[ky] * sz;
 
-        let a = [tri.p0[0] - origin[0], tri.p0[1] - origin[1], tri.p0[2] - origin[2]];
-        let b = [tri.p1[0] - origin[0], tri.p1[1] - origin[1], tri.p1[2] - origin[2]];
-        let c = [tri.p2[0] - origin[0], tri.p2[1] - origin[1], tri.p2[2] - origin[2]];
+        let a = [tri.p0x - origin[0], tri.p0y - origin[1], tri.p0z - origin[2]];
+        let b = [tri.p1x - origin[0], tri.p1y - origin[1], tri.p1z - origin[2]];
+        let c = [tri.p2x - origin[0], tri.p2y - origin[1], tri.p2z - origin[2]];
 
         let ax = a[kx] - sx * a[kz];
         let ay = a[ky] - sy * a[kz];
@@ -1330,11 +1385,46 @@ mod tests {
         let mut closest = 1e20f32;
         let mut best_idx = EMPTY_CHILD;
 
-        let test_leaf_cpu = |leaf_idx: u32, closest: &mut f32, best_idx: &mut u32| {
+        let test_leaf_cpu = |leaf_ref: u32, closest: &mut f32, best_idx: &mut u32| {
+            if (leaf_ref & MIXED_LEAF_BIT) == 0 {
+                let is_tri = (leaf_ref & LEAF_TRI_BIT) != 0;
+                let count = ((leaf_ref >> 26) & 7) + 1;
+                let base = leaf_ref & 0x03FF_FFFF;
+                if !is_tri {
+                    for si in base..(base + count) {
+                        if let Some(t) = hit_sphere_f32(
+                            flat.spheres[si as usize].center_radius,
+                            origin,
+                            unit_dir,
+                            t_min,
+                            *closest,
+                        ) {
+                            *closest = t;
+                            *best_idx = si;
+                        }
+                    }
+                } else {
+                    for ti in base..(base + count) {
+                        if let Some(t) = hit_tri_woop_f32(
+                            &flat.tri_geoms[ti as usize],
+                            origin,
+                            unit_dir,
+                            t_min,
+                            *closest,
+                        ) {
+                            *closest = t;
+                            *best_idx = ti | PRIM_TRI_BIT;
+                        }
+                    }
+                }
+                return;
+            }
+            let leaf_idx = leaf_ref & 0x3FFF_FFFF;
             let start = flat.bvh_indices[leaf_idx as usize * 2] + flat.prim_order_offset;
             let count = flat.bvh_indices[leaf_idx as usize * 2 + 1];
             for i in start..(start + count) {
                 let k = flat.bvh_indices[i as usize];
+                let prim_id = k & !PRIM_ALPHA_BIT;
                 if (k & PRIM_TRI_BIT) == 0 {
                     if let Some(t) = hit_sphere_f32(
                         flat.spheres[k as usize].center_radius,
@@ -1347,19 +1437,19 @@ mod tests {
                         *best_idx = k;
                     }
                 } else {
-                    let ti = (k & !PRIM_TRI_BIT) as usize;
+                    let ti = (k & PRIM_INDEX_MASK) as usize;
                     if let Some(t) =
                         hit_tri_woop_f32(&flat.tri_geoms[ti], origin, unit_dir, t_min, *closest)
                     {
                         *closest = t;
-                        *best_idx = k;
+                        *best_idx = prim_id;
                     }
                 }
             }
         };
 
         if (flat.root & LEAF_BIT) != 0 {
-            test_leaf_cpu(flat.root & !LEAF_BIT, &mut closest, &mut best_idx);
+            test_leaf_cpu(flat.root, &mut closest, &mut best_idx);
             return (best_idx != EMPTY_CHILD).then_some((closest, best_idx));
         }
 
@@ -1377,11 +1467,11 @@ mod tests {
             let mut hit_r = t_r <= closest;
 
             if hit_l && (node.left_child & LEAF_BIT) != 0 {
-                test_leaf_cpu(node.left_child & !LEAF_BIT, &mut closest, &mut best_idx);
+                test_leaf_cpu(node.left_child, &mut closest, &mut best_idx);
                 hit_l = false;
             }
             if hit_r && (node.right_child & LEAF_BIT) != 0 {
-                test_leaf_cpu(node.right_child & !LEAF_BIT, &mut closest, &mut best_idx);
+                test_leaf_cpu(node.right_child, &mut closest, &mut best_idx);
                 hit_r = false;
             }
 
@@ -1677,6 +1767,7 @@ mod tests {
                 uv2: [2.0, 2.0],
                 material: mat,
                 tex_id: 0,
+                has_alpha: false,
             },
             TriAttrib {
                 n0: n,
@@ -1687,6 +1778,7 @@ mod tests {
                 uv2: [0.0, 2.0],
                 material: mat,
                 tex_id: 0,
+                has_alpha: false,
             },
         ];
         let spheres = vec![Sphere {
@@ -1911,6 +2003,7 @@ mod tests {
                 uv2: [0.5, 1.0],
                 material: Material::Lambertian { albedo: Color::new(1.0, 1.0, 1.0) },
                 tex_id: 0,
+                has_alpha: false,
             }],
             vec![tex],
             vec![],
@@ -1935,5 +2028,104 @@ mod tests {
             .map(|(c, g)| (c.x - g.x).abs().max((c.y - g.y).abs()).max((c.z - g.z).abs()))
             .fold(0.0f64, f64::max);
         assert!(max_d < 1e-3, "textured mesh denoiser CPU/GPU mismatch: {max_d}");
+    }
+
+    #[test]
+    fn gpu_alpha_cutout_mesh_matches_cpu_statistically() {
+        // Checkerboard cutout mask (opaque green / transparent) suspended above a white floor,
+        // lit by an area light sphere so both primary/bounce hits and shadow rays test alpha cutouts.
+        let mut rgba = Vec::with_capacity(16 * 16 * 4);
+        for y in 0..16 {
+            for x in 0..16 {
+                let opaque = (x / 4 + y / 4) % 2 == 0;
+                if opaque {
+                    rgba.extend_from_slice(&[60, 200, 80, 255]);
+                } else {
+                    rgba.extend_from_slice(&[60, 200, 80, 0]);
+                }
+            }
+        }
+        let cutout_tex = Texture::from_rgba_srgb(16, 16, rgba);
+        let floor_mat = Material::Lambertian {
+            albedo: Color::new(0.85, 0.85, 0.85),
+        };
+        let leaf_mat = Material::Lambertian {
+            albedo: Color::new(1.0, 1.0, 1.0),
+        };
+        let n = Vec3::new(0.0, 1.0, 0.0);
+        let geoms = vec![
+            // Floor at y = 0
+            TriGeom {
+                p0: Point::new(-4.0, 0.0, 4.0),
+                p1: Point::new(4.0, 0.0, 4.0),
+                p2: Point::new(4.0, 0.0, -4.0),
+            },
+            TriGeom {
+                p0: Point::new(-4.0, 0.0, 4.0),
+                p1: Point::new(4.0, 0.0, -4.0),
+                p2: Point::new(-4.0, 0.0, -4.0),
+            },
+            // Cutout canopy at y = 1.2
+            TriGeom {
+                p0: Point::new(-1.8, 1.2, 1.8),
+                p1: Point::new(1.8, 1.2, 1.8),
+                p2: Point::new(1.8, 1.2, -1.8),
+            },
+            TriGeom {
+                p0: Point::new(-1.8, 1.2, 1.8),
+                p1: Point::new(1.8, 1.2, -1.8),
+                p2: Point::new(-1.8, 1.2, -1.8),
+            },
+        ];
+        let attribs = vec![
+            TriAttrib::flat(floor_mat),
+            TriAttrib::flat(floor_mat),
+            TriAttrib {
+                n0: n,
+                n1: n,
+                n2: n,
+                uv0: [0.0, 0.0],
+                uv1: [1.0, 0.0],
+                uv2: [1.0, 1.0],
+                material: leaf_mat,
+                tex_id: 0,
+                has_alpha: true,
+            },
+            TriAttrib {
+                n0: n,
+                n1: n,
+                n2: n,
+                uv0: [0.0, 0.0],
+                uv1: [1.0, 1.0],
+                uv2: [0.0, 1.0],
+                material: leaf_mat,
+                tex_id: 0,
+                has_alpha: true,
+            },
+        ];
+        let spheres = vec![Sphere {
+            center: Point::new(0.8, 3.6, 0.4),
+            radius: 0.45,
+            material: Material::Emissive {
+                color: Color::new(18.0, 17.0, 15.0),
+            },
+        }];
+        let scene = Scene::with_prims(
+            spheres,
+            geoms,
+            attribs,
+            vec![cutout_tex],
+            vec![],
+            true,
+            AccelMode::Bvh4,
+        );
+        let cam = Camera::new(
+            Point::new(0.0, 3.0, 4.2),
+            Point::new(0.0, 0.5, 0.0),
+            42.0,
+            16.0 / 9.0,
+            0.0,
+        );
+        assert_cpu_gpu_match("alpha-cutout-mesh", &scene, &cam, (128, 72), 256, 12, 0.02);
     }
 }

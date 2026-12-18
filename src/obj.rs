@@ -18,8 +18,10 @@ pub struct ObjTriangle {
     pub uv1: [f64; 2],
     pub uv2: [f64; 2],
     pub material: Material,
-    /// Index into `ObjSceneData::textures`, if `map_Kd` is bound.
+    /// Index into `ObjSceneData::textures`, if `map_Kd` or `map_d` is bound.
     pub tex_id: Option<usize>,
+    /// Whether this triangle uses an opacity cutout mask (`map_d`).
+    pub has_alpha: bool,
 }
 
 pub struct ObjMesh {
@@ -38,6 +40,7 @@ struct MtlEntry {
     d: f64,
     illum: u32,
     map_kd: Option<String>,
+    map_d: Option<String>,
 }
 
 impl Default for MtlEntry {
@@ -51,6 +54,7 @@ impl Default for MtlEntry {
             d: 1.0,
             illum: 2,
             map_kd: None,
+            map_d: None,
         }
     }
 }
@@ -67,9 +71,9 @@ fn luma(c: Color) -> f64 {
     0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
 }
 
-fn mtl_to_material(m: &MtlEntry) -> (Material, Option<String>) {
+fn mtl_to_material(m: &MtlEntry) -> (Material, Option<String>, Option<String>) {
     if m.ke.x > 0.0 || m.ke.y > 0.0 || m.ke.z > 0.0 {
-        return (Material::Emissive { color: m.ke }, None);
+        return (Material::Emissive { color: m.ke }, None, None);
     }
     if m.d < 0.99 || matches!(m.illum, 4 | 6 | 7 | 9) {
         let ior = if m.ni > 0.0 { m.ni } else { 1.5 };
@@ -78,7 +82,7 @@ fn mtl_to_material(m: &MtlEntry) -> (Material, Option<String>) {
         } else {
             ns_to_roughness(m.ns)
         };
-        return (Material::Dielectric { ior, roughness }, None);
+        return (Material::Dielectric { ior, roughness }, None, None);
     }
     let ks_max = m.ks.x.max(m.ks.y).max(m.ks.z);
     if matches!(m.illum, 3 | 5) || (ks_max > 0.5 && luma(m.kd) < 0.1 && m.map_kd.is_none()) {
@@ -89,6 +93,7 @@ fn mtl_to_material(m: &MtlEntry) -> (Material, Option<String>) {
                 roughness: ns_to_roughness(m.ns),
             },
             m.map_kd.clone(),
+            m.map_d.clone(),
         );
     }
     let kd = if m.map_kd.is_some() && m.kd.x == 0.0 && m.kd.y == 0.0 && m.kd.z == 0.0 {
@@ -96,7 +101,11 @@ fn mtl_to_material(m: &MtlEntry) -> (Material, Option<String>) {
     } else {
         m.kd
     };
-    (Material::Lambertian { albedo: kd }, m.map_kd.clone())
+    (
+        Material::Lambertian { albedo: kd },
+        m.map_kd.clone(),
+        m.map_d.clone(),
+    )
 }
 
 fn parse_rgb_tokens<'a>(it: &mut impl Iterator<Item = &'a str>) -> Result<Color, String> {
@@ -137,21 +146,34 @@ fn parse_map_filename(rest: &str) -> Option<String> {
     None
 }
 
+#[derive(Clone, Debug)]
+struct ParsedMtl {
+    material: Material,
+    map_kd: Option<PathBuf>,
+    map_d: Option<PathBuf>,
+}
+
 fn parse_mtl_str(
     text: &str,
     mtl_dir: &Path,
-    materials: &mut HashMap<String, (Material, Option<PathBuf>)>,
+    materials: &mut HashMap<String, ParsedMtl>,
 ) -> Result<(), String> {
     let mut cur_name: Option<String> = None;
     let mut cur = MtlEntry::default();
 
     let flush = |name: Option<String>,
                  entry: &MtlEntry,
-                 materials: &mut HashMap<String, (Material, Option<PathBuf>)>| {
+                 materials: &mut HashMap<String, ParsedMtl>| {
         if let Some(n) = name {
-            let (mat, map_rel) = mtl_to_material(entry);
-            let map_path = map_rel.map(|r| mtl_dir.join(r));
-            materials.insert(n, (mat, map_path));
+            let (material, kd_rel, d_rel) = mtl_to_material(entry);
+            materials.insert(
+                n,
+                ParsedMtl {
+                    material,
+                    map_kd: kd_rel.map(|r| mtl_dir.join(r)),
+                    map_d: d_rel.map(|r| mtl_dir.join(r)),
+                },
+            );
         }
     };
 
@@ -202,6 +224,10 @@ fn parse_mtl_str(
             "map_Kd" => {
                 let rest = line["map_Kd".len()..].trim();
                 cur.map_kd = parse_map_filename(rest);
+            }
+            "map_d" => {
+                let rest = line["map_d".len()..].trim();
+                cur.map_d = parse_map_filename(rest);
             }
             _ => {}
         }
@@ -288,16 +314,17 @@ fn parse_obj_bytes(bytes: &[u8], base_dir: &Path, load_external_files: bool) -> 
     let mut normals: Vec<Vec3> = Vec::new();
     let mut triangles: Vec<ObjTriangle> = Vec::new();
 
-    let mut materials: HashMap<String, (Material, Option<PathBuf>)> = HashMap::new();
+    let mut materials: HashMap<String, ParsedMtl> = HashMap::new();
     let mut textures: Vec<Texture> = Vec::new();
     let mut texture_paths: Vec<String> = Vec::new();
-    let mut tex_cache: HashMap<PathBuf, usize> = HashMap::new();
+    let mut tex_cache: HashMap<(Option<PathBuf>, Option<PathBuf>), (usize, bool)> = HashMap::new();
 
     let default_mat = Material::Lambertian {
         albedo: Color::new(0.7, 0.7, 0.7),
     };
     let mut active_mat = default_mat;
     let mut active_tex: Option<usize> = None;
+    let mut active_has_alpha = false;
     let mut face_buf: Vec<FaceVert> = Vec::with_capacity(8);
 
     for raw_line in bytes.split(|&b| b == b'\n') {
@@ -406,6 +433,7 @@ fn parse_obj_bytes(bytes: &[u8], base_dir: &Path, load_external_files: bool) -> 
                         uv2,
                         material: active_mat,
                         tex_id: active_tex,
+                        has_alpha: active_has_alpha,
                     });
                 }
             }
@@ -423,28 +451,52 @@ fn parse_obj_bytes(bytes: &[u8], base_dir: &Path, load_external_files: bool) -> 
             }
             "usemtl" => {
                 let name = line["usemtl".len()..].trim();
-                if let Some((mat, tex_path)) = materials.get(name) {
-                    active_mat = *mat;
-                    active_tex = match tex_path {
-                        Some(tp) if load_external_files => {
-                            if let Some(&id) = tex_cache.get(tp) {
-                                Some(id)
-                            } else if tp.exists() {
-                                let tex = Texture::load(tp)?;
-                                let id = textures.len();
-                                textures.push(tex);
-                                texture_paths.push(tp.to_string_lossy().into_owned());
-                                tex_cache.insert(tp.clone(), id);
-                                Some(id)
-                            } else {
-                                None
-                            }
+                if let Some(pm) = materials.get(name) {
+                    active_mat = pm.material;
+                    let kd_opt = pm.map_kd.as_ref().filter(|p| load_external_files && p.exists()).cloned();
+                    let d_opt = pm.map_d.as_ref().filter(|p| load_external_files && p.exists()).cloned();
+                    if kd_opt.is_none() && d_opt.is_none() {
+                        active_tex = None;
+                        active_has_alpha = false;
+                    } else {
+                        let key = (kd_opt.clone(), d_opt.clone());
+                        if let Some(&(id, ha)) = tex_cache.get(&key) {
+                            active_tex = Some(id);
+                            active_has_alpha = ha;
+                        } else {
+                            let (tex, label_path, ha) = match (kd_opt, d_opt) {
+                                (Some(kd), Some(dp)) => {
+                                    let mut t = Texture::load(&kd)?;
+                                    let mask = Texture::load(&dp)?;
+                                    t.apply_opacity_mask(&mask);
+                                    (t, kd.to_string_lossy().into_owned(), true)
+                                }
+                                (Some(kd), None) => {
+                                    let t = Texture::load(&kd)?;
+                                    (t, kd.to_string_lossy().into_owned(), false)
+                                }
+                                (None, Some(dp)) => {
+                                    let mask = Texture::load(&dp)?;
+                                    (
+                                        Texture::from_opacity_mask(&mask),
+                                        dp.to_string_lossy().into_owned(),
+                                        true,
+                                    )
+                                }
+                                (None, None) => unreachable!(),
+                            };
+                            let id = textures.len();
+                            textures.push(tex);
+                            texture_paths.push(label_path);
+                            tex_cache.insert(key, (id, ha));
+                            active_tex = Some(id);
+                            active_has_alpha = ha;
                         }
-                        _ => None,
-                    };
+                    }
                 } else {
                     active_mat = default_mat;
                     active_tex = None;
+                    active_has_alpha = false;
                 }
             }
             "g" | "o" | "s" => {}
@@ -565,6 +617,10 @@ mod tests {
             Kd 0.6 0.2 0.1\n\
             Ks 0.05 0.05 0.05\n\
             map_Kd textures\\brick.png\n\
+            newmtl leaf\n\
+            Kd 1.0 1.0 1.0\n\
+            map_Kd textures\\leaf.png\n\
+            map_d textures\\leaf_mask.png\n\
             newmtl mirror\n\
             Kd 0.0 0.0 0.0\n\
             Ks 0.9 0.8 0.5\n\
@@ -581,24 +637,33 @@ mod tests {
         parse_mtl_str(mtl, Path::new("assets/sponza"), &mut mats).unwrap();
 
         match &mats["matte"] {
-            (Material::Lambertian { albedo }, Some(p)) => {
+            ParsedMtl {
+                material: Material::Lambertian { albedo },
+                map_kd: Some(p),
+                map_d: None,
+            } => {
                 assert!((albedo.x - 0.6).abs() < 1e-12);
                 assert!(p.ends_with("assets/sponza/textures/brick.png"));
             }
             other => panic!("unexpected matte mapping: {other:?}"),
         }
-        match mats["mirror"].0 {
+        assert!(mats["leaf"]
+            .map_d
+            .as_ref()
+            .unwrap()
+            .ends_with("assets/sponza/textures/leaf_mask.png"));
+        match mats["mirror"].material {
             Material::Metal { albedo, roughness } => {
                 assert!((albedo.x - 0.9).abs() < 1e-12);
                 assert!(roughness > 0.1 && roughness < 0.4);
             }
             other => panic!("unexpected mirror mapping: {other:?}"),
         }
-        match mats["glass"].0 {
+        match mats["glass"].material {
             Material::Dielectric { ior, .. } => assert!((ior - 1.52).abs() < 1e-12),
             other => panic!("unexpected glass mapping: {other:?}"),
         }
-        match mats["bulb"].0 {
+        match mats["bulb"].material {
             Material::Emissive { color } => assert_eq!(color, Color::new(15.0, 12.0, 8.0)),
             other => panic!("unexpected bulb mapping: {other:?}"),
         }

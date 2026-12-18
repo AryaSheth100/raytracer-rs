@@ -1,5 +1,5 @@
 use crate::bsdf::{power_heuristic, Bsdf};
-use crate::bvh::{Bvh, Bvh4, NO_PRIM, PRIM_TRI_BIT};
+use crate::bvh::{Bvh, Bvh4, NO_PRIM, PRIM_INDEX_MASK, PRIM_TRI_BIT};
 use crate::denoise::{compute_spatial_variance_cpu, luminance, AovBuffers, DenoiseConfig};
 use crate::hdr::EnvMap;
 use crate::image::Texture;
@@ -148,6 +148,45 @@ impl TriGeom {
         Some((t_scaled * inv_det, u * inv_det, v * inv_det))
     }
 
+    /// Any-hit watertight ray/triangle test in `(t_min, t_max)` without division.
+    #[inline]
+    pub fn hit_woop_any(&self, wr: &WoopRay, t_min: f64, t_max: f64) -> bool {
+        let a = self.p0 - wr.origin;
+        let b = self.p1 - wr.origin;
+        let c = self.p2 - wr.origin;
+
+        let ax = a.get(wr.kx) - wr.sx * a.get(wr.kz);
+        let ay = a.get(wr.ky) - wr.sy * a.get(wr.kz);
+        let bx = b.get(wr.kx) - wr.sx * b.get(wr.kz);
+        let by = b.get(wr.ky) - wr.sy * b.get(wr.kz);
+        let cx = c.get(wr.kx) - wr.sx * c.get(wr.kz);
+        let cy = c.get(wr.ky) - wr.sy * c.get(wr.kz);
+
+        let u = cx * by - cy * bx;
+        let v = ax * cy - ay * cx;
+        let w = bx * ay - by * ax;
+
+        if (u < 0.0 || v < 0.0 || w < 0.0) && (u > 0.0 || v > 0.0 || w > 0.0) {
+            return false;
+        }
+
+        let det = u + v + w;
+        if det == 0.0 {
+            return false;
+        }
+
+        let az = wr.sz * a.get(wr.kz);
+        let bz = wr.sz * b.get(wr.kz);
+        let cz = wr.sz * c.get(wr.kz);
+        let t_scaled = u * az + v * bz + w * cz;
+
+        if det > 0.0 {
+            t_scaled > t_min * det && t_scaled < t_max * det
+        } else {
+            t_scaled < t_min * det && t_scaled > t_max * det
+        }
+    }
+
     #[inline]
     pub fn area_and_normal(&self) -> (f64, Vec3) {
         let cross = (self.p1 - self.p0).cross(self.p2 - self.p0);
@@ -171,6 +210,7 @@ pub struct TriAttrib {
     pub uv2: [f64; 2],
     pub material: Material,
     pub tex_id: u32,
+    pub has_alpha: bool,
 }
 
 impl TriAttrib {
@@ -184,7 +224,20 @@ impl TriAttrib {
             uv2: [0.0, 0.0],
             material,
             tex_id: NO_TEX,
+            has_alpha: false,
         }
+    }
+
+    /// Returns `true` if the hit passes the alpha cutout test (`alpha >= 0.5`).
+    #[inline]
+    pub fn alpha_pass(&self, b0: f64, b1: f64, textures: &[Texture]) -> bool {
+        if !self.has_alpha || self.tex_id == NO_TEX {
+            return true;
+        }
+        let b2 = 1.0 - b0 - b1;
+        let u = self.uv0[0] * b0 + self.uv1[0] * b1 + self.uv2[0] * b2;
+        let v = self.uv0[1] * b0 + self.uv1[1] * b1 + self.uv2[1] * b2;
+        textures[self.tex_id as usize].sample_alpha_bilinear(u, v) >= 0.5
     }
 
     #[inline]
@@ -416,22 +469,53 @@ impl Scene {
 
     pub fn with_prims(
         spheres: Vec<Sphere>,
-        tri_geoms: Vec<TriGeom>,
-        tri_attribs: Vec<TriAttrib>,
+        mut tri_geoms: Vec<TriGeom>,
+        mut tri_attribs: Vec<TriAttrib>,
         textures: Vec<Texture>,
         texture_paths: Vec<String>,
         sky: bool,
         mode: AccelMode,
     ) -> Scene {
-        let (lights, light_prob_by_sphere, light_prob_by_tri) =
-            build_lights(&spheres, &tri_geoms, &tri_attribs);
         let t0 = std::time::Instant::now();
-        let accel = match mode {
-            AccelMode::Bvh4 => Accel::Bvh4(Bvh4::build(&spheres, &tri_geoms)),
-            AccelMode::Bvh2 => Accel::Bvh2(Bvh::build(&spheres, &tri_geoms)),
+        let mut accel = match mode {
+            AccelMode::Bvh4 => Accel::Bvh4(Bvh4::build_with_attribs(&spheres, &tri_geoms, &tri_attribs)),
+            AccelMode::Bvh2 => Accel::Bvh2(Bvh::build_with_attribs(&spheres, &tri_geoms, &tri_attribs)),
             AccelMode::None => Accel::None,
         };
         let bvh_build_secs = t0.elapsed().as_secs_f64();
+
+        if tri_geoms.len() > 1 {
+            let order_opt = match &accel {
+                Accel::Bvh4(b) => Some(b.order()),
+                Accel::Bvh2(b) => Some(b.order()),
+                Accel::None => None,
+            };
+            if let Some(order) = order_opt {
+                let n_tris = tri_geoms.len();
+                let mut old_to_new = vec![0u32; n_tris];
+                let mut new_geoms = Vec::with_capacity(n_tris);
+                let mut new_attribs = Vec::with_capacity(n_tris);
+                for &r in order {
+                    if (r & PRIM_TRI_BIT) != 0 {
+                        let old = (r & PRIM_INDEX_MASK) as usize;
+                        old_to_new[old] = new_geoms.len() as u32;
+                        new_geoms.push(tri_geoms[old]);
+                        new_attribs.push(tri_attribs[old]);
+                    }
+                }
+                debug_assert_eq!(new_geoms.len(), n_tris);
+                tri_geoms = new_geoms;
+                tri_attribs = new_attribs;
+                match &mut accel {
+                    Accel::Bvh4(b) => b.remap_tris(&old_to_new),
+                    Accel::Bvh2(b) => b.remap_tris(&old_to_new),
+                    Accel::None => {}
+                }
+            }
+        }
+
+        let (lights, light_prob_by_sphere, light_prob_by_tri) =
+            build_lights(&spheres, &tri_geoms, &tri_attribs);
         Scene {
             spheres,
             tri_geoms,
@@ -503,6 +587,82 @@ impl Scene {
         }
     }
 
+    #[inline]
+    pub fn occluded(
+        &self,
+        ray: &Ray,
+        t_min: f64,
+        t_max: f64,
+        ignore1: u32,
+        ignore2: u32,
+    ) -> bool {
+        match &self.accel {
+            Accel::Bvh4(b) => b.occluded(
+                &self.spheres,
+                &self.tri_geoms,
+                &self.tri_attribs,
+                &self.textures,
+                ray,
+                t_min,
+                t_max,
+                ignore1,
+                ignore2,
+            ),
+            Accel::Bvh2(b) => b.occluded(
+                &self.spheres,
+                &self.tri_geoms,
+                &self.tri_attribs,
+                &self.textures,
+                ray,
+                t_min,
+                t_max,
+                ignore1,
+                ignore2,
+            ),
+            Accel::None => self.occluded_brute_force(ray, t_min, t_max, ignore1, ignore2),
+        }
+    }
+
+    /// Any-hit brute-force check: O(n) worst case, early-exit on first hit.
+    pub fn occluded_brute_force(
+        &self,
+        ray: &Ray,
+        t_min: f64,
+        t_max: f64,
+        ignore1: u32,
+        ignore2: u32,
+    ) -> bool {
+        for (idx, s) in self.spheres.iter().enumerate() {
+            let pref = idx as u32;
+            if pref == ignore1 || pref == ignore2 {
+                continue;
+            }
+            if s.hit_t(ray, t_min, t_max).is_some() {
+                return true;
+            }
+        }
+        if !self.tri_geoms.is_empty() {
+            let wr = WoopRay::new(ray);
+            for (idx, tri) in self.tri_geoms.iter().enumerate() {
+                let pref = (idx as u32) | PRIM_TRI_BIT;
+                if pref == ignore1 || pref == ignore2 {
+                    continue;
+                }
+                let attr = &self.tri_attribs[idx];
+                if attr.has_alpha && attr.tex_id != NO_TEX {
+                    if let Some((_, b0, b1)) = tri.hit_woop(&wr, t_min, t_max) {
+                        if attr.alpha_pass(b0, b1, &self.textures) {
+                            return true;
+                        }
+                    }
+                } else if tri.hit_woop_any(&wr, t_min, t_max) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Test every sphere and triangle: O(n) per ray.
     pub fn hit_brute_force(
         &self,
@@ -534,6 +694,9 @@ impl Scene {
                     continue;
                 }
                 if let Some((t, b0, b1)) = tri.hit_woop(&wr, t_min, closest) {
+                    if !self.tri_attribs[idx].alpha_pass(b0, b1, &self.textures) {
+                        continue;
+                    }
                     closest = t;
                     best_prim = pref;
                     best_b0 = b0;
@@ -748,13 +911,27 @@ impl Scene {
                                     origin: shadow_origin,
                                     dir: wi,
                                 };
-                                if let Some(sh) = self.hit_ignoring(
-                                    &shadow,
-                                    shadow_t_min,
-                                    f64::INFINITY,
-                                    shadow_ignore,
-                                ) {
-                                    if sh.prim_ref == light.prim_ref {
+                                let t_light = if !HAS_TRIS || (light.prim_ref & PRIM_TRI_BIT) == 0 {
+                                    self.spheres[light.prim_ref as usize].hit_t(
+                                        &shadow,
+                                        shadow_t_min,
+                                        f64::INFINITY,
+                                    )
+                                } else {
+                                    let lti = (light.prim_ref & !PRIM_TRI_BIT) as usize;
+                                    let wr_l = WoopRay::new(&shadow);
+                                    self.tri_geoms[lti]
+                                        .hit_woop(&wr_l, shadow_t_min, f64::INFINITY)
+                                        .map(|(t, _, _)| t)
+                                };
+                                if let Some(t_l) = t_light {
+                                    if !self.occluded(
+                                        &shadow,
+                                        shadow_t_min,
+                                        t_l,
+                                        shadow_ignore,
+                                        light.prim_ref,
+                                    ) {
                                         let p_light = light.select_prob * light_pdf;
                                         let w = match self.integrator {
                                             Integrator::Mis => {
@@ -795,10 +972,13 @@ impl Scene {
                                 origin: shadow_origin,
                                 dir: wi,
                             };
-                            if self
-                                .hit_ignoring(&shadow, shadow_t_min, f64::INFINITY, shadow_ignore)
-                                .is_none()
-                            {
+                            if !self.occluded(
+                                &shadow,
+                                shadow_t_min,
+                                f64::INFINITY,
+                                shadow_ignore,
+                                NO_PRIM,
+                            ) {
                                 let le = le_raw * self.env_intensity;
                                 let w = match self.integrator {
                                     Integrator::Mis => power_heuristic(env_pdf, bsdf.pdf(wo, wi)),
@@ -2062,14 +2242,16 @@ pub fn load_scene_file(
                 uv2,
                 material,
                 tex_id,
+                has_alpha,
             } in mesh.triangles
             {
                 tri_geoms.push(TriGeom { p0, p1, p2 });
-                let (m, tid) = match mat_override {
-                    Some(ov) => (ov, NO_TEX),
+                let (m, tid, ha) = match mat_override {
+                    Some(ov) => (ov, NO_TEX, false),
                     None => (
                         material,
                         tex_id.map_or(NO_TEX, |id| (id + tex_offset) as u32),
+                        has_alpha,
                     ),
                 };
                 tri_attribs.push(TriAttrib {
@@ -2081,6 +2263,7 @@ pub fn load_scene_file(
                     uv2,
                     material: m,
                     tex_id: tid,
+                    has_alpha: ha,
                 });
             }
         }
@@ -2561,6 +2744,7 @@ mod tests {
                 albedo: Color::new(0.8, 0.8, 0.8),
             },
             tex_id: NO_TEX,
+            has_alpha: false,
         };
         let ray = Ray {
             origin: Point::new(1.0, 0.05, 0.2),

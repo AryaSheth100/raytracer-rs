@@ -92,11 +92,8 @@ impl Texture {
         )
     }
 
-    /// Bilinear texture lookup with `REPEAT` wrapping.
-    /// `u, v` follow OBJ UV convention (`v = 0` at bottom, `v = 1` at top),
-    /// matching top-down image storage via `v_img = 1.0 - v`.
     #[inline]
-    pub fn sample_bilinear(&self, u: f64, v: f64) -> Color {
+    fn bilinear_coords(&self, u: f64, v: f64) -> (usize, usize, usize, usize, f64, f64) {
         let uw = u.rem_euclid(1.0);
         let vw = (1.0 - v).rem_euclid(1.0);
 
@@ -113,6 +110,15 @@ impl Texture {
         let ix1 = (ix0 + 1) % self.width;
         let iy0 = y0.rem_euclid(h) as usize;
         let iy1 = (iy0 + 1) % self.height;
+        (ix0, ix1, iy0, iy1, tx, ty)
+    }
+
+    /// Bilinear texture lookup with `REPEAT` wrapping.
+    /// `u, v` follow OBJ UV convention (`v = 0` at bottom, `v = 1` at top),
+    /// matching top-down image storage via `v_img = 1.0 - v`.
+    #[inline]
+    pub fn sample_bilinear(&self, u: f64, v: f64) -> Color {
+        let (ix0, ix1, iy0, iy1, tx, ty) = self.bilinear_coords(u, v);
 
         let c00 = self.texel_linear(ix0, iy0);
         let c10 = self.texel_linear(ix1, iy0);
@@ -122,6 +128,59 @@ impl Texture {
         let top = c00 * (1.0 - tx) + c10 * tx;
         let bot = c01 * (1.0 - tx) + c11 * tx;
         top * (1.0 - ty) + bot * ty
+    }
+
+    #[inline]
+    fn texel_alpha(&self, x: usize, y: usize) -> f64 {
+        self.rgba_srgb[(y * self.width + x) * 4 + 3] as f64 / 255.0
+    }
+
+    /// Bilinear alpha lookup in `[0, 1]` (linear, matching `Rgba8UnormSrgb` alpha on GPU).
+    #[inline]
+    pub fn sample_alpha_bilinear(&self, u: f64, v: f64) -> f64 {
+        let (ix0, ix1, iy0, iy1, tx, ty) = self.bilinear_coords(u, v);
+
+        let a00 = self.texel_alpha(ix0, iy0);
+        let a10 = self.texel_alpha(ix1, iy0);
+        let a01 = self.texel_alpha(ix0, iy1);
+        let a11 = self.texel_alpha(ix1, iy1);
+
+        let top = a00 * (1.0 - tx) + a10 * tx;
+        let bot = a01 * (1.0 - tx) + a11 * tx;
+        top * (1.0 - ty) + bot * ty
+    }
+
+    /// Replace this texture's alpha channel with the scalar opacity from `mask`.
+    pub fn apply_opacity_mask(&mut self, mask: &Texture) {
+        for y in 0..self.height {
+            let my = (y * mask.height) / self.height;
+            for x in 0..self.width {
+                let mx = (x * mask.width) / self.width;
+                let mi = (my * mask.width + mx) * 4;
+                let mr = mask.rgba_srgb[mi];
+                let mg = mask.rgba_srgb[mi + 1];
+                let mb = mask.rgba_srgb[mi + 2];
+                let alpha = if mr == mg && mg == mb {
+                    mr
+                } else {
+                    (0.2126 * mr as f64 + 0.7152 * mg as f64 + 0.0722 * mb as f64)
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                };
+                self.rgba_srgb[(y * self.width + x) * 4 + 3] = alpha;
+            }
+        }
+    }
+
+    /// Construct a white RGB texture with alpha taken from a scalar opacity mask.
+    pub fn from_opacity_mask(mask: &Texture) -> Self {
+        let mut tex = Self {
+            width: mask.width,
+            height: mask.height,
+            rgba_srgb: vec![255u8; mask.width * mask.height * 4],
+        };
+        tex.apply_opacity_mask(mask);
+        tex
     }
 }
 
@@ -1042,6 +1101,18 @@ mod tests {
         // Wrapping across u=1.0 / v=1.0
         let wrap = tex.sample_bilinear(1.25, 1.75);
         assert!((wrap - Color::new(0.0, 0.0, 0.0)).length() < 1e-12);
+
+        // Opacity mask application + linear bilinear alpha sampling
+        let mut masked = tex.clone();
+        let mask = Texture::from_rgba_srgb(
+            2,
+            2,
+            vec![0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255],
+        );
+        masked.apply_opacity_mask(&mask);
+        assert!(masked.sample_alpha_bilinear(0.25, 0.75) < 1e-6);
+        assert!((masked.sample_alpha_bilinear(0.75, 0.75) - 1.0).abs() < 1e-6);
+        assert!((masked.sample_alpha_bilinear(0.5, 0.5) - 0.5).abs() < 1e-6);
     }
 
     #[test]
