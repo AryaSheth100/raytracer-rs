@@ -8,9 +8,9 @@ mod scene;
 mod vec3;
 
 use rng::Rng;
-use scene::{Material, Ray, Scene, Sphere};
+use scene::{Accel, AccelMode, Material, Ray, Scene, Sphere};
 use std::io::{BufWriter, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 use vec3::{Color, Point, Vec3};
 
@@ -58,7 +58,7 @@ impl Camera {
     }
 }
 
-fn demo_scene(seed: u64) -> Scene {
+fn demo_scene(seed: u64, accel: AccelMode) -> Scene {
     let mut rng = Rng::new(seed);
     let mut spheres = vec![Sphere {
         center: Vec3::new(0.0, -1000.0, 0.0),
@@ -126,12 +126,12 @@ fn demo_scene(seed: u64) -> Scene {
             fuzz: 0.0,
         },
     });
-    Scene::new(spheres, true)
+    Scene::with_accel(spheres, true, accel)
 }
 
 /// A stress-test scene: a dense field of `n` small spheres. Without the BVH
 /// every ray would test all of them.
-fn field_scene(n: usize, seed: u64) -> Scene {
+fn field_scene(n: usize, seed: u64, accel: AccelMode) -> Scene {
     let mut rng = Rng::new(seed);
     let mut spheres = vec![Sphere {
         center: Vec3::new(0.0, -1000.0, 0.0),
@@ -167,7 +167,7 @@ fn field_scene(n: usize, seed: u64) -> Scene {
         radius: 1.0,
         material: Material::Dielectric { ior: 1.5 },
     });
-    Scene::new(spheres, true)
+    Scene::with_accel(spheres, true, accel)
 }
 
 struct Args {
@@ -177,76 +177,134 @@ struct Args {
     out: String,
     scene: String,
     spheres: usize,
-    bvh: bool,
+    accel: AccelMode,
+    threads: usize,
+    bench: bool,
+}
+
+fn parse_accel(val: &str) -> AccelMode {
+    match val {
+        "bvh4" => AccelMode::Bvh4,
+        "bvh2" => AccelMode::Bvh2,
+        "none" => AccelMode::None,
+        other => panic!("unknown accel {other} (use bvh2, bvh4, or none)"),
+    }
 }
 
 fn parse_args() -> Args {
-    let mut a = Args {
-        width: 600,
-        samples: 50,
-        depth: 30,
-        out: "render.ppm".into(),
-        scene: "demo".into(),
-        spheres: 10_000,
-        bvh: true,
-    };
+    let default_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let mut width = None;
+    let mut samples = None;
+    let mut depth = None;
+    let mut out = None;
+    let mut scene = None;
+    let mut spheres = None;
+    let mut accel = AccelMode::Bvh4;
+    let mut threads = default_threads;
+    let mut bench = false;
+
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < argv.len() {
-        if argv[i] == "--no-bvh" {
-            a.bvh = false;
-            i += 1;
-            continue;
-        }
-        let val = argv.get(i + 1).unwrap_or_else(|| panic!("{} needs a value", argv[i]));
         match argv[i].as_str() {
-            "--width" => a.width = val.parse().expect("width must be a number"),
-            "--samples" => a.samples = val.parse().expect("samples must be a number"),
-            "--depth" => a.depth = val.parse().expect("depth must be a number"),
-            "--out" => a.out = val.clone(),
-            "--scene" => a.scene = val.clone(),
-            "--spheres" => a.spheres = val.parse().expect("spheres must be a number"),
+            "--no-bvh" => {
+                accel = AccelMode::None;
+                i += 1;
+                continue;
+            }
+            "--bench" | "bench" => {
+                bench = true;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let val = argv
+            .get(i + 1)
+            .unwrap_or_else(|| panic!("{} needs a value", argv[i]));
+        match argv[i].as_str() {
+            "--width" => width = Some(val.parse().expect("width must be a number")),
+            "--samples" => samples = Some(val.parse().expect("samples must be a number")),
+            "--depth" => depth = Some(val.parse().expect("depth must be a number")),
+            "--out" => out = Some(val.clone()),
+            "--scene" => scene = Some(val.clone()),
+            "--spheres" => spheres = Some(val.parse().expect("spheres must be a number")),
+            "--accel" => accel = parse_accel(val),
+            "--threads" => {
+                let t: usize = val.parse().expect("threads must be a number");
+                assert!(t >= 1, "threads must be >= 1");
+                threads = t;
+            }
             other => panic!("unknown flag {other}"),
         }
         i += 2;
     }
-    a
+
+    Args {
+        width: width.unwrap_or(if bench { 640 } else { 600 }),
+        samples: samples.unwrap_or(if bench { 128 } else { 50 }),
+        depth: depth.unwrap_or(30),
+        out: out.unwrap_or_else(|| "render.ppm".into()),
+        scene: scene.unwrap_or_else(|| if bench { "field".into() } else { "demo".into() }),
+        spheres: spheres.unwrap_or(10_000),
+        accel,
+        threads,
+        bench,
+    }
 }
 
 /// Render the image in parallel. Threads pull rows from a shared atomic
-/// counter, so fast threads automatically take more work.
-fn render(scene: &Scene, cam: &Camera, w: usize, h: usize, samples: u32, depth: u32) -> Vec<Color> {
+/// counter, so fast threads automatically take more work. Returns the pixel
+/// buffer and total rays traced (primary + all bounce rays).
+fn render(
+    scene: &Scene,
+    cam: &Camera,
+    w: usize,
+    h: usize,
+    samples: u32,
+    depth: u32,
+    threads: usize,
+) -> (Vec<Color>, u64) {
     let mut pixels = vec![Color::default(); w * h];
     let next_row = AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
+    let total_rays = AtomicU64::new(0);
     let rows: Vec<std::sync::Mutex<&mut [Color]>> =
         pixels.chunks_mut(w).map(std::sync::Mutex::new).collect();
 
     std::thread::scope(|s| {
         for _ in 0..threads {
-            s.spawn(|| loop {
-                let j = next_row.fetch_add(1, Ordering::Relaxed);
-                if j >= h {
-                    break;
-                }
-                let mut rng = Rng::new(j as u64 + 1);
-                let mut row = rows[j].lock().unwrap();
-                for i in 0..w {
-                    let mut c = Color::default();
-                    for _ in 0..samples {
-                        let u = (i as f64 + rng.next_f64()) / (w - 1) as f64;
-                        let v = ((h - 1 - j) as f64 + rng.next_f64()) / (h - 1) as f64;
-                        c += scene.trace(&cam.ray(u, v, &mut rng), depth, &mut rng);
+            s.spawn(|| {
+                let mut local_rays = 0u64;
+                loop {
+                    let j = next_row.fetch_add(1, Ordering::Relaxed);
+                    if j >= h {
+                        break;
                     }
-                    row[i] = c / samples as f64;
+                    let mut rng = Rng::new(j as u64 + 1);
+                    let mut row = rows[j].lock().unwrap();
+                    for i in 0..w {
+                        let mut c = Color::default();
+                        for _ in 0..samples {
+                            let u = (i as f64 + rng.next_f64()) / (w - 1) as f64;
+                            let v = ((h - 1 - j) as f64 + rng.next_f64()) / (h - 1) as f64;
+                            c += scene.trace_counted(
+                                &cam.ray(u, v, &mut rng),
+                                depth,
+                                &mut rng,
+                                &mut local_rays,
+                            );
+                        }
+                        row[i] = c / samples as f64;
+                    }
                 }
+                total_rays.fetch_add(local_rays, Ordering::Relaxed);
             });
         }
     });
     drop(rows);
-    pixels
+    (pixels, total_rays.load(Ordering::Relaxed))
 }
 
 /// Gamma-correct (gamma 2) and clamp a linear color to 0..255.
@@ -261,43 +319,65 @@ fn main() -> std::io::Result<()> {
     let t_build = Instant::now();
     let (scene, cam) = match args.scene.as_str() {
         "demo" => (
-            demo_scene(2026),
+            demo_scene(2026, args.accel),
             Camera::new(Vec3::new(13.0, 2.0, 3.0), Vec3::new(0.0, 0.0, 0.0), 20.0, w as f64 / h as f64, 0.1),
         ),
         "field" => (
-            field_scene(args.spheres, 2026),
+            field_scene(args.spheres, 2026, args.accel),
             Camera::new(Vec3::new(9.0, 4.0, 9.0), Vec3::new(0.0, 0.5, 0.0), 35.0, w as f64 / h as f64, 0.05),
         ),
         other => panic!("unknown scene {other} (use demo or field)"),
     };
-    let scene = if args.bvh {
-        let b = scene.bvh().expect("bvh");
-        eprintln!(
-            "{} spheres, BVH with {} nodes, depth {} (scene + BVH built in {:.2?})",
-            scene.spheres.len(),
-            b.node_count(),
-            b.depth(),
-            t_build.elapsed()
-        );
-        scene
-    } else {
-        eprintln!("{} spheres, brute-force intersection (no BVH)", scene.spheres.len());
-        scene.without_bvh()
+    let accel_name = match scene.accel() {
+        Accel::Bvh4(b) => {
+            eprintln!(
+                "{} spheres, BVH4 with {} nodes ({} leaves), depth {} (scene + BVH4 built in {:.2?})",
+                scene.spheres.len(),
+                b.node_count(),
+                b.leaf_count(),
+                b.depth(),
+                t_build.elapsed()
+            );
+            "bvh4"
+        }
+        Accel::Bvh2(b) => {
+            eprintln!(
+                "{} spheres, BVH2 with {} nodes, depth {} (scene + BVH2 built in {:.2?})",
+                scene.spheres.len(),
+                b.node_count(),
+                b.depth(),
+                t_build.elapsed()
+            );
+            "bvh2"
+        }
+        Accel::None => {
+            eprintln!("{} spheres, brute-force intersection (no BVH)", scene.spheres.len());
+            "none"
+        }
     };
 
     let t0 = Instant::now();
-    let pixels = render(&scene, &cam, w, h, args.samples, args.depth);
-    let rays = (w * h) as u64 * args.samples as u64;
+    let (_pixels, total_rays) = render(&scene, &cam, w, h, args.samples, args.depth, args.threads);
+    let elapsed = t0.elapsed();
+    let secs = elapsed.as_secs_f64();
+    let mrays = total_rays as f64 / secs / 1e6;
+
+    if args.bench {
+        println!(
+            "bench scene={} accel={} threads={} res={}x{} spp={} time={:.4}s rays={} mrays_per_sec={:.2}",
+            args.scene, accel_name, args.threads, w, h, args.samples, secs, total_rays, mrays
+        );
+        return Ok(());
+    }
+
     eprintln!(
-        "rendered {w}x{h} @ {} spp in {:.2?} ({:.1} M primary rays/s)",
-        args.samples,
-        t0.elapsed(),
-        rays as f64 / t0.elapsed().as_secs_f64() / 1e6
+        "rendered {w}x{h} @ {} spp ({} threads, {accel_name}) in {:.2?} ({total_rays} rays, {mrays:.1} M rays/s)",
+        args.samples, args.threads, elapsed
     );
 
     let mut out = BufWriter::new(std::fs::File::create(&args.out)?);
     write!(out, "P6\n{w} {h}\n255\n")?;
-    for p in pixels {
+    for p in _pixels {
         out.write_all(&to_rgb(p))?;
     }
     eprintln!("wrote {}", args.out);

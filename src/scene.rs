@@ -1,6 +1,13 @@
-use crate::bvh::Bvh;
+use crate::bvh::{Bvh, Bvh4};
 use crate::rng::Rng;
 use crate::vec3::{Color, Point, Vec3};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccelMode {
+    Bvh4,
+    Bvh2,
+    None,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Ray {
@@ -27,6 +34,7 @@ pub enum Material {
 }
 
 pub struct Hit {
+    #[allow(dead_code)]
     pub t: f64,
     pub point: Point,
     pub normal: Vec3, // always points against the incoming ray
@@ -42,7 +50,8 @@ pub struct Sphere {
 
 impl Sphere {
     /// Solve |origin + t·dir − center|² = r² for the nearest t in (t_min, t_max).
-    pub fn hit(&self, ray: &Ray, t_min: f64, t_max: f64) -> Option<Hit> {
+    #[inline]
+    pub fn hit_t(&self, ray: &Ray, t_min: f64, t_max: f64) -> Option<f64> {
         let oc = ray.origin - self.center;
         let a = ray.dir.dot(ray.dir);
         let half_b = oc.dot(ray.dir);
@@ -59,78 +68,124 @@ impl Sphere {
                 return None;
             }
         }
+        Some(t)
+    }
+
+    /// Construct full surface `Hit` data once the closest `t` is known.
+    #[inline]
+    pub fn make_hit(&self, ray: &Ray, t: f64) -> Hit {
         let point = ray.at(t);
         let outward = (point - self.center) / self.radius;
         let front_face = ray.dir.dot(outward) < 0.0;
-        Some(Hit {
+        Hit {
             t,
             point,
             normal: if front_face { outward } else { -outward },
             front_face,
             material: self.material,
-        })
+        }
     }
+
+    /// Solve |origin + t·dir − center|² = r² for the nearest t in (t_min, t_max).
+    #[allow(dead_code)]
+    pub fn hit(&self, ray: &Ray, t_min: f64, t_max: f64) -> Option<Hit> {
+        self.hit_t(ray, t_min, t_max).map(|t| self.make_hit(ray, t))
+    }
+}
+
+pub enum Accel {
+    Bvh4(Bvh4),
+    Bvh2(Bvh),
+    None,
 }
 
 pub struct Scene {
     pub spheres: Vec<Sphere>,
     pub sky: bool,
-    bvh: Option<Bvh>,
+    accel: Accel,
 }
 
 impl Scene {
-    /// Build a scene and its bounding volume hierarchy.
+    /// Build a scene and its default 4-wide bounding volume hierarchy (BVH4).
+    #[allow(dead_code)]
     pub fn new(spheres: Vec<Sphere>, sky: bool) -> Scene {
-        let bvh = Some(Bvh::build(&spheres));
-        Scene { spheres, sky, bvh }
+        Self::with_accel(spheres, sky, AccelMode::Bvh4)
+    }
+
+    /// Build a scene with the requested acceleration structure.
+    pub fn with_accel(spheres: Vec<Sphere>, sky: bool, mode: AccelMode) -> Scene {
+        let accel = match mode {
+            AccelMode::Bvh4 => Accel::Bvh4(Bvh4::build(&spheres)),
+            AccelMode::Bvh2 => Accel::Bvh2(Bvh::build(&spheres)),
+            AccelMode::None => Accel::None,
+        };
+        Scene { spheres, sky, accel }
     }
 
     /// Same scene without acceleration (every ray tests every sphere); for benchmarks.
+    #[allow(dead_code)]
     pub fn without_bvh(mut self) -> Scene {
-        self.bvh = None;
+        self.accel = Accel::None;
         self
     }
 
-    pub fn bvh(&self) -> Option<&Bvh> {
-        self.bvh.as_ref()
+    pub fn accel(&self) -> &Accel {
+        &self.accel
     }
 
     pub fn hit(&self, ray: &Ray, t_min: f64, t_max: f64) -> Option<Hit> {
-        match &self.bvh {
-            Some(b) => b.hit(&self.spheres, ray, t_min, t_max),
-            None => self.hit_brute_force(ray, t_min, t_max),
+        match &self.accel {
+            Accel::Bvh4(b) => b.hit(&self.spheres, ray, t_min, t_max),
+            Accel::Bvh2(b) => b.hit(&self.spheres, ray, t_min, t_max),
+            Accel::None => self.hit_brute_force(ray, t_min, t_max),
         }
     }
 
     /// Test every sphere: O(n) per ray.
     pub fn hit_brute_force(&self, ray: &Ray, t_min: f64, t_max: f64) -> Option<Hit> {
         let mut closest = t_max;
-        let mut best = None;
-        for s in &self.spheres {
-            if let Some(h) = s.hit(ray, t_min, closest) {
-                closest = h.t;
-                best = Some(h);
+        let mut best_idx = usize::MAX;
+        for (idx, s) in self.spheres.iter().enumerate() {
+            if let Some(t) = s.hit_t(ray, t_min, closest) {
+                closest = t;
+                best_idx = idx;
             }
         }
-        best
+        if best_idx == usize::MAX {
+            None
+        } else {
+            Some(self.spheres[best_idx].make_hit(ray, closest))
+        }
     }
 
     /// Follow a ray through up to `depth` bounces and return the light it carries.
-    pub fn trace(&self, ray: &Ray, depth: u32, rng: &mut Rng) -> Color {
-        if depth == 0 {
-            return Color::default();
-        }
-        // t_min of 0.001 avoids "shadow acne" from re-hitting the same surface.
-        let Some(hit) = self.hit(ray, 0.001, f64::INFINITY) else {
-            return self.background(ray);
-        };
-        match scatter(ray, &hit, rng) {
-            Scatter::Bounce { attenuation, ray } => {
-                attenuation.hadamard(self.trace(&ray, depth - 1, rng))
+    /// Increments `ray_count` by every ray traced (primary + bounce rays).
+    pub fn trace_counted(&self, ray: &Ray, depth: u32, rng: &mut Rng, ray_count: &mut u64) -> Color {
+        let mut cur_ray = *ray;
+        let mut throughput = Color::new(1.0, 1.0, 1.0);
+        for _ in 0..depth {
+            *ray_count += 1;
+            // t_min of 0.001 avoids "shadow acne" from re-hitting the same surface.
+            let Some(hit) = self.hit(&cur_ray, 0.001, f64::INFINITY) else {
+                return throughput.hadamard(self.background(&cur_ray));
+            };
+            match scatter(&cur_ray, &hit, rng) {
+                Scatter::Bounce { attenuation, ray } => {
+                    throughput = throughput.hadamard(attenuation);
+                    cur_ray = ray;
+                }
+                Scatter::Emit(c) => return throughput.hadamard(c),
+                Scatter::Absorb => return Color::default(),
             }
-            Scatter::Emit(c) => c,
-            Scatter::Absorb => Color::default(),
         }
+        Color::default()
+    }
+
+    /// Follow a ray through up to `depth` bounces and return the light it carries.
+    #[allow(dead_code)]
+    pub fn trace(&self, ray: &Ray, depth: u32, rng: &mut Rng) -> Color {
+        let mut count = 0;
+        self.trace_counted(ray, depth, rng, &mut count)
     }
 
     fn background(&self, ray: &Ray) -> Color {
@@ -268,5 +323,35 @@ mod tests {
     fn schlick_grazing_angles_reflect_everything() {
         assert!((schlick(0.0, 1.0 / 1.5) - 1.0).abs() < 1e-12);
         assert!(schlick(1.0, 1.0 / 1.5) < 0.05);
+    }
+
+    #[test]
+    fn trace_counted_counts_primary_and_bounces() {
+        let mut s = sphere();
+        s.material = Material::Lambertian {
+            albedo: Color::new(0.5, 0.5, 0.5),
+        };
+        let scene = Scene::new(vec![s], true);
+        let mut rng = Rng::new(1);
+        let miss_ray = Ray {
+            origin: Vec3::default(),
+            dir: Vec3::new(0.0, 1.0, 0.0),
+        };
+        let mut count = 0;
+        let _ = scene.trace_counted(&miss_ray, 5, &mut rng, &mut count);
+        assert_eq!(count, 1);
+
+        let hit_ray = Ray {
+            origin: Vec3::default(),
+            dir: Vec3::new(0.0, 0.0, -1.0),
+        };
+        let mut hit_count = 0;
+        let _ = scene.trace_counted(&hit_ray, 5, &mut rng, &mut hit_count);
+        assert_eq!(hit_count, 2); // primary ray + 1 bounce into sky
+
+        let mut zero_count = 0;
+        let c = scene.trace_counted(&hit_ray, 0, &mut rng, &mut zero_count);
+        assert_eq!(zero_count, 0);
+        assert_eq!(c, Color::default());
     }
 }
