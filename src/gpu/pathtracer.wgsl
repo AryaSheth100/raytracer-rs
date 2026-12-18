@@ -891,12 +891,19 @@ fn background(dir: vec3<f32>) -> vec3<f32> {
 
 // --- Iterative path tracer ---
 
+struct TraceResult {
+    radiance: vec3<f32>,
+    albedo: vec3<f32>,
+    normal: vec3<f32>,
+    depth: f32,
+};
+
 fn trace_path(
     init_origin: vec3<f32>,
     init_dir: vec3<f32>,
     rng: ptr<function, u32>,
     ray_count: ptr<function, u32>,
-) -> vec3<f32> {
+) -> TraceResult {
     var cur_origin = init_origin;
     var cur_dir = normalize(init_dir);
     var radiance = vec3<f32>(0.0);
@@ -906,11 +913,24 @@ fn trace_path(
     var prev_specular: bool = true;
     var prev_hit_point = init_origin;
 
+    var aov_albedo = vec3<f32>(0.0);
+    var aov_normal = vec3<f32>(0.0);
+    var aov_depth: f32 = 0.0;
+    var aov_recorded = false;
+    var aov_throughput = vec3<f32>(1.0);
+    var aov_dist: f32 = 0.0;
+
     for (var bounce: u32 = 0u; bounce < params.max_depth; bounce = bounce + 1u) {
         *ray_count = *ray_count + 1u;
         let hit = hit_scene(cur_origin, cur_dir, 0.001, 1e20, ignore_idx);
         if (hit.sphere_idx == EMPTY_NODE) {
             let bg = background(cur_dir);
+            if (!aov_recorded) {
+                aov_albedo = aov_throughput * bg;
+                aov_normal = vec3<f32>(0.0);
+                aov_depth = 0.0;
+                aov_recorded = true;
+            }
             var w = 1.0;
             if (bounce > 0u && !prev_specular && params.has_env != 0u) {
                 if (params.integrator == INT_NEE) {
@@ -923,8 +943,20 @@ fn trace_path(
             break;
         }
 
+        aov_dist = aov_dist + hit.t;
         let sp = spheres[hit.sphere_idx];
+        let point = cur_origin + cur_dir * hit.t;
+        let outward = (point - sp.center_radius.xyz) / sp.center_radius.w;
+        let front_face = dot(cur_dir, outward) < 0.0;
+        let normal = select(-outward, outward, front_face);
+
         if (sp.mat_type == MAT_EMISSIVE) {
+            if (!aov_recorded) {
+                aov_albedo = aov_throughput * sp.albedo_param.xyz;
+                aov_normal = normal;
+                aov_depth = aov_dist;
+                aov_recorded = true;
+            }
             var w = 1.0;
             if (bounce > 0u && !prev_specular) {
                 if (params.integrator == INT_NEE) {
@@ -941,15 +973,19 @@ fn trace_path(
             break;
         }
 
-        let point = cur_origin + cur_dir * hit.t;
-        let outward = (point - sp.center_radius.xyz) / sp.center_radius.w;
-        let front_face = dot(cur_dir, outward) < 0.0;
-        let normal = select(-outward, outward, front_face);
         let onb = build_onb(normal);
         let wo = -cur_dir;
+        let is_delta = bsdf_is_delta(sp);
+
+        if (!aov_recorded && !is_delta) {
+            aov_albedo = aov_throughput * sp.albedo_param.xyz;
+            aov_normal = normal;
+            aov_depth = aov_dist;
+            aov_recorded = true;
+        }
 
         // Next-event estimation for non-delta BSDFs
-        if (params.integrator != INT_NAIVE && !bsdf_is_delta(sp)) {
+        if (params.integrator != INT_NAIVE && !is_delta) {
             if (params.light_count > 0u) {
                 let light = sample_light(rng);
                 let lsp = spheres[light.sphere_idx];
@@ -1008,7 +1044,11 @@ fn trace_path(
             break;
         }
         let cos_i = abs(dot(bs.wi, normal));
-        throughput = throughput * bs.f * (cos_i / bs.pdf);
+        let bsdf_weight = bs.f * (cos_i / bs.pdf);
+        if (!aov_recorded && sp.mat_type == MAT_METAL) {
+            aov_throughput = aov_throughput * bsdf_weight;
+        }
+        throughput = throughput * bsdf_weight;
         if (throughput.x <= 0.0 && throughput.y <= 0.0 && throughput.z <= 0.0) {
             break;
         }
@@ -1031,7 +1071,11 @@ fn trace_path(
         cur_dir = bs.wi;
     }
 
-    return radiance;
+    return TraceResult(radiance, aov_albedo, aov_normal, aov_depth);
+}
+
+fn luma(c: vec3<f32>) -> f32 {
+    return 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -1050,9 +1094,16 @@ fn main(
 
     if (px < params.width && py < params.height) {
         let pixel_idx = py * params.width + px;
+        let acc_base = pixel_idx * 3u;
         let denom_w = f32(params.width);
         let denom_h = f32(params.height);
-        var color_sum = vec3<f32>(0.0, 0.0, 0.0);
+        let prev_acc = accum[acc_base];
+        var color_sum = prev_acc.xyz;
+        var luma_m2 = prev_acc.w;
+        let prev_ad = accum[acc_base + 1u];
+        var albedo_sum = prev_ad.xyz;
+        var depth_sum = prev_ad.w;
+        var normal_sum = accum[acc_base + 2u].xyz;
 
         for (var s: u32 = 0u; s < params.batch_samples; s = s + 1u) {
             let sample_idx = params.sample_offset + s;
@@ -1070,10 +1121,20 @@ fn main(
                 + params.cam_vertical.xyz * v
                 - ray_origin;
 
-            color_sum = color_sum + trace_path(ray_origin, ray_dir, &rng, &local_rays);
+            let tr = trace_path(ray_origin, ray_dir, &rng, &local_rays);
+            let y = luma(tr.radiance);
+            let old_mean = select(0.0, luma(color_sum) / f32(sample_idx), sample_idx > 0u);
+            color_sum = color_sum + tr.radiance;
+            let new_mean = luma(color_sum) / f32(sample_idx + 1u);
+            luma_m2 = luma_m2 + (y - old_mean) * (y - new_mean);
+            albedo_sum = albedo_sum + tr.albedo;
+            depth_sum = depth_sum + tr.depth;
+            normal_sum = normal_sum + tr.normal;
         }
 
-        accum[pixel_idx] = accum[pixel_idx] + vec4<f32>(color_sum, 0.0);
+        accum[acc_base] = vec4<f32>(color_sum, luma_m2);
+        accum[acc_base + 1u] = vec4<f32>(albedo_sum, depth_sum);
+        accum[acc_base + 2u] = vec4<f32>(normal_sum, 0.0);
     }
 
     atomicAdd(&wg_rays, local_rays);

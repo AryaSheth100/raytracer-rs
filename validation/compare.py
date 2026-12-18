@@ -32,6 +32,43 @@ def load_pfm(path: str) -> np.ndarray:
     return arr
 
 
+def _gauss_blur_2d(img: np.ndarray, k: np.ndarray) -> np.ndarray:
+    """Separable 2D valid Gaussian blur on (H, W, C) array."""
+    h_win = np.lib.stride_tricks.sliding_window_view(img, len(k), axis=1)
+    tmp = np.tensordot(h_win, k, axes=([-1], [0]))
+    v_win = np.lib.stride_tricks.sliding_window_view(tmp, len(k), axis=0)
+    return np.tensordot(v_win, k, axes=([-1], [0]))
+
+
+def compute_ssim(test: np.ndarray, ref: np.ndarray, win_size: int = 11, sigma: float = 1.5) -> float:
+    """Compute Wang et al. (2004) SSIM in linear space (clamped to [0, 1], L=1.0)."""
+    if test.shape != ref.shape:
+        raise ValueError(f"Shape mismatch: {test.shape} vs {ref.shape}")
+    x = np.clip(test, 0.0, 1.0)
+    y = np.clip(ref, 0.0, 1.0)
+
+    coords = np.arange(-(win_size // 2), win_size // 2 + 1, dtype=np.float64)
+    k = np.exp(-0.5 * (coords / sigma) ** 2)
+    k /= k.sum()
+
+    mu_x = _gauss_blur_2d(x, k)
+    mu_y = _gauss_blur_2d(y, k)
+    mu_x2 = mu_x * mu_x
+    mu_y2 = mu_y * mu_y
+    mu_xy = mu_x * mu_y
+
+    sig_x2 = np.maximum(0.0, _gauss_blur_2d(x * x, k) - mu_x2)
+    sig_y2 = np.maximum(0.0, _gauss_blur_2d(y * y, k) - mu_y2)
+    sig_xy = _gauss_blur_2d(x * y, k) - mu_xy
+
+    c1 = 0.01 ** 2
+    c2 = 0.03 ** 2
+    num = (2.0 * mu_xy + c1) * (2.0 * sig_xy + c2)
+    den = (mu_x2 + mu_y2 + c1) * (sig_x2 + sig_y2 + c2)
+    ssim_map = num / den
+    return float(np.mean(ssim_map))
+
+
 def compute_metrics(test: np.ndarray, ref: np.ndarray, eps: float = 1e-3) -> dict:
     """Compute linear-space error metrics between `test` and `ref` (H, W, 3)."""
     if test.shape != ref.shape:
@@ -53,6 +90,7 @@ def compute_metrics(test: np.ndarray, ref: np.ndarray, eps: float = 1e-3) -> dic
     # Normalized RMSE relative to mean reference luminance/intensity
     nrmse = rmse / max(float(np.mean(ref)), 1e-6)
     mae = float(np.mean(np.abs(diff)))
+    ssim = compute_ssim(test, ref)
 
     return {
         "mse": mse,
@@ -61,6 +99,7 @@ def compute_metrics(test: np.ndarray, ref: np.ndarray, eps: float = 1e-3) -> dic
         "rel_mse": rel_mse,
         "rel_rmse": rel_rmse,
         "mae": mae,
+        "ssim": ssim,
         "bias_rgb": bias_rgb,
         "rel_bias_rgb": rel_bias_rgb,
         "ref_mean": ref_mean,
@@ -123,10 +162,10 @@ def main() -> None:
     ref = load_pfm(args.ref)
     print(f"\nReference: {args.ref} ({ref.shape[1]}x{ref.shape[0]}), mean_rgb=({ref.mean(axis=(0,1))[0]:.4f}, {ref.mean(axis=(0,1))[1]:.4f}, {ref.mean(axis=(0,1))[2]:.4f})")
     print(
-        f"{'Label':<26} {'RMSE':>9} {'NRMSE':>9} {'relMSE':>10} {'relRMSE':>9} "
+        f"{'Label':<26} {'RMSE':>9} {'NRMSE':>9} {'relMSE':>10} {'SSIM':>8} "
         f"{'Bias R':>10} {'Bias G':>10} {'Bias B':>10}"
     )
-    print("-" * 102)
+    print("-" * 100)
 
     for item in args.test:
         if "=" in item:
@@ -137,7 +176,7 @@ def main() -> None:
         m = compute_metrics(img, ref)
         b = m["bias_rgb"]
         print(
-            f"{label:<26} {m['rmse']:>9.5f} {m['nrmse']:>9.5f} {m['rel_mse']:>10.5f} {m['rel_rmse']:>9.5f} "
+            f"{label:<26} {m['rmse']:>9.5f} {m['nrmse']:>9.5f} {m['rel_mse']:>10.5f} {m['ssim']:>8.5f} "
             f"{b[0]:>+10.5f} {b[1]:>+10.5f} {b[2]:>+10.5f}"
         )
         if args.heatmap_dir:

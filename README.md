@@ -14,8 +14,9 @@ A multithreaded **path tracer** in Rust with **zero dependencies**. It simulates
 - Thin-lens camera with **depth of field** and anti-aliasing via random sub-pixel sampling
 - **4-wide SIMD bounding volume hierarchy (BVH4)** collapsed from a binary SAH tree, with SoA `f32` child boxes and `x86_64` SSE intrinsics (plus a portable scalar fallback): renders a 10,000-sphere scene **178× faster** than brute force
 - **Parallel rendering** across all CPU cores using scoped threads and an atomic work queue, plus an optional **`wgpu` GPU compute backend** (`--features gpu --backend gpu`) reaching **2.76 Grays/s** on an AMD RX 9070 XT
+- **Zero-dependency À-trous wavelet denoiser** (`--denoise atrous`) on both CPU (multithreaded) and GPU (`GpuDenoiser` WGSL compute, reusable on `GpuRenderer`'s accumulation buffer), guided by first-hit **AOVs** (`--aov-out prefix`: albedo, world-space normal, linear depth, and Welford per-pixel luminance variance) with albedo demodulation and optional firefly suppression (`--firefly-suppress`)
 - Hand-written vector math and PRNG (xorshift64\* on CPU, PCG hash on GPU)
-- 37 default unit tests (45 with `--features gpu`) covering intersection math, Snell's law, the RNG, GGX VNDF integration & reciprocity, white furnace energy conservation (`naive`/`nee`/`mis`), sphere cone & HDR CDF sampling, BVH2/BVH4/flattened GPU BVH against brute force, SIMD vs scalar box tests, PPM/PFM comparison, scene JSON export, sub-pixel UV symmetry, and CPU-vs-GPU statistical equivalence across `demo`, `field`, `cornell`, `cornell-diffuse`, `materials`, and `diffuse-env`
+- 43 default unit tests (53 with `--features gpu`) covering intersection math, Snell's law, the RNG, GGX VNDF integration & reciprocity, white furnace energy conservation (`naive`/`nee`/`mis`), sphere cone & HDR CDF sampling, BVH2/BVH4/flattened GPU BVH against brute force, SIMD vs scalar box tests, PPM/PFM comparison, scene JSON export, sub-pixel UV symmetry, À-trous edge preservation/identity/zero-variance tests, AOV sanity + specular chain tests, and CPU-vs-GPU statistical & denoiser numerical equivalence across `demo`, `field`, `cornell`, `cornell-diffuse`, `materials`, and `diffuse-env`
 
 ## Usage
 
@@ -24,6 +25,8 @@ cargo run --release -- --width 800 --samples 100 --out render.ppm
 cargo run --release -- --scene cornell --width 800 --samples 128 --out cornell.ppm
 cargo run --release --features gpu -- --backend gpu --scene cornell --width 1280 --samples 2048 --out cornell.ppm
 cargo run --release --features gpu -- --backend gpu --scene materials --env assets/venice_sunset_1k.hdr --width 1280 --samples 1024 --out materials.ppm
+cargo run --release --features gpu -- --backend gpu --scene cornell --width 1280 --samples 4 --denoise atrous --out cornell_denoised.ppm
+cargo run --release -- --scene cornell --width 640 --samples 16 --denoise atrous --aov-out out/cornell --out out/cornell.pfm
 cargo run --release -- --bench
 cargo run --release --features gpu -- --bench --backend gpu
 ./scripts/bench_scaling.sh
@@ -31,7 +34,7 @@ cargo test --release
 cargo test --release --features gpu
 ```
 
-Flags: `--width` (height is 16:9), `--samples` per pixel, `--depth` (max bounces), `--out` (`.ppm` for gamma-2 8-bit PPM, or `.pfm` for linear float32 Portable Float Map), `--scene demo|field|cornell|cornell-diffuse|materials|diffuse-env`, `--spheres N` (size of the `field` scene), `--integrator naive|nee|mis` (default `mis`), `--env path.hdr` (Radiance `.hdr` equirectangular environment map), `--env-intensity F` (default `1.0`), `--no-dof` (force pinhole camera), `--export-scene scene.json` (export scene/camera/materials as JSON and exit), `--accel bvh4|bvh2|none` (default `bvh4`), `--no-bvh` (alias for `--accel none`), `--threads N`, `--backend cpu|gpu` (default `cpu`; requires `--features gpu` for `gpu`), `--bench` (or `bench` subcommand — renders a fixed benchmark scene without writing an image and reports total primary + bounce rays and Mrays/s), `--compare a b` (compares two binary PPMs or two linear PFMs and prints RMSE and per-channel bias/difference). Output defaults to binary PPM (`.ppm`), or linear float32 PFM when `--out` ends with `.pfm`.
+Flags: `--width` (height is 16:9), `--samples` per pixel, `--depth` (max bounces), `--out` (`.ppm` for gamma-2 8-bit PPM, or `.pfm` for linear float32 Portable Float Map), `--scene demo|field|cornell|cornell-diffuse|materials|diffuse-env`, `--spheres N` (size of the `field` scene), `--integrator naive|nee|mis` (default `mis`), `--env path.hdr` (Radiance `.hdr` equirectangular environment map), `--env-intensity F` (default `1.0`), `--no-dof` (force pinhole camera), `--export-scene scene.json` (export scene/camera/materials as JSON and exit), `--accel bvh4|bvh2|none` (default `bvh4`), `--no-bvh` (alias for `--accel none`), `--threads N`, `--backend cpu|gpu` (default `cpu`; requires `--features gpu` for `gpu`), `--denoise none|atrous` (default `none`), `--aov-out prefix` (write `{prefix}_albedo.pfm`, `{prefix}_normal.pfm`, `{prefix}_depth.pfm`, `{prefix}_variance.pfm` in linear 3-channel PFM), `--firefly-suppress` (enable optional 3×3 neighbor outlier clamp at `mean_8 + 4·std_8 + 0.05` in demodulated space; or `--firefly-threshold K`), `--bench` (or `bench` subcommand — renders a fixed benchmark scene without writing an image and reports total primary + bounce rays and Mrays/s), `--compare a b` (compares two binary PPMs or two linear PFMs and prints RMSE and per-channel bias/difference). Output defaults to binary PPM (`.ppm`), or linear float32 PFM when `--out` ends with `.pfm`.
 
 ## How it works
 
@@ -146,6 +149,61 @@ Behind the optional `gpu` Cargo feature (`wgpu`, `pollster`, `bytemuck` — keep
 ### Making it look right
 The renderer works in *linear* light, but monitors expect gamma-encoded values. Taking the square root of each channel (gamma 2) before converting to 0–255 is what keeps the image from looking too dark.
 
+## Denoising
+
+Offline renders default to `--denoise none` so Monte Carlo validation against Mitsuba 3 remains strictly unbiased. Enabling `--denoise atrous` runs a zero-dependency **edge-avoiding À-trous wavelet filter** (Dammertz et al. 2010) with **SVGF-style variance-guided luminance weights** (Schied et al. 2017) on both CPU (`src/denoise.rs`) and GPU (`src/gpu/denoise.rs`, `src/gpu/denoise.wgsl`).
+
+### Feature buffers (AOVs) & variance estimation
+Both CPU and GPU record per-sample auxiliary buffers (packed into 3 `vec4<f32>` per pixel on GPU so total storage bindings stay within WebGPU's 8-buffer limit) and write them with `--aov-out prefix`:
+- **First-hit albedo & world-space shading normal.** At each primary ray, delta specular bounces (`roughness < 1e-3` mirror/glass) are followed along the specular chain until the first non-delta hit (accumulating mirror Schlick tint and optical path length), matching OIDN's feature-buffer convention. On sky/environment misses, `albedo = env_color`, `normal = (0, 0, 0)`, and `depth = 0`.
+- **Linear depth.** Total ray distance `t` up to the first non-delta hit (`0` on sky misses).
+- **Per-pixel luminance variance.** Online Welford variance tracks $M_2 = \sum (Y_i - \bar{Y})^2$ over sample luminances $Y_i$ and estimates $\text{Var}(\bar{Y}) = M_2 / (N(N-1))$ for $N \ge 2$ without `f32` cancellation. For 1-spp renders ($N < 2$), a 3×3 bilateral neighborhood (weighted by normal, depth, and albedo) estimates local spatial variance instead.
+
+### Albedo demodulation & À-trous filtering
+1. **Demodulate** radiance $C_p$ and variance by first-hit albedo ($C_{\text{demod}} = C_p / A_p$, $\text{Var}_{\text{demod}} = \text{Var} / \text{luma}(A_p)^2$ where $> 10^{-3}$) so high-frequency textures, sphere boundaries, and HDRI sky detail (`C_demod = (1, 1, 1)`) are untouched by spatial filtering.
+2. **Prefilter variance** with a 3×3 Gaussian (`[1, 2, 1; 2, 4, 2; 1, 2, 1] / 16`). Optional outlier clamping (`--firefly-suppress` / `--firefly-threshold K`) is **disabled by default** so bright highlights and caustics stay unaltered unless explicitly requested.
+3. **5 À-trous wavelet iterations** with 5×5 B3-spline weights (`[1, 4, 6, 4, 1] / 16`) at step sizes `1, 2, 4, 8, 16`, weighted by Euclidean normal distance ($\sigma_n = 0.2$), min-magnitude depth-gradient distance ($\sigma_z = 1.0$), albedo distance ($\sigma_a = 0.2$), and variance-guided luminance distance $w_l = \exp(-|l_p - l_q| / (\sigma_l \sqrt{\text{Var}_p + 10^{-10}}))$ with $\sigma_l = 4.0$, propagating filtered variance as $\text{Var}_{\text{out}} = \sum w^2 \text{Var}_q / (\sum w)^2$.
+4. **Remodulate** the filtered irradiance by $A_p$.
+
+On GPU, `GpuDenoiser` operates directly on `GpuRenderer::accum_buffer()` via a dynamic-offset uniform buffer (zero CPU readback between passes), so a live viewer can run it every frame. Unit tests verify identity on constant images, zero edge bleeding across normal/depth/albedo discontinuities, step-edge preservation at zero variance, AOV sanity + specular chains, and CPU-vs-GPU numerical equivalence (`max_diff = 1.5e-5` on `cornell` 8 spp and `3e-7` on synthetic edges).
+
+### Denoiser runtime (1280×720)
+Measured on **AMD Ryzen 9 5900XT (32 threads)** and **AMD Radeon RX 9070 XT (Vulkan RADV)** (median of 3 runs, denoiser pass only, excluding 1-time shader setup):
+
+| Scene (1280×720 @ 4 spp) | CPU (32 threads) | GPU (RX 9070 XT) | GPU Speed-up |
+|---|---:|---:|---:|
+| `cornell` | 219.89 ms | **5.56 ms** | **39.5×** |
+| `materials` (HDRI) | 223.64 ms | **4.14 ms** | **54.0×** |
+| `demo` | 245.55 ms | **3.74 ms** | **65.7×** |
+
+### Linear-space quality evaluation & equal-quality speedup
+[`validation/eval_denoise.py`](validation/eval_denoise.py) compares `1, 4, 16, 64` spp noisy vs À-trous denoised renders (640×360, GPU) against a **16,384-spp GPU reference** in **linear HDR space** (Wang et al. SSIM computed on `[0, 1]`-clamped linear RGB with 11×11 $\sigma=1.5$ Gaussian window). Equal-quality speedup measures how many noisy spp are needed to match the `relMSE` ($\epsilon = 10^{-3}$) of the 4-spp denoised image:
+
+| Scene | SPP | Noisy RMSE | Noisy relMSE | Noisy SSIM | Denoised RMSE | Denoised relMSE | Denoised SSIM | relMSE reduction | Equal-quality speedup (4 spp) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `cornell` | 1 | 1.49905 | 9.32614 | 0.18745 | 0.84858 | 0.07531 | 0.81905 | 123.8× | — |
+| `cornell` | 4 | 0.68833 | 2.15443 | 0.22240 | 0.39631 | **0.04560** | 0.84653 | **47.2×** | **58.8×** (235 noisy spp) |
+| `cornell` | 16 | 0.36551 | 0.64290 | 0.29942 | 0.22153 | 0.01362 | 0.88894 | 47.2× | — |
+| `cornell` | 64 | 0.18320 | 0.17167 | 0.40848 | 0.11211 | 0.00418 | 0.91732 | 41.0× | — |
+| `materials` (HDRI) | 1 | 0.64575 | 0.67186 | 0.26918 | 0.61822 | 0.02884 | 0.89664 | 23.3× | — |
+| `materials` (HDRI) | 4 | 0.27730 | 0.77883 | 0.38130 | 0.22990 | **0.00964** | 0.93811 | **80.8×** | **89.2×** (357 noisy spp) |
+| `materials` (HDRI) | 16 | 0.39759 | 0.32490 | 0.57190 | 0.37141 | 0.00312 | 0.96487 | 104.1× | — |
+| `materials` (HDRI) | 64 | 0.15827 | 0.12257 | 0.77676 | 0.08906 | 0.00140 | 0.97769 | 87.8× | — |
+| `demo` | 1 | 0.16169 | 0.25506 | 0.45706 | 0.11100 | 0.06861 | 0.82736 | 3.72× | — |
+| `demo` | 4 | 0.08138 | 0.06370 | 0.60334 | 0.05792 | **0.02000** | 0.90855 | **3.18×** | **3.2×** (13 noisy spp) |
+| `demo` | 16 | 0.04051 | 0.01628 | 0.77777 | 0.02917 | 0.00710 | 0.96241 | 2.29× | — |
+| `demo` | 64 | 0.02012 | 0.00409 | 0.90905 | 0.01516 | 0.00355 | 0.98542 | 1.15× | — |
+
+![Denoising before/after comparison and 2x artifact crops](docs/denoise_comparison.jpg)
+
+*4-spp noisy vs. À-trous denoised vs. 16,384-spp reference across `cornell`, `materials` (HDRI), and `demo`, with 2× zoomed crops on the right.*
+
+### Honest limitations & artifacts
+- **Rough glass & glossy reflections (`materials`, `cornell`)**: Rough dielectrics share uniform `(1, 1, 1)` albedo and smooth sphere normals while refracting high-variance backgrounds, producing low-frequency blotchiness at 4 spp; glossy highlights on `cornell`'s rough metal sphere are slightly softened.
+- **Delta glass specular chains & caustics (`cornell`)**: Inside the clear glass sphere, reflection and refraction samples mix in the averaged AOVs, leaving grain inside the sphere; refractive caustics on the floor are under-sampled at 4 spp and smoothed away rather than resolved. Also, asymmetric variance weights (`Var_p`) introduce a slight negative mean bias (`-0.065` R on `cornell` at 4 spp) because bright outliers average down toward neighbors that reject them.
+- **Depth of field & sub-pixel detail (`demo`)**: `demo` uses thin-lens DOF (`aperture = 0.1`), which blurs AOVs across out-of-focus edges and tiny distant spheres, limiting the 4-spp `relMSE` speedup to **3.2×** (versus **58.8×** on `cornell` and **89.2×** on `materials` where pinhole AOVs are crisp).
+- **Intel Open Image Denoise (OIDN)**: Not bundled (`libOpenImageDenoise` is not installed system-wide); adding an optional `oidn` Cargo feature behind an external SDK path remains future work.
+
 ## Validation
 
 Both CPU and GPU backends are validated in **linear HDR space** (`.pfm`, 32-bit float per channel) against **Mitsuba 3** (`3.9.1`, `scalar_rgb` variant).
@@ -224,17 +282,21 @@ mkdir -p validation/out
 
 ```
 src/main.rs             # CLI, backend dispatch, PPM/PFM writers & --compare tool
-src/scene.rs            # camera, scenes (demo/field/cornell/cornell-diffuse/materials/diffuse-env), JSON export, NEE/MIS path tracer
+src/scene.rs            # camera, scenes (demo/field/cornell/cornell-diffuse/materials/diffuse-env), JSON export, NEE/MIS path tracer + AOVs
+src/denoise.rs          # zero-dependency multithreaded CPU À-trous wavelet denoiser & AOV buffers
 src/bsdf.rs             # BSDF interface, GGX microfacet (Heitz VNDF, Smith G2, Walter 2007)
 src/hdr.rs              # zero-dependency Radiance .hdr loader & 2D CDF env-map importance sampling
 src/bvh.rs              # AABB, SAH binary BVH2, collapsed SoA BVH4 + SSE/scalar 4-box test
 src/vec3.rs             # vector math, reflect/refract
 src/rng.rs              # xorshift64* PRNG + sampling helpers
-src/gpu/mod.rs          # wgpu GpuRenderer, BVH/light/env-CDF upload, progressive dispatch & readback
-src/gpu/pathtracer.wgsl # WGSL compute path tracer (BVH, GGX VNDF, NEE+MIS, env CDFs, PCG, ray counter)
+src/gpu/mod.rs          # wgpu GpuRenderer, BVH/light/env-CDF upload, progressive dispatch & AOV readback
+src/gpu/pathtracer.wgsl # WGSL compute path tracer (BVH, GGX VNDF, NEE+MIS, env CDFs, AOV/variance, PCG, ray counter)
+src/gpu/denoise.rs      # reusable wgpu GpuDenoiser callable directly on GpuRenderer's accumulation buffer
+src/gpu/denoise.wgsl    # WGSL compute À-trous denoiser (demodulate, 3x3 variance prefilter, 5-pass À-trous, remodulate)
 validation/mitsuba_scenes.py # Mitsuba 3 (scalar_rgb) scene builder from --export-scene JSON
-validation/compare.py   # linear PFM RMSE / NRMSE / relMSE / bias & false-color error heatmaps
+validation/compare.py   # linear PFM RMSE / NRMSE / relMSE / SSIM / bias & false-color error heatmaps
 validation/convergence.py # naive/nee/mis log-log convergence sweep & docs/convergence.png
+validation/eval_denoise.py # 1/4/16/64 spp denoising eval, equal-quality speedup, 1280x720 timings & docs/denoise_comparison.jpg
 assets/                 # CC0 Poly Haven 1k HDRI (venice_sunset_1k.hdr)
 scripts/bench_scaling.sh # thread-scaling benchmark (1..32 threads, markdown table)
 ```
@@ -242,6 +304,7 @@ scripts/bench_scaling.sh # thread-scaling benchmark (1..32 threads, markdown tab
 ## Ideas for next steps
 
 - Triangle meshes and loading `.obj` models
+- Optional `oidn` feature flag integrating Intel Open Image Denoise alongside the built-in À-trous denoiser
 - ReSTIR DI / spatial-temporal reservoir resampling for many-light scenes
-- Interactive live viewer (`winit` + `GpuRenderer` progressive accumulation) and WebGPU/WebAssembly (`wasm32`) build
+- Interactive live viewer (`winit` + `GpuRenderer` progressive accumulation + `GpuDenoiser`) and WebGPU/WebAssembly (`wasm32`) build
 - 4-wide (`bvh4`) traversal on GPU to compare against binary BVH traversal

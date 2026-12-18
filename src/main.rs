@@ -4,6 +4,7 @@
 
 mod bsdf;
 mod bvh;
+mod denoise;
 #[cfg(feature = "gpu")]
 mod gpu;
 mod hdr;
@@ -11,11 +12,12 @@ mod rng;
 mod scene;
 mod vec3;
 
+use denoise::{denoise_cpu, AovBuffers, DenoiseConfig, DenoiseMode};
 use hdr::EnvMap;
 use scene::{
     cornell_camera, cornell_diffuse_scene, cornell_scene, demo_camera, demo_scene,
     diffuse_env_camera, diffuse_env_scene, field_camera, field_scene, materials_camera,
-    materials_scene, render_cpu, Accel, AccelMode, ExportConfig, Integrator,
+    materials_scene, render_cpu, render_cpu_with_aovs, Accel, AccelMode, ExportConfig, Integrator,
 };
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -46,6 +48,17 @@ struct Args {
     no_dof: bool,
     export_scene: Option<String>,
     compare: Option<(String, String)>,
+    denoise: DenoiseMode,
+    aov_out: Option<String>,
+    firefly_threshold: Option<f64>,
+}
+
+fn parse_denoise(val: &str) -> DenoiseMode {
+    match val {
+        "none" => DenoiseMode::None,
+        "atrous" => DenoiseMode::Atrous,
+        other => panic!("unknown denoise mode {other} (use none or atrous)"),
+    }
 }
 
 fn parse_integrator(val: &str) -> Integrator {
@@ -94,6 +107,9 @@ fn parse_args() -> Args {
     let mut no_dof = false;
     let mut export_scene = None;
     let mut compare = None;
+    let mut denoise = DenoiseMode::None;
+    let mut aov_out = None;
+    let mut firefly_threshold = None;
 
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -106,6 +122,11 @@ fn parse_args() -> Args {
             }
             "--no-dof" => {
                 no_dof = true;
+                i += 1;
+                continue;
+            }
+            "--firefly-suppress" => {
+                firefly_threshold = Some(4.0);
                 i += 1;
                 continue;
             }
@@ -147,6 +168,13 @@ fn parse_args() -> Args {
                 env_intensity = val.parse().expect("env-intensity must be a number");
             }
             "--export-scene" => export_scene = Some(val.clone()),
+            "--denoise" => denoise = parse_denoise(val),
+            "--aov-out" => aov_out = Some(val.clone()),
+            "--firefly-threshold" => {
+                let k: f64 = val.parse().expect("firefly-threshold must be a number");
+                assert!(k > 0.0, "firefly-threshold must be > 0");
+                firefly_threshold = Some(k);
+            }
             "--threads" => {
                 let t: usize = val.parse().expect("threads must be a number");
                 assert!(t >= 1, "threads must be >= 1");
@@ -174,6 +202,9 @@ fn parse_args() -> Args {
         no_dof,
         export_scene,
         compare,
+        denoise,
+        aov_out,
+        firefly_threshold,
     }
 }
 
@@ -376,6 +407,35 @@ fn parse_pfm(bytes: &[u8]) -> Result<PfmImage, String> {
     })
 }
 
+fn write_pfm_file(path: &str, w: usize, h: usize, pixels: &[Color]) -> std::io::Result<()> {
+    if let Some(parent) = Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut out = BufWriter::new(std::fs::File::create(path)?);
+    write_pfm(&mut out, w, h, pixels)
+}
+
+fn write_aovs(prefix: &str, aovs: &AovBuffers) -> std::io::Result<()> {
+    let w = aovs.width;
+    let h = aovs.height;
+    let depth_rgb: Vec<Color> = aovs.depth.iter().map(|&d| Color::new(d, d, d)).collect();
+    let var_rgb: Vec<Color> = aovs
+        .variance
+        .iter()
+        .map(|&v| Color::new(v, v, v))
+        .collect();
+    write_pfm_file(&format!("{prefix}_albedo.pfm"), w, h, &aovs.albedo)?;
+    write_pfm_file(&format!("{prefix}_normal.pfm"), w, h, &aovs.normal)?;
+    write_pfm_file(&format!("{prefix}_depth.pfm"), w, h, &depth_rgb)?;
+    write_pfm_file(&format!("{prefix}_variance.pfm"), w, h, &var_rgb)?;
+    eprintln!(
+        "wrote AOV PFMs: {prefix}_albedo.pfm, {prefix}_normal.pfm, {prefix}_depth.pfm, {prefix}_variance.pfm"
+    );
+    Ok(())
+}
+
 fn run_compare(path_a: &str, path_b: &str) -> std::io::Result<()> {
     let bytes_a = std::fs::read(path_a)?;
     let bytes_b = std::fs::read(path_b)?;
@@ -540,12 +600,48 @@ fn main() -> std::io::Result<()> {
         }
     };
 
+    let denoise_cfg = DenoiseConfig {
+        firefly_threshold: args.firefly_threshold,
+        ..DenoiseConfig::default()
+    };
+
     let (pixels, total_rays, elapsed, threads_label) = match args.backend {
         Backend::Cpu => {
-            let t0 = Instant::now();
-            let (pixels, total_rays) =
-                render_cpu(&scene, &cam, w, h, args.samples, args.depth, args.threads);
-            (pixels, total_rays, t0.elapsed(), args.threads.to_string())
+            if args.denoise == DenoiseMode::None && args.aov_out.is_none() {
+                let t0 = Instant::now();
+                let (pixels, total_rays) =
+                    render_cpu(&scene, &cam, w, h, args.samples, args.depth, args.threads);
+                (pixels, total_rays, t0.elapsed(), args.threads.to_string())
+            } else {
+                let t0 = Instant::now();
+                let (aovs, total_rays) = render_cpu_with_aovs(
+                    &scene,
+                    &cam,
+                    w,
+                    h,
+                    args.samples,
+                    args.depth,
+                    args.threads,
+                );
+                let render_elapsed = t0.elapsed();
+                if let Some(ref prefix) = args.aov_out {
+                    write_aovs(prefix, &aovs)?;
+                }
+                let pixels = match args.denoise {
+                    DenoiseMode::None => aovs.color,
+                    DenoiseMode::Atrous => {
+                        let td = Instant::now();
+                        let denoised = denoise_cpu(&aovs, &denoise_cfg, args.threads);
+                        eprintln!(
+                            "denoised (cpu, atrous, {} threads) in {:.2?}",
+                            args.threads,
+                            td.elapsed()
+                        );
+                        denoised
+                    }
+                };
+                (pixels, total_rays, render_elapsed, args.threads.to_string())
+            }
         }
         Backend::Gpu => {
             #[cfg(feature = "gpu")]
@@ -571,7 +667,30 @@ fn main() -> std::io::Result<()> {
                 let pixels = if args.bench {
                     Vec::new()
                 } else {
-                    gpu.read_image()
+                    if let Some(ref prefix) = args.aov_out {
+                        let aovs = gpu.read_aovs();
+                        write_aovs(prefix, &aovs)?;
+                    }
+                    match args.denoise {
+                        DenoiseMode::None => gpu.read_image(),
+                        DenoiseMode::Atrous => {
+                            let denoiser =
+                                gpu::GpuDenoiser::new(gpu.device(), w as u32, h as u32);
+                            let target = denoiser.create_target(gpu.device(), gpu.accum_buffer());
+                            let td = Instant::now();
+                            denoiser.run(
+                                gpu.device(),
+                                gpu.queue(),
+                                &target,
+                                gpu.total_samples(),
+                                &denoise_cfg,
+                                false,
+                            );
+                            let denoise_elapsed = td.elapsed();
+                            eprintln!("denoised (gpu, atrous) in {:.2?}", denoise_elapsed);
+                            denoiser.read_output(gpu.device(), gpu.queue())
+                        }
+                    }
                 };
                 (pixels, total_rays, elapsed, "gpu".to_string())
             }

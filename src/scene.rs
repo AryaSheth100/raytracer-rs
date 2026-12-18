@@ -1,5 +1,6 @@
 use crate::bsdf::{power_heuristic, Bsdf};
 use crate::bvh::{Bvh, Bvh4};
+use crate::denoise::{compute_spatial_variance_cpu, luminance, AovBuffers, DenoiseConfig};
 use crate::hdr::EnvMap;
 use crate::rng::Rng;
 use crate::vec3::{Color, Point, Vec3};
@@ -219,7 +220,14 @@ impl Scene {
 
     /// Iterative BSDF path tracer with NEE, MIS (power heuristic), and unbiased Russian roulette.
     /// Increments `ray_count` by every ray traced (primary, bounce, and shadow rays).
-    pub fn trace_counted(&self, ray: &Ray, depth: u32, rng: &mut Rng, ray_count: &mut u64) -> Color {
+    /// Also returns per-sample first-non-delta AOVs (albedo, world-space normal, linear depth).
+    pub fn trace_counted_with_aov(
+        &self,
+        ray: &Ray,
+        depth: u32,
+        rng: &mut Rng,
+        ray_count: &mut u64,
+    ) -> (Color, SampleAov) {
         let mut cur_ray = Ray {
             origin: ray.origin,
             dir: ray.dir.unit(),
@@ -230,11 +238,21 @@ impl Scene {
         let mut prev_specular = true;
         let mut prev_hit_point = cur_ray.origin;
 
+        let mut aov = SampleAov::default();
+        let mut aov_recorded = false;
+        let mut aov_throughput = Color::new(1.0, 1.0, 1.0);
+        let mut aov_dist = 0.0f64;
+
         for bounce in 0..depth {
             *ray_count += 1;
             // t_min of 0.001 avoids "shadow acne" from re-hitting the same surface.
             let Some(hit) = self.hit(&cur_ray, 0.001, f64::INFINITY) else {
                 let bg = self.background(&cur_ray);
+                if !aov_recorded {
+                    aov.albedo = aov_throughput.hadamard(bg);
+                    aov.normal = Vec3::default();
+                    aov.depth = 0.0;
+                }
                 let w = if bounce == 0 || prev_specular {
                     1.0
                 } else if let Some(ref env) = self.env {
@@ -253,7 +271,14 @@ impl Scene {
                 break;
             };
 
+            aov_dist += hit.t;
+
             if let Material::Emissive { color } = hit.material {
+                if !aov_recorded {
+                    aov.albedo = aov_throughput.hadamard(color);
+                    aov.normal = hit.normal;
+                    aov.depth = aov_dist;
+                }
                 let w = if bounce == 0 || prev_specular {
                     1.0
                 } else {
@@ -279,9 +304,23 @@ impl Scene {
 
             let wo = -cur_ray.dir;
             let bsdf = Bsdf::new(hit.material, hit.normal, hit.front_face);
+            let is_delta = bsdf.is_delta();
+
+            if !aov_recorded && !is_delta {
+                let hit_albedo = match hit.material {
+                    Material::Lambertian { albedo } => albedo,
+                    Material::Metal { albedo, .. } => albedo,
+                    Material::Dielectric { .. } => Color::new(1.0, 1.0, 1.0),
+                    Material::Emissive { color } => color,
+                };
+                aov.albedo = aov_throughput.hadamard(hit_albedo);
+                aov.normal = hit.normal;
+                aov.depth = aov_dist;
+                aov_recorded = true;
+            }
 
             // Next-event estimation for non-delta BSDFs
-            if self.integrator != Integrator::Naive && !bsdf.is_delta() {
+            if self.integrator != Integrator::Naive && !is_delta {
                 if !self.lights.is_empty() {
                     let light = self.sample_light(rng);
                     let sp = &self.spheres[light.sphere_idx];
@@ -351,7 +390,11 @@ impl Scene {
                 break;
             }
             let cos_i = sample.wi.dot(hit.normal).abs();
-            throughput = throughput.hadamard(sample.f * (cos_i / sample.pdf));
+            let bsdf_weight = sample.f * (cos_i / sample.pdf);
+            if !aov_recorded && matches!(hit.material, Material::Metal { .. }) {
+                aov_throughput = aov_throughput.hadamard(bsdf_weight);
+            }
+            throughput = throughput.hadamard(bsdf_weight);
             if throughput.x <= 0.0 && throughput.y <= 0.0 && throughput.z <= 0.0 {
                 break;
             }
@@ -374,7 +417,13 @@ impl Scene {
             };
         }
 
-        radiance
+        (radiance, aov)
+    }
+
+    /// Iterative BSDF path tracer with NEE, MIS (power heuristic), and unbiased Russian roulette.
+    /// Increments `ray_count` by every ray traced (primary, bounce, and shadow rays).
+    pub fn trace_counted(&self, ray: &Ray, depth: u32, rng: &mut Rng, ray_count: &mut u64) -> Color {
+        self.trace_counted_with_aov(ray, depth, rng, ray_count).0
     }
 
     /// Follow a ray through up to `depth` bounces and return the light it carries.
@@ -970,6 +1019,14 @@ pub fn materials_camera(aspect: f64) -> Camera {
     )
 }
 
+/// Per-sample first-non-delta auxiliary features.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SampleAov {
+    pub albedo: Color,
+    pub normal: Vec3,
+    pub depth: f64,
+}
+
 /// Render the image in parallel across CPU threads. Returns the pixel buffer
 /// (linear RGB) and total rays traced (primary, bounce, and shadow rays).
 pub fn render_cpu(
@@ -1021,6 +1078,128 @@ pub fn render_cpu(
     });
     drop(rows);
     (pixels, total_rays.load(Ordering::Relaxed))
+}
+
+/// Render the image alongside first-hit AOVs (albedo, world-space normal, linear depth)
+/// and per-pixel luminance variance (Welford online for `samples >= 2`, 3x3 bilateral
+/// spatial variance fallback for `samples < 2`).
+pub fn render_cpu_with_aovs(
+    scene: &Scene,
+    cam: &Camera,
+    w: usize,
+    h: usize,
+    samples: u32,
+    depth: u32,
+    threads: usize,
+) -> (AovBuffers, u64) {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    #[derive(Clone, Copy, Default)]
+    struct PixelAccum {
+        color: Color,
+        albedo: Color,
+        normal: Vec3,
+        depth: f64,
+        variance: f64,
+    }
+
+    let mut accum = vec![PixelAccum::default(); w * h];
+    let next_row = AtomicUsize::new(0);
+    let total_rays = AtomicU64::new(0);
+    let rows: Vec<std::sync::Mutex<&mut [PixelAccum]>> =
+        accum.chunks_mut(w).map(std::sync::Mutex::new).collect();
+
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                let mut local_rays = 0u64;
+                loop {
+                    let j = next_row.fetch_add(1, Ordering::Relaxed);
+                    if j >= h {
+                        break;
+                    }
+                    let mut rng = Rng::new(j as u64 + 1);
+                    let mut row = rows[j].lock().unwrap();
+                    for i in 0..w {
+                        let mut c_sum = Color::default();
+                        let mut a_sum = Color::default();
+                        let mut n_sum = Vec3::default();
+                        let mut d_sum = 0.0;
+                        let mut luma_mean = 0.0;
+                        let mut luma_m2 = 0.0;
+
+                        for sample_idx in 0..samples {
+                            let u = (i as f64 + rng.next_f64()) / w as f64;
+                            let v = ((h - 1 - j) as f64 + rng.next_f64()) / h as f64;
+                            let (c, aov) = scene.trace_counted_with_aov(
+                                &cam.ray(u, v, &mut rng),
+                                depth,
+                                &mut rng,
+                                &mut local_rays,
+                            );
+                            c_sum += c;
+                            a_sum += aov.albedo;
+                            n_sum += aov.normal;
+                            d_sum += aov.depth;
+
+                            let y = luminance(c);
+                            let n = (sample_idx + 1) as f64;
+                            let delta = y - luma_mean;
+                            luma_mean += delta / n;
+                            let delta2 = y - luma_mean;
+                            luma_m2 += delta * delta2;
+                        }
+
+                        let inv = 1.0 / samples.max(1) as f64;
+                        let var = if samples >= 2 {
+                            (luma_m2 / (samples as f64 * (samples - 1) as f64)).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        row[i] = PixelAccum {
+                            color: c_sum * inv,
+                            albedo: a_sum * inv,
+                            normal: n_sum * inv,
+                            depth: d_sum * inv,
+                            variance: var,
+                        };
+                    }
+                }
+                total_rays.fetch_add(local_rays, Ordering::Relaxed);
+            });
+        }
+    });
+    drop(rows);
+
+    let n_px = w * h;
+    let mut color = Vec::with_capacity(n_px);
+    let mut albedo = Vec::with_capacity(n_px);
+    let mut normal = Vec::with_capacity(n_px);
+    let mut linear_depth = Vec::with_capacity(n_px);
+    let mut variance = Vec::with_capacity(n_px);
+    for px in accum {
+        color.push(px.color);
+        albedo.push(px.albedo);
+        normal.push(px.normal);
+        linear_depth.push(px.depth);
+        variance.push(px.variance);
+    }
+
+    let mut aovs = AovBuffers {
+        width: w,
+        height: h,
+        color,
+        albedo,
+        normal,
+        depth: linear_depth,
+        variance,
+    };
+
+    if samples < 2 {
+        aovs.variance = compute_spatial_variance_cpu(&aovs, &DenoiseConfig::default(), threads);
+    }
+
+    (aovs, total_rays.load(Ordering::Relaxed))
 }
 
 /// Schlick's approximation of how much light glass reflects at a given angle.
@@ -1299,5 +1478,87 @@ mod tests {
             (tl - tr).abs() < 0.05 && (tl - bl).abs() < 0.05 && (tl - br).abs() < 0.05,
             "camera pixel symmetry broken: tl={tl}, tr={tr}, bl={bl}, br={br}"
         );
+    }
+
+    #[test]
+    fn aov_sanity_lambertian_sky_and_specular_chain() {
+        // 1. Lambertian sphere centered at origin, sky background enabled.
+        let alb = Color::new(0.35, 0.65, 0.25);
+        let cam = Camera::new(
+            Vec3::new(0.0, 0.0, 4.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            45.0,
+            16.0 / 9.0,
+            0.0,
+        );
+        let scene = Scene::with_accel(
+            vec![Sphere {
+                center: Vec3::new(0.0, 0.0, 0.0),
+                radius: 1.0,
+                material: Material::Lambertian { albedo: alb },
+            }],
+            true,
+            AccelMode::Bvh4,
+        );
+        let (aovs, _) = render_cpu_with_aovs(&scene, &cam, 32, 18, 1, 8, 2);
+        // Center pixel (16, 9) hits the Lambertian sphere
+        let center = 9 * 32 + 16;
+        assert!(
+            (aovs.albedo[center] - alb).length() < 1e-12,
+            "Lambertian albedo mismatch: {:?}",
+            aovs.albedo[center]
+        );
+        assert!(
+            (aovs.normal[center].length() - 1.0).abs() < 1e-12,
+            "hit normal not unit length: {:?}",
+            aovs.normal[center]
+        );
+        assert!(aovs.depth[center] > 2.9 && aovs.depth[center] < 3.2);
+
+        // Corner pixel (0, 0) misses sphere -> sky (normal = 0, depth = 0, albedo = sky)
+        assert_eq!(aovs.normal[0], Vec3::default());
+        assert_eq!(aovs.depth[0], 0.0);
+        assert!(aovs.albedo[0].x > 0.4 && aovs.albedo[0].z > 0.6);
+
+        // 2. Specular chain: delta glass sphere in front of a large Lambertian wall.
+        let wall_alb = Color::new(0.2, 0.7, 0.4);
+        let chain_scene = Scene::with_accel(
+            vec![
+                Sphere {
+                    center: Vec3::new(0.0, 0.0, 0.0),
+                    radius: 1.0,
+                    material: Material::Dielectric {
+                        ior: 1.5,
+                        roughness: 0.0,
+                    },
+                },
+                Sphere {
+                    center: Vec3::new(0.0, 0.0, -1003.0),
+                    radius: 1000.0,
+                    material: Material::Lambertian { albedo: wall_alb },
+                },
+            ],
+            true,
+            AccelMode::Bvh4,
+        );
+        let mut rng = Rng::new(7);
+        let mut rays = 0u64;
+        // Ray straight through the center of the glass sphere refracts straight into the wall
+        let ray = Ray {
+            origin: Vec3::new(0.0, 0.0, 4.0),
+            dir: Vec3::new(0.0, 0.0, -1.0),
+        };
+        let (_c, chain_aov) = chain_scene.trace_counted_with_aov(&ray, 10, &mut rng, &mut rays);
+        assert!(
+            (chain_aov.albedo - wall_alb).length() < 1e-6,
+            "glass chain should record behind-wall albedo {wall_alb:?}, got {:?}",
+            chain_aov.albedo
+        );
+        assert!(
+            (chain_aov.normal - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-6,
+            "glass chain should record wall normal, got {:?}",
+            chain_aov.normal
+        );
+        assert!(chain_aov.depth > 6.5);
     }
 }

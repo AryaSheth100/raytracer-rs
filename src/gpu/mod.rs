@@ -3,10 +3,16 @@
 //! Designed to be independent of the CLI so it can be reused by an interactive
 //! viewer or a WebGPU (`wasm32`) build.
 
+pub mod denoise;
+
 use crate::bvh::{aabb_to_f32_conservative, Bvh, BvhNode, EMPTY_CHILD, LEAF_BIT};
+use crate::denoise::{compute_spatial_variance_cpu, AovBuffers, DenoiseConfig};
 use crate::scene::{Accel, Camera, Integrator, Material, Scene, Sphere};
-use crate::vec3::Color;
+use crate::vec3::{Color, Vec3};
 use bytemuck::{Pod, Zeroable};
+
+#[allow(unused_imports)]
+pub use denoise::{DenoiseTarget, GpuDenoiser};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -414,7 +420,8 @@ impl GpuRenderer {
         let env_pixels_buf = create_ro_storage("env-pixels", bytemuck::cast_slice(&env_pixels_upload));
         let env_cdfs_buf = create_ro_storage("env-cdfs", bytemuck::cast_slice(&env_cdfs_upload));
 
-        let accum_size = (width as u64) * (height as u64) * 16;
+        // 3 vec4<f32> per pixel: [0]=color_sum+m2, [1]=albedo_sum+depth_sum, [2]=normal_sum
+        let accum_size = (width as u64) * (height as u64) * 48;
         let accum_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("accum"),
             size: accum_size,
@@ -626,6 +633,23 @@ impl GpuRenderer {
         })
     }
 
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    pub fn accum_buffer(&self) -> &wgpu::Buffer {
+        &self.accum_buf
+    }
+
+    #[allow(dead_code)]
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
     }
@@ -715,15 +739,14 @@ impl GpuRenderer {
         pollster::block_on(self.read_image_async())
     }
 
-    /// Async image readback for both native and WebGPU callers.
-    pub async fn read_image_async(&self) -> Vec<Color> {
-        let accum_size = (self.width as u64) * (self.height as u64) * 16;
+    async fn read_packed_accum_async(&self) -> Vec<[f32; 4]> {
+        let size = (self.width as u64) * (self.height as u64) * 48;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("readback-image-encoder"),
+                label: Some("readback-accum-encoder"),
             });
-        encoder.copy_buffer_to_buffer(&self.accum_buf, 0, &self.readback_accum_buf, 0, accum_size);
+        encoder.copy_buffer_to_buffer(&self.accum_buf, 0, &self.readback_accum_buf, 0, size);
         self.queue.submit(Some(encoder.finish()));
 
         let slice = self.readback_accum_buf.slice(..);
@@ -734,20 +757,86 @@ impl GpuRenderer {
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         rx.recv()
             .expect("GPU readback channel closed")
-            .expect("failed to map GPU accumulation buffer");
+            .expect("failed to map GPU readback buffer");
 
         let data = slice
             .get_mapped_range()
-            .expect("failed to get mapped range for accumulation buffer");
-        let raw: &[[f32; 4]] = bytemuck::cast_slice(&data);
-        let inv = 1.0 / (self.total_samples.max(1) as f64);
-        let pixels = raw
-            .iter()
-            .map(|p| Color::new(p[0] as f64 * inv, p[1] as f64 * inv, p[2] as f64 * inv))
-            .collect();
+            .expect("failed to get mapped range for readback buffer");
+        let raw: Vec<[f32; 4]> = bytemuck::cast_slice(&data).to_vec();
         drop(data);
         self.readback_accum_buf.unmap();
-        pixels
+        raw
+    }
+
+    /// Async image readback for both native and WebGPU callers.
+    pub async fn read_image_async(&self) -> Vec<Color> {
+        let raw = self.read_packed_accum_async().await;
+        let inv = 1.0 / (self.total_samples.max(1) as f64);
+        raw.as_chunks::<3>()
+            .0
+            .iter()
+            .map(|c| {
+                let p = c[0];
+                Color::new(p[0] as f64 * inv, p[1] as f64 * inv, p[2] as f64 * inv)
+            })
+            .collect()
+    }
+
+    /// Read back averaged linear color, albedo, world-space normal, depth, and
+    /// per-pixel luminance variance.
+    pub fn read_aovs(&self) -> AovBuffers {
+        pollster::block_on(self.read_aovs_async())
+    }
+
+    /// Async readback of all AOV buffers + luminance variance.
+    pub async fn read_aovs_async(&self) -> AovBuffers {
+        let raw = self.read_packed_accum_async().await;
+
+        let n = self.total_samples;
+        let inv = 1.0 / (n.max(1) as f64);
+        let var_denom = if n >= 2 {
+            (n as f64) * ((n - 1) as f64)
+        } else {
+            1.0
+        };
+
+        let n_px = (self.width as usize) * (self.height as usize);
+        let mut color = Vec::with_capacity(n_px);
+        let mut albedo = Vec::with_capacity(n_px);
+        let mut normal = Vec::with_capacity(n_px);
+        let mut depth = Vec::with_capacity(n_px);
+        let mut variance = Vec::with_capacity(n_px);
+
+        for px in raw.as_chunks::<3>().0 {
+            let acc = px[0];
+            let ad = px[1];
+            let nm = px[2];
+            color.push(Color::new(acc[0] as f64 * inv, acc[1] as f64 * inv, acc[2] as f64 * inv));
+            albedo.push(Color::new(ad[0] as f64 * inv, ad[1] as f64 * inv, ad[2] as f64 * inv));
+            normal.push(Vec3::new(nm[0] as f64 * inv, nm[1] as f64 * inv, nm[2] as f64 * inv));
+            depth.push(ad[3] as f64 * inv);
+            variance.push(if n >= 2 {
+                (acc[3] as f64 / var_denom).max(0.0)
+            } else {
+                0.0
+            });
+        }
+
+        let mut aovs = AovBuffers {
+            width: self.width as usize,
+            height: self.height as usize,
+            color,
+            albedo,
+            normal,
+            depth,
+            variance,
+        };
+
+        if n < 2 {
+            aovs.variance = compute_spatial_variance_cpu(&aovs, &DenoiseConfig::default(), 4);
+        }
+
+        aovs
     }
 
     /// Read back the total number of primary + bounce rays traced on the GPU.
@@ -1320,5 +1409,143 @@ mod tests {
         };
         let scene = diffuse_env_scene(AccelMode::Bvh4).with_env(env, 1.0);
         assert_cpu_gpu_match("diffuse-env", &scene, &cam, (w, h), 128, 30, 0.02);
+    }
+
+    #[test]
+    fn gpu_denoiser_matches_cpu_numerically_and_preserves_edges() {
+        let (w, h) = (48usize, 32usize);
+        let cam = cornell_camera(w as f64 / h as f64);
+        let scene = cornell_scene(AccelMode::Bvh4);
+        let Ok(mut gpu) = GpuRenderer::new(&scene, &cam, w as u32, h as u32) else {
+            eprintln!("skipping gpu_denoiser_matches_cpu_numerically: no GPU adapter");
+            return;
+        };
+
+        // 1. Live GPU accumulation + GpuDenoiser vs denoise_cpu on the exact same GPU AOVs.
+        gpu.render_samples(8);
+        let aovs = gpu.read_aovs();
+        let cfg = DenoiseConfig::default();
+        let cpu_out = crate::denoise::denoise_cpu(&aovs, &cfg, 4);
+
+        let denoiser = GpuDenoiser::new(gpu.device(), w as u32, h as u32);
+        let target = denoiser.create_target(gpu.device(), gpu.accum_buffer());
+        denoiser.run(gpu.device(), gpu.queue(), &target, gpu.total_samples(), &cfg, false);
+        let gpu_out = denoiser.read_output(gpu.device(), gpu.queue());
+
+        assert_eq!(cpu_out.len(), gpu_out.len());
+        let mut max_diff = 0.0f64;
+        for (i, (c, g)) in cpu_out.iter().zip(gpu_out.iter()).enumerate() {
+            let d = (c.x - g.x).abs().max((c.y - g.y).abs()).max((c.z - g.z).abs());
+            max_diff = max_diff.max(d);
+            assert!(
+                d < 1e-3,
+                "GPU vs CPU denoiser mismatch at pixel {i}: cpu={c:?}, gpu={g:?}, diff={d}"
+            );
+        }
+        eprintln!("GPU vs CPU denoiser on cornell 8spp ({w}x{h}): max_diff={max_diff:.6}");
+
+        // 2. Synthetic test with hard normal/depth edges + noisy region + zero-variance check.
+        let n_px = w * h;
+        let mut synth = crate::denoise::AovBuffers {
+            width: w,
+            height: h,
+            color: vec![Color::new(0.8, 0.2, 0.2); n_px],
+            albedo: vec![Color::new(0.8, 0.2, 0.2); n_px],
+            normal: vec![Vec3::new(1.0, 0.0, 0.0); n_px],
+            depth: vec![4.0; n_px],
+            variance: vec![0.1; n_px],
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let p = y * w + x;
+                if x >= w / 2 {
+                    synth.normal[p] = Vec3::new(0.0, 1.0, 0.0);
+                    synth.depth[p] = 12.0 + 0.05 * y as f64;
+                    synth.albedo[p] = Color::new(0.2, 0.7, 0.3);
+                    let jitter = if (x + y) % 2 == 0 { 0.15 } else { -0.15 };
+                    synth.color[p] = Color::new(0.2 + jitter, 0.7 + jitter, 0.3 + jitter);
+                }
+            }
+        }
+        let synth_cpu = crate::denoise::denoise_cpu(&synth, &cfg, 4);
+        let synth_gpu = denoiser.denoise_aovs(gpu.device(), gpu.queue(), &synth, &cfg);
+        let mut synth_max_diff = 0.0f64;
+        for (i, (c, g)) in synth_cpu.iter().zip(synth_gpu.iter()).enumerate() {
+            let d = (c.x - g.x).abs().max((c.y - g.y).abs()).max((c.z - g.z).abs());
+            synth_max_diff = synth_max_diff.max(d);
+            assert!(
+                d < 1e-4,
+                "GPU vs CPU synthetic denoiser mismatch at {i}: cpu={c:?}, gpu={g:?}, diff={d}"
+            );
+        }
+        eprintln!("GPU vs CPU synthetic denoiser max_diff={synth_max_diff:.7}");
+
+        // 3. 1-spp spatial variance fallback parity (GPU vs CPU).
+        gpu.reset_accumulation();
+        gpu.render_samples(1);
+        let aovs_1 = gpu.read_aovs();
+        let cpu_1 = crate::denoise::denoise_cpu(&aovs_1, &cfg, 4);
+        denoiser.run(gpu.device(), gpu.queue(), &target, gpu.total_samples(), &cfg, false);
+        let gpu_1 = denoiser.read_output(gpu.device(), gpu.queue());
+        let max_diff_1 = cpu_1
+            .iter()
+            .zip(gpu_1.iter())
+            .map(|(c, g)| (c.x - g.x).abs().max((c.y - g.y).abs()).max((c.z - g.z).abs()))
+            .fold(0.0f64, f64::max);
+        eprintln!("GPU vs CPU 1-spp denoiser max_diff={max_diff_1:.6}");
+        assert!(max_diff_1 < 1e-3, "1-spp GPU vs CPU mismatch: {max_diff_1}");
+    }
+
+    #[test]
+    fn gpu_aov_sanity_matches_cpu() {
+        let (w, h) = (32usize, 18usize);
+        let cam = Camera::new(
+            Vec3::new(0.0, 0.0, 4.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            45.0,
+            w as f64 / h as f64,
+            0.0,
+        );
+        let alb = Color::new(0.4, 0.7, 0.2);
+        let scene = Scene::with_accel(
+            vec![Sphere {
+                center: Vec3::new(0.0, 0.0, 0.0),
+                radius: 1.0,
+                material: Material::Lambertian { albedo: alb },
+            }],
+            true,
+            AccelMode::Bvh4,
+        );
+        let Ok(mut gpu) = GpuRenderer::new(&scene, &cam, w as u32, h as u32) else {
+            eprintln!("skipping gpu_aov_sanity_matches_cpu: no GPU adapter");
+            return;
+        };
+        // 1 spp: exact unit length normal on hit pixel
+        gpu.render_samples(1);
+        let ga1 = gpu.read_aovs();
+        let center = 9 * 32 + 16;
+        assert!(
+            (ga1.normal[center].length() - 1.0).abs() < 1e-5,
+            "1-spp hit normal not unit length: {:?}",
+            ga1.normal[center]
+        );
+
+        // 4 spp: subpixel jitter averages slightly curved normals, matching CPU
+        gpu.render_samples(3);
+        let ga = gpu.read_aovs();
+        let (ca, _) = crate::scene::render_cpu_with_aovs(&scene, &cam, w, h, 4, 8, 2);
+
+        assert!((ga.albedo[center] - alb).length() < 1e-4);
+        assert!(
+            (ga.normal[center].length() - 1.0).abs() < 1e-2,
+            "4-spp averaged normal unexpected length: {:?}",
+            ga.normal[center]
+        );
+        assert!((ga.normal[center] - ca.normal[center]).length() < 0.05);
+        assert!((ga.depth[center] - ca.depth[center]).abs() < 0.05);
+        // Corner pixel hits sky
+        assert!(ga.normal[0].length() < 1e-6);
+        assert!(ga.depth[0].abs() < 1e-6);
+        assert!((ga.albedo[0] - ca.albedo[0]).length() < 0.02);
     }
 }
