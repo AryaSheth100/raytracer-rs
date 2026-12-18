@@ -6,8 +6,13 @@ A multithreaded **path tracer** in Rust with a **zero-dependency CPU core** and 
 - **3.25 Grays/s** on `demo` (1920×1080 @ 256 spp, **20.1×** over 32-thread CPU), **4.85 Grays/s** on `cornell` (1280×720 @ 2048 spp), **2.74 Grays/s** on `field` (10,002 spheres)
 - **684 Mrays/s** on Stanford Dragon (871k triangles, **12.0×** over CPU), **530 Mrays/s** on glass Stanford Bunny (144k triangles, **9.6×** over CPU), **322 Mrays/s** on Crytek Sponza (262k triangles, 24 textures + `map_d` alpha cutouts, **10.2×** over CPU)
 - **3.8–4.0 ms** GPU À-trous wavelet denoiser at 1280×720 (**55–59×** faster than 32-thread CPU)
+- **Interactive GPU viewer** (`--features viewer`): **386 fps** (`demo`), **297 fps** (`cornell`), **182 fps** (`dragon`), and **41.4 fps** (`sponza`) at 1280×720 @ 1 spp/frame + À-trous denoiser
 
 ## Showcase
+
+![Crytek Sponza interactive flythrough and progressive convergence](docs/flythrough.webp)
+
+*Real-time interactive GPU viewer (`view --scene-file scenes/sponza.json`): 80-frame smooth flythrough at **1 spp/frame + À-trous denoiser**, followed by 40 stationary frames progressively accumulating **1 → 41 spp** in place.*
 
 ![Crytek Sponza GPU showcase](docs/sponza.jpg)
 
@@ -36,8 +41,9 @@ A multithreaded **path tracer** in Rust with a **zero-dependency CPU core** and 
 - **4-wide SIMD bounding volume hierarchy (BVH4)** collapsed from a parallelized binary SAH tree (`std::thread::scope`), with SoA `f32` child boxes and `x86_64` SSE intrinsics (plus a portable scalar fallback): renders a 10,000-sphere scene **147× faster** than brute force
 - **Parallel rendering** across all CPU cores using scoped threads and an atomic work queue, plus an optional **`wgpu` GPU compute backend** (`--features gpu --backend gpu`) reaching **4.85 Grays/s** on an AMD RX 9070 XT
 - **Zero-dependency À-trous wavelet denoiser** (`--denoise atrous`) on both CPU (multithreaded) and GPU (`GpuDenoiser` WGSL compute, reusable on `GpuRenderer`'s accumulation buffer), guided by first-hit **AOVs** (`--aov-out prefix`: albedo, world-space normal, linear depth, and Welford per-pixel luminance variance) with albedo demodulation and optional firefly suppression (`--firefly-suppress`)
+- **Interactive GPU viewer (`--features viewer`)** (`raytracer-rs view`): real-time progressive path tracing on the GPU with zero-copy ACES/Reinhard tonemapping + sRGB display pass, WASD+QE fly & orbit camera, adaptive ~60 fps frame pacing via GPU timestamp queries, toggleable per-frame À-trous denoising, and a `--headless` offscreen mode sharing the exact same platform-independent `ViewerApp` core (ready for `wasm32-unknown-unknown` WebGPU)
 - Hand-written vector math and PRNG (xorshift64\* on CPU, PCG hash on GPU)
-- **57 default unit tests** (**70 with `--features gpu`**) covering intersection math, watertightness on shared edges/vertices, OBJ/MTL (`map_Kd` + `map_d`) & PNG/PPM/TGA decoding, bilinear color & alpha sampling, Snell's law, the RNG, GGX VNDF integration & reciprocity, white furnace energy conservation (`naive`/`nee`/`mis`), sphere cone, triangle area light & HDR CDF sampling, BVH2/BVH4/flattened GPU BVH (closest-hit, early-exit `occluded` any-hit, and alpha cutouts) against brute force, SIMD vs scalar box tests, PPM/PFM comparison, `--height`/`--aspect` resolution, scene JSON export, sub-pixel UV symmetry, À-trous edge preservation/identity/zero-variance tests, AOV sanity + specular chain tests, and CPU-vs-GPU statistical & denoiser numerical equivalence across `demo`, `field`, `cornell`, `cornell-diffuse`, `cornell-mesh`, `materials`, `diffuse-env`, textured mesh, and alpha-cutout mesh scenes
+- **64 default unit tests** (**78 with `--features gpu` / `--features viewer`**) covering intersection math, watertightness on shared edges/vertices, OBJ/MTL (`map_Kd` + `map_d`) & PNG/PPM/TGA decoding, bilinear color & alpha sampling, Snell's law, the RNG, GGX VNDF integration & reciprocity, white furnace energy conservation (`naive`/`nee`/`mis`), sphere cone, triangle area light & HDR CDF sampling, BVH2/BVH4/flattened GPU BVH (closest-hit, early-exit `occluded` any-hit, and alpha cutouts) against brute force, SIMD vs scalar box tests, PPM/PFM comparison, `--height`/`--aspect` resolution, scene JSON export, byte-based no-FS scene loading, sub-pixel UV symmetry, À-trous edge preservation/identity/zero-variance tests, AOV sanity + specular chain tests, camera controller math, input-to-action mapping, accumulation reset logic, adaptive frame pacing, headless GPU loop verification, and CPU-vs-GPU statistical & denoiser numerical equivalence across `demo`, `field`, `cornell`, `cornell-diffuse`, `cornell-mesh`, `materials`, `diffuse-env`, textured mesh, and alpha-cutout mesh scenes
 
 ## Usage
 
@@ -54,8 +60,11 @@ cargo run --release -- --scene cornell --width 640 --samples 16 --denoise atrous
 cargo run --release -- --bench
 cargo run --release --features gpu -- --bench --backend gpu
 ./scripts/bench_scaling.sh
+cargo run --release --features viewer -- view --scene-file scenes/sponza.json
+cargo run --release --features viewer -- view --headless --scene-file scenes/sponza.json --frames 120 --flythrough --denoise atrous --out-dir frames
 cargo test --release
 cargo test --release --features gpu
+cargo test --release --features viewer
 ```
 
 Flags: `--width` (default height is 16:9), `--height` (explicit pixel height), `--aspect` (aspect ratio as decimal like `1.0` or `W:H` like `4:3`, ignored if `--height` is set), `--samples` per pixel, `--depth` (max bounces), `--out` (`.ppm` for gamma-2 8-bit PPM, or `.pfm` for linear float32 Portable Float Map), `--scene demo|field|cornell|cornell-diffuse|cornell-mesh|materials|diffuse-env`, `--scene-file path.json` (load a JSON scene placing `.obj` meshes with transforms, material overrides, spheres, camera, HDRI, and optional `sun` light), `--spheres N` (size of the `field` scene), `--integrator naive|nee|mis` (default `mis`), `--env path.hdr` (Radiance `.hdr` equirectangular environment map), `--env-intensity F` (default `1.0`), `--no-dof` (force pinhole camera), `--export-scene scene.json` (export scene/camera/materials/OBJ meshes as JSON and exit), `--accel bvh4|bvh2|none` (default `bvh4`), `--no-bvh` (alias for `--accel none`), `--threads N`, `--backend cpu|gpu` (default `cpu`; requires `--features gpu` for `gpu`), `--denoise none|atrous` (default `none`), `--aov-out prefix` (write `{prefix}_albedo.pfm`, `{prefix}_normal.pfm`, `{prefix}_depth.pfm`, `{prefix}_variance.pfm` in linear 3-channel PFM), `--firefly-suppress` (enable optional 3×3 neighbor outlier clamp at `mean_8 + 4·std_8 + 0.05` in demodulated space; or `--firefly-threshold K`), `--bench` (or `bench` subcommand — renders a fixed benchmark scene without writing an image and reports total primary + bounce + shadow rays and Mrays/s), `--compare a b` (compares two binary PPMs or two linear PFMs and prints RMSE and per-channel bias/difference). Output defaults to binary PPM (`.ppm`), or linear float32 PFM when `--out` ends with `.pfm`.
@@ -264,6 +273,57 @@ Measured on **AMD Ryzen 9 5900XT (32 threads)** and **AMD Radeon RX 9070 XT (Vul
 - **Depth of field & sub-pixel detail (`demo`)**: `demo` uses thin-lens DOF (`aperture = 0.1`), which blurs AOVs across out-of-focus edges and tiny distant spheres, limiting the 4-spp `relMSE` speedup to **3.2×** (versus **58.8×** on `cornell` and **89.2×** on `materials` where pinhole AOVs are crisp).
 - **Intel Open Image Denoise (OIDN)**: Not bundled (`libOpenImageDenoise` is not installed system-wide); adding an optional `oidn` Cargo feature behind an external SDK path remains future work.
 
+## Interactive viewer
+
+Behind `--features viewer` (which enables `gpu` + `winit`), `raytracer-rs view` turns the progressive GPU path tracer into an interactive real-time viewport:
+
+```bash
+cargo run --release --features viewer -- view --scene-file scenes/sponza.json
+```
+
+![Interactive viewer Crytek Sponza 1280x720 ACES + A-trous](docs/viewer_still.jpg)
+
+*Crytek Sponza (`1280×720`, 16 spp accumulated @ 1 spp/frame + À-trous denoiser + ACES tonemap) rendered through the interactive viewer's `DisplayPipeline`.*
+
+### Architecture (`src/viewer/`)
+
+The viewer splits cleanly into a **platform-independent core** (reusable by a future WebGPU/`wasm32` build with zero blocking `pollster` calls, zero `std::thread`, and zero filesystem I/O) and thin native hosts:
+
+- **`ViewerApp` (`src/viewer/app.rs`)**: owns `GpuRenderer`, `GpuDenoiser`, `DenoiseTarget`, `DisplayPipeline`, `CameraController`, and `FramePacer`. Every frame encodes non-blocking GPU work (`encode_samples` → optional `GpuDenoiser::encode_with_timestamps` → `DisplayPipeline::encode`) into one `CommandEncoder` and double-buffers GPU timestamp queries and 64-bit ray-counter readbacks via non-blocking `map_async`.
+- **Progressive accumulation & reset (`src/viewer/pacer.rs`)**: while the camera and integrator stay still, `GpuRenderer` keeps accumulating samples into its persistent `vec4<f32>` buffer. Moving (`WASD`/`QE`), looking (mouse drag), switching integrators (`1`/`2`/`3`), changing aperture (`[`/`]`), or pressing `R` sets `needs_reset` and clears accumulation on the GPU (`encode_reset`); toggling the denoiser (`F`), toggling orbit mode (`O`), or adjusting exposure (`+`/`-`) preserves all accumulated samples.
+- **Zero-readback tonemapping & display pass (`src/viewer/display.rs`, `display.wgsl`)**: a fullscreen-triangle render pass reads directly from `GpuRenderer::accum_buffer()` (dividing by `sample_count`) or `GpuDenoiser::output_buffer()` via read-only storage buffers, applies `exp2(exposure_ev)`, **ACES filmic** (Narkowicz fit; optional `--tonemap reinhard|none`), and exact IEC 61966-2-1 sRGB encoding (automatically bypassed when presenting to a `*Srgb` swapchain format) straight to the swapchain or offscreen target.
+- **Adaptive frame pacing (`FramePacer`)**: measures GPU trace and denoiser pass duration with `wgpu::Features::TIMESTAMP_QUERY` (falling back to frame wall time when unavailable) and adapts `spp_per_frame` in `1..=16` toward a `~60 fps` (`16.67 ms`) budget—ramping up to `8–16 spp/frame` on lightweight scenes (`demo`, `cornell`) and dropping smoothly to `1 spp/frame` on heavy scenes (`sponza`). First frames after a camera reset always trace `1 spp` for minimal input latency.
+- **Native window & headless mode (`native.rs`, `headless.rs`)**: `native.rs` wraps `winit` (`ApplicationHandler`) and updates the window title with live FPS, ms/frame, accumulated spp, Mrays/s, denoiser state, integrator, and fly/orbit mode. `headless.rs` runs the **exact same `ViewerApp` frame loop** against an offscreen `Rgba8Unorm` texture (`--headless --frames N [--script path.json | --flythrough]`), dumping frames as PPMs and printing timing summaries. *(Note: windowed presentation via `winit` could not be opened on this headless tty machine, so the `winit` event loop was verified at compile/clippy time while the entire shared `ViewerApp` / `GpuRenderer` / `GpuDenoiser` / `DisplayPipeline` render loop was verified end-to-end in `--headless` mode.)*
+
+### Controls
+
+| Input | Action | Resets accumulation? |
+|---|---|---|
+| `W` / `S` / `A` / `D` / `Q` / `E` | Fly forward/back/left/right/down/up (zoom & pan in orbit mode) | Yes |
+| Mouse drag (left/right button) | Look around (or orbit around target in orbit mode) | Yes |
+| Scroll wheel | Adjust camera move speed | No |
+| `O` | Toggle fly / orbit camera mode (preserves current pose) | No |
+| `F` | Toggle `GpuDenoiser` (À-trous) on current accumulation | No |
+| `1` / `2` / `3` | Switch integrator: `naive` / `nee` / `mis` | Yes |
+| `+` (`=`) / `-` | Increase / decrease exposure (`±0.25 EV`) | No |
+| `]` / `[` | Increase / decrease lens aperture (depth of field) | Yes |
+| `P` | Save screenshot (`screenshot_NNNN.pfm` linear HDR + `.ppm` ACES sRGB) | No |
+| `R` | Reset camera, aperture, exposure, and integrator | Yes |
+| `Esc` | Quit viewer | — |
+
+### Real-time viewer performance (`1280×720`, headless mode)
+
+Measured on **AMD Radeon RX 9070 XT (Vulkan RADV)** via `raytracer-rs view --headless --width 1280 --height 720 --denoise atrous --fixed-spp 1 --frames 60 --out-dir none` (steady-state average over frames 1–59, including `1 spp` path tracing + `GpuDenoiser` + `DisplayPipeline` tonemap pass):
+
+| Scene | Triangles / Spheres | Avg ms/frame | FPS | GPU trace (ms) | GPU denoise (ms) | Mrays/s | Adaptive `spp/frame` (`--denoise atrous`) |
+|---|---|---:|---:|---:|---:|---:|---|
+| `demo` | 144 spheres | **2.59 ms** | **386.1** | 0.85 | 1.46 | 1034.0 | 1–16 spp (`12.61 ms` / `79.3 fps`, 2933 Mrays/s) |
+| `cornell` | 8 spheres | **3.37 ms** | **296.9** | 1.65 | 1.44 | 2197.9 | 1–8 spp (`13.37 ms` / `74.8 fps`, 4069 Mrays/s) |
+| `materials` (HDRI) | 13 spheres | **2.56 ms** | **390.1** | 0.87 | 1.47 | 1091.7 | — |
+| `bunny` (`scenes/bunny.json`) | 144,046 tris | **6.90 ms** | **145.0** | 5.17 | 1.46 | 442.9 | — |
+| `dragon` (`scenes/dragon.json`) | 871,198 tris | **5.51 ms** | **181.5** | 3.79 | 1.46 | 488.0 | 1–3 spp (`12.04 ms` / `83.0 fps`, 627 Mrays/s) |
+| `sponza` (`scenes/sponza.json`) | 262,266 tris (24 tex, `map_d`) | **24.17 ms** | **41.4** | 22.13 | 1.66 | 298.9 | 1 spp (`24.03 ms` / `41.6 fps`, 300 Mrays/s) |
+
 ## Validation
 
 Both CPU and GPU backends are validated in **linear HDR space** (`.pfm`, 32-bit float per channel) against **Mitsuba 3** (`3.9.1`, `scalar_rgb` variant).
@@ -343,21 +403,23 @@ mkdir -p validation/out
 ## Project layout
 
 ```
-src/main.rs             # CLI (--width/--height/--aspect, --bench, --compare), backend dispatch, PPM/PFM writers
-src/scene.rs            # camera, built-in scenes (incl. cornell-mesh), --scene-file loader, OBJ export, NEE/MIS + any-hit shadow rays + AOVs
-src/obj.rs              # zero-dependency Wavefront .obj + .mtl parser (incl. map_d opacity masks) & mesh transform helpers
-src/image.rs            # zero-dependency PNG (zlib/DEFLATE), PPM, and TGA decoder + bilinear color & alpha sampling
-src/json.rs             # zero-dependency JSON parser for --scene-file
+src/lib.rs              # Library root exposing CPU core, GPU backend, and viewer core for CLI & wasm32
+src/main.rs             # CLI (render, `view` subcommand, --width/--height/--aspect, --bench, --compare), backend dispatch
+src/scene.rs            # camera, built-in scenes, byte-based & file JSON scene loaders, OBJ export, NEE/MIS + AOVs
+src/obj.rs              # zero-dependency Wavefront .obj + .mtl parser (incl. map_d opacity masks) with byte-loader hook
+src/image.rs            # zero-dependency PNG/PPM/TGA decoders, PPM/PFM writers/parsers, ACES+sRGB tonemapper, bilinear sampling
+src/json.rs             # zero-dependency JSON parser for --scene-file and viewer camera scripts
 src/denoise.rs          # zero-dependency multithreaded CPU À-trous wavelet denoiser & AOV buffers
 src/bsdf.rs             # BSDF interface, GGX microfacet (Heitz VNDF, Smith G2, Walter 2007)
 src/hdr.rs              # zero-dependency Radiance .hdr loader & 2D CDF env-map importance sampling
-src/bvh.rs              # AABB, parallel binned SAH BVH2 over spheres+triangles, collapsed SoA BVH4 + SSE/scalar 4-box test, occluded any-hit
+src/bvh.rs              # AABB, parallel binned SAH BVH2 over spheres+triangles, collapsed SoA BVH4 + SSE/scalar 4-box test
 src/vec3.rs             # vector math, reflect/refract
 src/rng.rs              # xorshift64* PRNG + sampling helpers
-src/gpu/mod.rs          # wgpu GpuRenderer, BVH2/direct-leaf/36B-TriGeom/texture-atlas/light/env-CDF upload, progressive dispatch & AOV readback
+src/gpu/mod.rs          # wgpu GpuRenderer (from_device, non-blocking encode_samples/encode_reset/resize, BVH2/texture-atlas/env-CDF)
 src/gpu/pathtracer.wgsl # WGSL compute path tracer (8x4 wave32, BVH2 + any-hit shadow rays, Woop triangles, alpha cutouts, GGX VNDF, NEE+MIS, AOVs)
 src/gpu/denoise.rs      # reusable wgpu GpuDenoiser callable directly on GpuRenderer's accumulation buffer
 src/gpu/denoise.wgsl    # WGSL compute À-trous denoiser (demodulate, 3x3 variance prefilter, 5-pass À-trous, remodulate)
+src/viewer/             # interactive viewer: camera controller, frame pacer, display.rs/wgsl tonemap pass, ViewerApp, headless & winit hosts
 scenes/                 # JSON scene files (bunny.json, dragon.json, sponza.json)
 validation/mitsuba_scenes.py # Mitsuba 3 (scalar_rgb) scene builder from --export-scene JSON (spheres + OBJ meshes)
 validation/compare.py   # linear PFM RMSE / NRMSE / relMSE / SSIM / bias & false-color error heatmaps
@@ -374,5 +436,5 @@ scripts/bench_scaling.sh # thread-scaling benchmark (1..32 threads, markdown tab
 - Normal maps (`map_bump`) for surface micro-detail in Sponza and other `.obj` assets
 - Optional `oidn` feature flag integrating Intel Open Image Denoise alongside the built-in À-trous denoiser
 - ReSTIR DI / spatial-temporal reservoir resampling for many-light scenes
-- Interactive live viewer (`winit` + `GpuRenderer` progressive accumulation + `GpuDenoiser`) and WebGPU/WebAssembly (`wasm32`) build
+- WebGPU/WebAssembly (`wasm32`) browser frontend reusing the platform-independent `ViewerApp` & `GpuRenderer` core
 - Hardware ray-tracing (`ray_query` / Vulkan RT pipelines) or wave-cooperative BVH traversal to compare against compute BVH2

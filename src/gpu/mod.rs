@@ -9,10 +9,13 @@ use crate::bvh::{
     aabb_to_f32_conservative, Bvh, BvhNode, EMPTY_CHILD, LEAF_BIT, PRIM_ALPHA_BIT,
     PRIM_INDEX_MASK, PRIM_TRI_BIT,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use crate::denoise::{compute_spatial_variance_cpu, AovBuffers, DenoiseConfig};
 use crate::image::Texture;
 use crate::scene::{Accel, Camera, Integrator, Material, Scene, Sphere, NO_TEX};
-use crate::vec3::{Color, Vec3};
+use crate::vec3::Color;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::vec3::Vec3;
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
 
@@ -532,11 +535,22 @@ pub struct GpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
     uniform_buf: wgpu::Buffer,
+    nodes_buf: wgpu::Buffer,
+    bvh_indices_buf: wgpu::Buffer,
+    spheres_buf: wgpu::Buffer,
+    tri_geoms_buf: wgpu::Buffer,
+    tri_attribs_buf: wgpu::Buffer,
+    scene_data_buf: wgpu::Buffer,
+    env_view: wgpu::TextureView,
+    atlas_view: wgpu::TextureView,
     accum_buf: wgpu::Buffer,
     stats_buf: wgpu::Buffer,
+    #[cfg(not(target_arch = "wasm32"))]
     readback_accum_buf: wgpu::Buffer,
+    #[cfg(not(target_arch = "wasm32"))]
     readback_stats_buf: wgpu::Buffer,
     uniforms: GpuUniforms,
     width: u32,
@@ -547,6 +561,7 @@ pub struct GpuRenderer {
 }
 
 impl GpuRenderer {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(scene: &Scene, camera: &Camera, width: u32, height: u32) -> Result<Self, String> {
         pollster::block_on(Self::new_async(scene, camera, width, height))
     }
@@ -598,6 +613,24 @@ impl GpuRenderer {
             })
             .await
             .map_err(|e| format!("failed to request GPU device: {e}"))?;
+
+        Self::from_device(device, queue, adapter_name, scene, camera, width, height)
+    }
+
+    /// Construct a `GpuRenderer` on an existing `wgpu::Device` + `wgpu::Queue` (e.g. shared
+    /// with a surface/window or WebGPU canvas, with no blocking calls).
+    pub fn from_device(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter_name: String,
+        scene: &Scene,
+        camera: &Camera,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        if width == 0 || height == 0 {
+            return Err("image dimensions must be non-zero".to_string());
+        }
 
         let has_alpha = scene
             .tri_attribs
@@ -841,6 +874,7 @@ impl GpuRenderer {
             mapped_at_creation: false,
         });
 
+        #[cfg(not(target_arch = "wasm32"))]
         let readback_accum_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback-accum"),
             size: accum_size,
@@ -848,6 +882,7 @@ impl GpuRenderer {
             mapped_at_creation: false,
         });
 
+        #[cfg(not(target_arch = "wasm32"))]
         let readback_stats_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback-stats"),
             size: stats_size,
@@ -985,11 +1020,22 @@ impl GpuRenderer {
             device,
             queue,
             pipeline,
+            bind_group_layout,
             bind_group,
             uniform_buf,
+            nodes_buf,
+            bvh_indices_buf,
+            spheres_buf,
+            tri_geoms_buf,
+            tri_attribs_buf,
+            scene_data_buf,
+            env_view,
+            atlas_view,
             accum_buf,
             stats_buf,
+            #[cfg(not(target_arch = "wasm32"))]
             readback_accum_buf,
+            #[cfg(not(target_arch = "wasm32"))]
             readback_stats_buf,
             uniforms,
             width,
@@ -1012,6 +1058,10 @@ impl GpuRenderer {
         &self.accum_buf
     }
 
+    pub fn stats_buffer(&self) -> &wgpu::Buffer {
+        &self.stats_buf
+    }
+
     #[allow(dead_code)]
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
@@ -1025,6 +1075,10 @@ impl GpuRenderer {
         self.uniforms.max_depth = max_depth;
     }
 
+    pub fn max_batch_size(&self) -> u32 {
+        self.batch_size
+    }
+
     #[allow(dead_code)]
     pub fn set_batch_size(&mut self, batch_size: u32) {
         self.batch_size = batch_size.max(1);
@@ -1035,8 +1089,8 @@ impl GpuRenderer {
         self.total_samples
     }
 
-    #[allow(dead_code)]
-    pub fn reset_camera(&mut self, camera: &Camera) {
+    /// Update camera uniforms in-place (caller should also encode a reset).
+    pub fn set_camera(&mut self, camera: &Camera) {
         let cam_fields = camera_to_uniform_fields(camera);
         self.uniforms.cam_origin_lens = cam_fields[0];
         self.uniforms.cam_lower_left = cam_fields[1];
@@ -1044,23 +1098,156 @@ impl GpuRenderer {
         self.uniforms.cam_vertical = cam_fields[3];
         self.uniforms.cam_u = cam_fields[4];
         self.uniforms.cam_v = cam_fields[5];
+    }
+
+    /// Update integrator uniform (`naive` / `nee` / `mis`).
+    pub fn set_integrator(&mut self, integrator: Integrator) {
+        self.uniforms.integrator = match integrator {
+            Integrator::Naive => 0,
+            Integrator::Nee => 1,
+            Integrator::Mis => 2,
+        };
+    }
+
+    /// Reallocate accumulation buffers for a new viewport size without rebuilding BVH/textures.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let width = width.max(1);
+        let height = height.max(1);
+        if (width, height) == (self.width, self.height) {
+            return;
+        }
+        self.width = width;
+        self.height = height;
+        self.uniforms.width = width;
+        self.uniforms.height = height;
+        self.total_samples = 0;
+
+        let accum_size = (width as u64) * (height as u64) * 48;
+        self.accum_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("accum"),
+            size: accum_size,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.readback_accum_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("readback-accum"),
+                size: accum_size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        self.bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pathtracer-bg"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.nodes_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.bvh_indices_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.spheres_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.tri_geoms_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: self.tri_attribs_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: self.scene_data_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: self.accum_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: self.stats_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&self.env_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::TextureView(&self.atlas_view),
+                },
+            ],
+        });
+    }
+
+    /// Encode non-blocking accumulation + ray-counter clear into `encoder`.
+    pub fn encode_reset(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        self.total_samples = 0;
+        encoder.clear_buffer(&self.accum_buf, 0, None);
+        encoder.clear_buffer(&self.stats_buf, 0, None);
+    }
+
+    /// Encode one non-blocking compute pass tracing `samples` (clamped to `1..=max_batch_size()`)
+    /// into `encoder` without polling or blocking.
+    pub fn encode_samples(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        samples: u32,
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) -> u32 {
+        let cur_batch = samples.clamp(1, self.batch_size.max(1));
+        self.uniforms.sample_offset = self.total_samples;
+        self.uniforms.batch_samples = cur_batch;
+        self.queue
+            .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&self.uniforms));
+
+        let wg_x = self.width.div_ceil(8);
+        let wg_y = self.height.div_ceil(4);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("pathtracer-pass"),
+            timestamp_writes,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.dispatch_workgroups(wg_x, wg_y, 1);
+
+        self.total_samples += cur_batch;
+        cur_batch
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(dead_code)]
+    pub fn reset_camera(&mut self, camera: &Camera) {
+        self.set_camera(camera);
         self.reset_accumulation();
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[allow(dead_code)]
     pub fn reset_accumulation(&mut self) {
-        self.total_samples = 0;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("reset-encoder"),
             });
-        encoder.clear_buffer(&self.accum_buf, 0, None);
-        encoder.clear_buffer(&self.stats_buf, 0, None);
+        self.encode_reset(&mut encoder);
         self.queue.submit(Some(encoder.finish()));
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn render_samples(&mut self, samples: u32) {
         let mut remaining = samples;
         let wg_x = self.width.div_ceil(8);
@@ -1095,10 +1282,12 @@ impl GpuRenderer {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn read_image(&self) -> Vec<Color> {
         pollster::block_on(self.read_image_async())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     async fn read_packed_accum_async(&self) -> Vec<[f32; 4]> {
         let size = (self.width as u64) * (self.height as u64) * 48;
         let mut encoder = self
@@ -1128,6 +1317,7 @@ impl GpuRenderer {
         raw
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn read_image_async(&self) -> Vec<Color> {
         let raw = self.read_packed_accum_async().await;
         let inv = 1.0 / (self.total_samples.max(1) as f64);
@@ -1141,10 +1331,12 @@ impl GpuRenderer {
             .collect()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn read_aovs(&self) -> AovBuffers {
         pollster::block_on(self.read_aovs_async())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn read_aovs_async(&self) -> AovBuffers {
         let raw = self.read_packed_accum_async().await;
 
@@ -1195,10 +1387,12 @@ impl GpuRenderer {
         aovs
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn total_rays(&self) -> u64 {
         pollster::block_on(self.total_rays_async())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn total_rays_async(&self) -> u64 {
         let mut encoder = self
             .device

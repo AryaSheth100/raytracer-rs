@@ -137,9 +137,13 @@ pub struct Bvh {
 const BINS: usize = 12;
 const MAX_LEAF: usize = 4;
 const MAX_DEPTH: usize = 64;
+#[cfg(not(target_arch = "wasm32"))]
 const PAR_SUBTREE_MIN: usize = 16_384;
+#[cfg(not(target_arch = "wasm32"))]
 const PAR_BIN_MIN: usize = 65_536;
+#[cfg(not(target_arch = "wasm32"))]
 const PAR_MAX_DEPTH: usize = 5;
+#[cfg(not(target_arch = "wasm32"))]
 type PartialBins = ([[Aabb; BINS]; 3], [[usize; BINS]; 3]);
 
 #[inline]
@@ -161,6 +165,7 @@ fn find_best_sah_split(
 ) -> (f64, usize, usize) {
     let mut best = (f64::INFINITY, 0usize, 0usize);
 
+    #[cfg(not(target_arch = "wasm32"))]
     if idx.len() >= PAR_BIN_MIN {
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -267,6 +272,7 @@ fn eval_bins(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn shift_subtree(nodes: &mut [Node], offset: usize) {
     for n in nodes.iter_mut() {
         if let Node::Inner { left, right, .. } = n {
@@ -327,6 +333,7 @@ fn build_subtree(
     }
 
     let (l_ord, r_ord) = order_slice.split_at_mut(mid);
+    #[cfg(not(target_arch = "wasm32"))]
     let (left, right) = if count >= PAR_SUBTREE_MIN && depth < PAR_MAX_DEPTH {
         let (mut l_nodes, mut r_nodes) = std::thread::scope(|s| {
             let h = s.spawn(|| {
@@ -354,6 +361,20 @@ fn build_subtree(
         out.extend(r_nodes);
         (l_base, r_base)
     } else {
+        let l = build_subtree(boxes, centers, n_spheres, l_ord, global_start, depth + 1, out);
+        let r = build_subtree(
+            boxes,
+            centers,
+            n_spheres,
+            r_ord,
+            global_start + mid,
+            depth + 1,
+            out,
+        );
+        (l, r)
+    };
+    #[cfg(target_arch = "wasm32")]
+    let (left, right) = {
         let l = build_subtree(boxes, centers, n_spheres, l_ord, global_start, depth + 1, out);
         let r = build_subtree(
             boxes,
@@ -396,35 +417,43 @@ impl Bvh {
 
         let mut boxes = vec![Aabb::EMPTY; total];
         let mut centers = vec![Vec3::default(); total];
-        if total >= 32_768 {
-            let (s_boxes, t_boxes) = boxes.split_at_mut(n_spheres);
-            let (s_centers, t_centers) = centers.split_at_mut(n_spheres);
-            for ((b, c), s) in s_boxes.iter_mut().zip(s_centers.iter_mut()).zip(spheres) {
-                *b = Aabb::of_sphere(s);
-                *c = s.center;
-            }
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .min(16);
-            let chunk = n_tris.div_ceil(threads).max(1);
-            std::thread::scope(|sc| {
-                for (ci, ((tb, tc), tt)) in t_boxes
-                    .chunks_mut(chunk)
-                    .zip(t_centers.chunks_mut(chunk))
-                    .zip(tris.chunks(chunk))
-                    .enumerate()
-                {
-                    let _ = ci;
-                    sc.spawn(move || {
-                        for ((b, c), t) in tb.iter_mut().zip(tc.iter_mut()).zip(tt) {
-                            let bb = Aabb::of_triangle(t);
-                            *b = bb;
-                            *c = (bb.min + bb.max) * 0.5;
-                        }
-                    });
+        #[cfg(not(target_arch = "wasm32"))]
+        let use_par_boxes = total >= 32_768;
+        #[cfg(target_arch = "wasm32")]
+        let use_par_boxes = false;
+
+        if use_par_boxes {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let (s_boxes, t_boxes) = boxes.split_at_mut(n_spheres);
+                let (s_centers, t_centers) = centers.split_at_mut(n_spheres);
+                for ((b, c), s) in s_boxes.iter_mut().zip(s_centers.iter_mut()).zip(spheres) {
+                    *b = Aabb::of_sphere(s);
+                    *c = s.center;
                 }
-            });
+                let threads = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(16);
+                let chunk = n_tris.div_ceil(threads).max(1);
+                std::thread::scope(|sc| {
+                    for (ci, ((tb, tc), tt)) in t_boxes
+                        .chunks_mut(chunk)
+                        .zip(t_centers.chunks_mut(chunk))
+                        .zip(tris.chunks(chunk))
+                        .enumerate()
+                    {
+                        let _ = ci;
+                        sc.spawn(move || {
+                            for ((b, c), t) in tb.iter_mut().zip(tc.iter_mut()).zip(tt) {
+                                let bb = Aabb::of_triangle(t);
+                                *b = bb;
+                                *c = (bb.min + bb.max) * 0.5;
+                            }
+                        });
+                    }
+                });
+            }
         } else {
             for (i, s) in spheres.iter().enumerate() {
                 boxes[i] = Aabb::of_sphere(s);

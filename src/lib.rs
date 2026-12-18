@@ -1,0 +1,15 @@
+//! Core path tracer library (CPU + optional `wgpu` GPU + interactive viewer core).
+
+pub mod bsdf;
+pub mod bvh;
+pub mod denoise;
+#[cfg(feature = "gpu")]
+pub mod gpu;
+pub mod hdr;
+pub mod image;
+pub mod json;
+pub mod obj;
+pub mod rng;
+pub mod scene;
+pub mod vec3;
+pub mod viewer;

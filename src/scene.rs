@@ -4,7 +4,7 @@ use crate::denoise::{compute_spatial_variance_cpu, luminance, AovBuffers, Denois
 use crate::hdr::EnvMap;
 use crate::image::Texture;
 use crate::json::{parse_json, JsonValue};
-use crate::obj::{load_obj, transform_triangles, ObjTriangle};
+use crate::obj::{load_obj, parse_obj_with_assets, transform_triangles, ObjTriangle};
 use crate::rng::Rng;
 use crate::vec3::{Color, Point, Vec3};
 use std::collections::HashMap;
@@ -476,13 +476,17 @@ impl Scene {
         sky: bool,
         mode: AccelMode,
     ) -> Scene {
+        #[cfg(not(target_arch = "wasm32"))]
         let t0 = std::time::Instant::now();
         let mut accel = match mode {
             AccelMode::Bvh4 => Accel::Bvh4(Bvh4::build_with_attribs(&spheres, &tri_geoms, &tri_attribs)),
             AccelMode::Bvh2 => Accel::Bvh2(Bvh::build_with_attribs(&spheres, &tri_geoms, &tri_attribs)),
             AccelMode::None => Accel::None,
         };
+        #[cfg(not(target_arch = "wasm32"))]
         let bvh_build_secs = t0.elapsed().as_secs_f64();
+        #[cfg(target_arch = "wasm32")]
+        let bvh_build_secs = 0.0;
 
         if tri_geoms.len() > 1 {
             let order_opt = match &accel {
@@ -2054,6 +2058,14 @@ pub struct LoadedSceneFile {
     pub env_intensity: f64,
 }
 
+pub struct LoadedSceneData {
+    pub scene: Scene,
+    pub camera: Camera,
+    pub env: Option<Arc<EnvMap>>,
+    pub env_path: Option<String>,
+    pub env_intensity: f64,
+}
+
 fn parse_material_json(v: &JsonValue) -> Result<Material, String> {
     let mtype = v
         .get("type")
@@ -2106,6 +2118,29 @@ fn resolve_asset_path(base_dir: &Path, rel: &str) -> std::path::PathBuf {
     base_dir.join(p)
 }
 
+/// Normalize a path relative to `base_dir` without touching the filesystem.
+fn join_normalized(base_dir: &Path, rel: &str) -> std::path::PathBuf {
+    let rel_p = Path::new(rel);
+    let combined = if rel_p.is_absolute() {
+        rel_p.to_path_buf()
+    } else {
+        base_dir.join(rel_p)
+    };
+    let mut out = std::path::PathBuf::new();
+    for comp in combined.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Load a scene description JSON file (`--scene-file path`).
 pub fn load_scene_file(
     path: &Path,
@@ -2114,8 +2149,57 @@ pub fn load_scene_file(
 ) -> Result<LoadedSceneFile, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read scene file {}: {e}", path.display()))?;
-    let root = parse_json(&text)?;
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let loaded = load_scene_from_bytes_inner(&text, base_dir, aspect, accel, false, &mut |p| {
+        let resolved = if p.exists() {
+            p.to_path_buf()
+        } else {
+            resolve_asset_path(base_dir, &p.to_string_lossy())
+        };
+        if resolved.exists() {
+            std::fs::read(&resolved)
+                .map(Some)
+                .map_err(|e| format!("failed to read {}: {e}", resolved.display()))
+        } else {
+            Ok(None)
+        }
+    })?;
+    let env_path = loaded
+        .env_path
+        .map(|rel| resolve_asset_path(base_dir, &rel).to_string_lossy().into_owned());
+    Ok(LoadedSceneFile {
+        scene: loaded.scene,
+        camera: loaded.camera,
+        env_path,
+        env_intensity: loaded.env_intensity,
+    })
+}
+
+/// Load a scene from JSON text + a caller-provided asset byte loader (no filesystem access).
+pub fn load_scene_from_bytes<F>(
+    json_text: &str,
+    base_dir: &Path,
+    aspect: f64,
+    accel: AccelMode,
+    mut load_asset: F,
+) -> Result<LoadedSceneData, String>
+where
+    F: FnMut(&Path) -> Result<Option<Vec<u8>>, String>,
+{
+    load_scene_from_bytes_inner(json_text, base_dir, aspect, accel, true, &mut load_asset)
+}
+
+type AssetLoader<'a> = dyn FnMut(&Path) -> Result<Option<Vec<u8>>, String> + 'a;
+
+fn load_scene_from_bytes_inner(
+    text: &str,
+    base_dir: &Path,
+    aspect: f64,
+    accel: AccelMode,
+    load_env_bytes: bool,
+    load_asset: &mut AssetLoader<'_>,
+) -> Result<LoadedSceneData, String> {
+    let root = parse_json(text)?;
 
     let sky = root.get("sky").map_or(Ok(true), |v| v.as_bool())?;
     let env_intensity = root
@@ -2123,11 +2207,19 @@ pub fn load_scene_file(
         .map_or(Ok(1.0), |v| v.as_f64())?;
     let env_path = match root.get("env") {
         Some(JsonValue::Null) | None => None,
-        Some(v) => Some(
-            resolve_asset_path(base_dir, v.as_str()?)
-                .to_string_lossy()
-                .into_owned(),
-        ),
+        Some(v) => Some(v.as_str()?.to_string()),
+    };
+    let env = if load_env_bytes {
+        if let Some(ref rel) = env_path {
+            let resolved = join_normalized(base_dir, rel);
+            let bytes = load_asset(&resolved)?
+                .ok_or_else(|| format!("missing HDR env asset {}", resolved.display()))?;
+            Some(Arc::new(EnvMap::parse_hdr(&bytes)?))
+        } else {
+            None
+        }
+    } else {
+        None
     };
 
     let cam_obj = root.get("camera").ok_or("scene file missing 'camera'")?;
@@ -2184,8 +2276,16 @@ pub fn load_scene_file(
     if let Some(mesh_arr) = root.get("meshes") {
         for item in mesh_arr.as_array()? {
             let obj_rel = item.get("obj").ok_or("mesh missing 'obj'")?.as_str()?;
-            let obj_path = resolve_asset_path(base_dir, obj_rel);
-            let mut mesh = load_obj(&obj_path)?;
+            let obj_path = join_normalized(base_dir, obj_rel);
+            let mut mesh = if load_env_bytes {
+                let obj_bytes = load_asset(&obj_path)?
+                    .ok_or_else(|| format!("missing OBJ asset {}", obj_path.display()))?;
+                let obj_dir = obj_path.parent().unwrap_or(base_dir);
+                parse_obj_with_assets(&obj_bytes, obj_dir, |p| load_asset(p))?
+            } else {
+                let resolved = resolve_asset_path(base_dir, obj_rel);
+                load_obj(&resolved)?
+            };
 
             let translate = match item.get("translate") {
                 Some(v) => {
@@ -2269,7 +2369,7 @@ pub fn load_scene_file(
         }
     }
 
-    let scene = Scene::with_prims(
+    let mut scene = Scene::with_prims(
         spheres,
         tri_geoms,
         tri_attribs,
@@ -2278,9 +2378,13 @@ pub fn load_scene_file(
         sky,
         accel,
     );
-    Ok(LoadedSceneFile {
+    if env.is_some() {
+        scene = scene.with_env(env.clone(), env_intensity);
+    }
+    Ok(LoadedSceneData {
         scene,
         camera,
+        env,
         env_path,
         env_intensity,
     })
@@ -2303,46 +2407,75 @@ pub fn render_cpu(
     depth: u32,
     threads: usize,
 ) -> (Vec<Color>, u64) {
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-
-    let mut pixels = vec![Color::default(); w * h];
-    let next_row = AtomicUsize::new(0);
-    let total_rays = AtomicU64::new(0);
-    let rows: Vec<std::sync::Mutex<&mut [Color]>> =
-        pixels.chunks_mut(w).map(std::sync::Mutex::new).collect();
-
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| {
-                let mut local_rays = 0u64;
-                loop {
-                    let j = next_row.fetch_add(1, Ordering::Relaxed);
-                    if j >= h {
-                        break;
-                    }
-                    let mut rng = Rng::new(j as u64 + 1);
-                    let mut row = rows[j].lock().unwrap();
-                    for i in 0..w {
-                        let mut c = Color::default();
-                        for _ in 0..samples {
-                            let u = (i as f64 + rng.next_f64()) / w as f64;
-                            let v = ((h - 1 - j) as f64 + rng.next_f64()) / h as f64;
-                            c += scene.trace_counted(
-                                &cam.ray(u, v, &mut rng),
-                                depth,
-                                &mut rng,
-                                &mut local_rays,
-                            );
-                        }
-                        row[i] = c / samples.max(1) as f64;
-                    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = threads;
+        let mut pixels = vec![Color::default(); w * h];
+        let mut local_rays = 0u64;
+        for j in 0..h {
+            let mut rng = Rng::new(j as u64 + 1);
+            let row = &mut pixels[j * w..(j + 1) * w];
+            for i in 0..w {
+                let mut c = Color::default();
+                for _ in 0..samples {
+                    let u = (i as f64 + rng.next_f64()) / w as f64;
+                    let v = ((h - 1 - j) as f64 + rng.next_f64()) / h as f64;
+                    c += scene.trace_counted(
+                        &cam.ray(u, v, &mut rng),
+                        depth,
+                        &mut rng,
+                        &mut local_rays,
+                    );
                 }
-                total_rays.fetch_add(local_rays, Ordering::Relaxed);
-            });
+                row[i] = c / samples.max(1) as f64;
+            }
         }
-    });
-    drop(rows);
-    (pixels, total_rays.load(Ordering::Relaxed))
+        return (pixels, local_rays);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        let mut pixels = vec![Color::default(); w * h];
+        let next_row = AtomicUsize::new(0);
+        let total_rays = AtomicU64::new(0);
+        let rows: Vec<std::sync::Mutex<&mut [Color]>> =
+            pixels.chunks_mut(w).map(std::sync::Mutex::new).collect();
+
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    let mut local_rays = 0u64;
+                    loop {
+                        let j = next_row.fetch_add(1, Ordering::Relaxed);
+                        if j >= h {
+                            break;
+                        }
+                        let mut rng = Rng::new(j as u64 + 1);
+                        let mut row = rows[j].lock().unwrap();
+                        for i in 0..w {
+                            let mut c = Color::default();
+                            for _ in 0..samples {
+                                let u = (i as f64 + rng.next_f64()) / w as f64;
+                                let v = ((h - 1 - j) as f64 + rng.next_f64()) / h as f64;
+                                c += scene.trace_counted(
+                                    &cam.ray(u, v, &mut rng),
+                                    depth,
+                                    &mut rng,
+                                    &mut local_rays,
+                                );
+                            }
+                            row[i] = c / samples.max(1) as f64;
+                        }
+                    }
+                    total_rays.fetch_add(local_rays, Ordering::Relaxed);
+                });
+            }
+        });
+        drop(rows);
+        (pixels, total_rays.load(Ordering::Relaxed))
+    }
 }
 
 pub fn render_cpu_with_aovs(
@@ -2354,8 +2487,6 @@ pub fn render_cpu_with_aovs(
     depth: u32,
     threads: usize,
 ) -> (AovBuffers, u64) {
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-
     #[derive(Clone, Copy, Default)]
     struct PixelAccum {
         color: Color,
@@ -2366,72 +2497,132 @@ pub fn render_cpu_with_aovs(
     }
 
     let mut accum = vec![PixelAccum::default(); w * h];
-    let next_row = AtomicUsize::new(0);
-    let total_rays = AtomicU64::new(0);
-    let rows: Vec<std::sync::Mutex<&mut [PixelAccum]>> =
-        accum.chunks_mut(w).map(std::sync::Mutex::new).collect();
+    let total_rays_val: u64;
 
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| {
-                let mut local_rays = 0u64;
-                loop {
-                    let j = next_row.fetch_add(1, Ordering::Relaxed);
-                    if j >= h {
-                        break;
-                    }
-                    let mut rng = Rng::new(j as u64 + 1);
-                    let mut row = rows[j].lock().unwrap();
-                    for i in 0..w {
-                        let mut c_sum = Color::default();
-                        let mut a_sum = Color::default();
-                        let mut n_sum = Vec3::default();
-                        let mut d_sum = 0.0;
-                        let mut luma_mean = 0.0;
-                        let mut luma_m2 = 0.0;
-
-                        for sample_idx in 0..samples {
-                            let u = (i as f64 + rng.next_f64()) / w as f64;
-                            let v = ((h - 1 - j) as f64 + rng.next_f64()) / h as f64;
-                            let (c, aov) = scene.trace_counted_with_aov(
-                                &cam.ray(u, v, &mut rng),
-                                depth,
-                                &mut rng,
-                                &mut local_rays,
-                            );
-                            c_sum += c;
-                            a_sum += aov.albedo;
-                            n_sum += aov.normal;
-                            d_sum += aov.depth;
-
-                            let y = luminance(c);
-                            let n = (sample_idx + 1) as f64;
-                            let delta = y - luma_mean;
-                            luma_mean += delta / n;
-                            let delta2 = y - luma_mean;
-                            luma_m2 += delta * delta2;
-                        }
-
-                        let inv = 1.0 / samples.max(1) as f64;
-                        let var = if samples >= 2 {
-                            (luma_m2 / (samples as f64 * (samples - 1) as f64)).max(0.0)
-                        } else {
-                            0.0
-                        };
-                        row[i] = PixelAccum {
-                            color: c_sum * inv,
-                            albedo: a_sum * inv,
-                            normal: n_sum * inv,
-                            depth: d_sum * inv,
-                            variance: var,
-                        };
-                    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = threads;
+        let mut local_rays = 0u64;
+        for j in 0..h {
+            let mut rng = Rng::new(j as u64 + 1);
+            let row = &mut accum[j * w..(j + 1) * w];
+            for i in 0..w {
+                let mut c_sum = Color::default();
+                let mut a_sum = Color::default();
+                let mut n_sum = Vec3::default();
+                let mut d_sum = 0.0;
+                let mut luma_mean = 0.0;
+                let mut luma_m2 = 0.0;
+                for sample_idx in 0..samples {
+                    let u = (i as f64 + rng.next_f64()) / w as f64;
+                    let v = ((h - 1 - j) as f64 + rng.next_f64()) / h as f64;
+                    let (c, aov) = scene.trace_counted_with_aov(
+                        &cam.ray(u, v, &mut rng),
+                        depth,
+                        &mut rng,
+                        &mut local_rays,
+                    );
+                    c_sum += c;
+                    a_sum += aov.albedo;
+                    n_sum += aov.normal;
+                    d_sum += aov.depth;
+                    let y = luminance(c);
+                    let n = (sample_idx + 1) as f64;
+                    let delta = y - luma_mean;
+                    luma_mean += delta / n;
+                    let delta2 = y - luma_mean;
+                    luma_m2 += delta * delta2;
                 }
-                total_rays.fetch_add(local_rays, Ordering::Relaxed);
-            });
+                let inv = 1.0 / samples.max(1) as f64;
+                let var = if samples >= 2 {
+                    (luma_m2 / (samples as f64 * (samples - 1) as f64)).max(0.0)
+                } else {
+                    0.0
+                };
+                row[i] = PixelAccum {
+                    color: c_sum * inv,
+                    albedo: a_sum * inv,
+                    normal: n_sum * inv,
+                    depth: d_sum * inv,
+                    variance: var,
+                };
+            }
         }
-    });
-    drop(rows);
+        total_rays_val = local_rays;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        let next_row = AtomicUsize::new(0);
+        let total_rays = AtomicU64::new(0);
+        let rows: Vec<std::sync::Mutex<&mut [PixelAccum]>> =
+            accum.chunks_mut(w).map(std::sync::Mutex::new).collect();
+
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    let mut local_rays = 0u64;
+                    loop {
+                        let j = next_row.fetch_add(1, Ordering::Relaxed);
+                        if j >= h {
+                            break;
+                        }
+                        let mut rng = Rng::new(j as u64 + 1);
+                        let mut row = rows[j].lock().unwrap();
+                        for i in 0..w {
+                            let mut c_sum = Color::default();
+                            let mut a_sum = Color::default();
+                            let mut n_sum = Vec3::default();
+                            let mut d_sum = 0.0;
+                            let mut luma_mean = 0.0;
+                            let mut luma_m2 = 0.0;
+
+                            for sample_idx in 0..samples {
+                                let u = (i as f64 + rng.next_f64()) / w as f64;
+                                let v = ((h - 1 - j) as f64 + rng.next_f64()) / h as f64;
+                                let (c, aov) = scene.trace_counted_with_aov(
+                                    &cam.ray(u, v, &mut rng),
+                                    depth,
+                                    &mut rng,
+                                    &mut local_rays,
+                                );
+                                c_sum += c;
+                                a_sum += aov.albedo;
+                                n_sum += aov.normal;
+                                d_sum += aov.depth;
+
+                                let y = luminance(c);
+                                let n = (sample_idx + 1) as f64;
+                                let delta = y - luma_mean;
+                                luma_mean += delta / n;
+                                let delta2 = y - luma_mean;
+                                luma_m2 += delta * delta2;
+                            }
+
+                            let inv = 1.0 / samples.max(1) as f64;
+                            let var = if samples >= 2 {
+                                (luma_m2 / (samples as f64 * (samples - 1) as f64)).max(0.0)
+                            } else {
+                                0.0
+                            };
+                            row[i] = PixelAccum {
+                                color: c_sum * inv,
+                                albedo: a_sum * inv,
+                                normal: n_sum * inv,
+                                depth: d_sum * inv,
+                                variance: var,
+                            };
+                        }
+                    }
+                    total_rays.fetch_add(local_rays, Ordering::Relaxed);
+                });
+            }
+        });
+        drop(rows);
+        total_rays_val = total_rays.load(Ordering::Relaxed);
+    }
 
     let n_px = w * h;
     let mut color = Vec::with_capacity(n_px);
@@ -2461,7 +2652,7 @@ pub fn render_cpu_with_aovs(
         aovs.variance = compute_spatial_variance_cpu(&aovs, &DenoiseConfig::default(), threads);
     }
 
-    (aovs, total_rays.load(Ordering::Relaxed))
+    (aovs, total_rays_val)
 }
 
 #[allow(dead_code)]
@@ -2970,5 +3161,36 @@ mod tests {
         assert!((chain_aov.albedo - wall_alb).length() < 1e-6);
         assert!((chain_aov.normal - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-6);
         assert!(chain_aov.depth > 6.5);
+    }
+
+    #[test]
+    fn load_scene_from_bytes_loads_obj_mtl_and_tex_without_fs() {
+        let json = r#"{
+            "sky": true,
+            "camera": { "from": [0.0, 0.5, 3.0], "at": [0.0, 0.0, 0.0], "vfov": 45.0 },
+            "meshes": [{ "obj": "tri.obj" }]
+        }"#;
+        let obj = b"mtllib tri.mtl\nusemtl m0\nv -1 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0.5 1\nf 1/1 2/2 3/3\n";
+        let mtl = b"newmtl m0\nKd 1 1 1\nmap_Kd tex.ppm\n";
+        let mut ppm = b"P6\n1 1\n255\n".to_vec();
+        ppm.extend_from_slice(&[200, 100, 50]);
+
+        let loaded = load_scene_from_bytes(json, Path::new("virtual"), 16.0 / 9.0, AccelMode::Bvh2, |p| {
+            let s = p.to_string_lossy();
+            if s.ends_with("tri.obj") {
+                Ok(Some(obj.to_vec()))
+            } else if s.ends_with("tri.mtl") {
+                Ok(Some(mtl.to_vec()))
+            } else if s.ends_with("tex.ppm") {
+                Ok(Some(ppm.clone()))
+            } else {
+                Ok(None)
+            }
+        })
+        .unwrap();
+
+        assert_eq!(loaded.scene.tri_geoms.len(), 1);
+        assert_eq!(loaded.scene.textures.len(), 1);
+        assert!(loaded.env.is_none());
     }
 }

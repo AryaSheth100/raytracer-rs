@@ -105,19 +105,27 @@ fn parallel_rows<T: Send>(out: &mut [T], w: usize, h: usize, threads: usize, f: 
     if h == 0 || w == 0 {
         return;
     }
-    let workers = threads.max(1).min(h);
-    if workers == 1 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = threads;
         f(0, out);
-        return;
     }
-    let chunk_rows = h.div_ceil(workers);
-    std::thread::scope(|s| {
-        for (chunk_idx, chunk) in out.chunks_mut(chunk_rows * w).enumerate() {
-            let start_y = chunk_idx * chunk_rows;
-            let f_ref = &f;
-            s.spawn(move || f_ref(start_y, chunk));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let workers = threads.max(1).min(h);
+        if workers == 1 {
+            f(0, out);
+            return;
         }
-    });
+        let chunk_rows = h.div_ceil(workers);
+        std::thread::scope(|s| {
+            for (chunk_idx, chunk) in out.chunks_mut(chunk_rows * w).enumerate() {
+                let start_y = chunk_idx * chunk_rows;
+                let f_ref = &f;
+                s.spawn(move || f_ref(start_y, chunk));
+            }
+        });
+    }
 }
 
 /// Estimate per-pixel luminance variance from a 3x3 bilateral neighborhood

@@ -2,32 +2,32 @@
 //!
 //!     cargo run --release -- --width 800 --samples 100 --out render.ppm
 
-mod bsdf;
-mod bvh;
-mod denoise;
+use raytracer_rs::denoise::{denoise_cpu, AovBuffers, DenoiseConfig, DenoiseMode};
 #[cfg(feature = "gpu")]
-mod gpu;
-mod hdr;
-mod image;
-mod json;
-mod obj;
-mod rng;
-mod scene;
-mod vec3;
-
-use denoise::{denoise_cpu, AovBuffers, DenoiseConfig, DenoiseMode};
-use hdr::EnvMap;
-use scene::{
+use raytracer_rs::gpu;
+use raytracer_rs::hdr::EnvMap;
+use raytracer_rs::image::{
+    compare_ppm_bytes, parse_pfm, parse_ppm, to_rgb, write_pfm, write_pfm_file,
+};
+use raytracer_rs::scene::{
     cornell_camera, cornell_diffuse_scene, cornell_mesh_camera, cornell_mesh_scene,
     cornell_scene, demo_camera, demo_scene, diffuse_env_camera, diffuse_env_scene, field_camera,
     field_scene, load_scene_file, materials_camera, materials_scene, render_cpu,
-    render_cpu_with_aovs, Accel, AccelMode, ExportConfig, Integrator,
+    render_cpu_with_aovs, Accel, AccelMode, Camera, ExportConfig, Integrator, Scene,
 };
+use raytracer_rs::vec3::Color;
+#[cfg(feature = "gpu")]
+use raytracer_rs::viewer::app::ViewerConfig;
+#[cfg(feature = "gpu")]
+use raytracer_rs::viewer::headless::{run_headless, HeadlessOptions};
+#[cfg(feature = "viewer")]
+use raytracer_rs::viewer::native::run_windowed;
+#[cfg(feature = "gpu")]
+use raytracer_rs::viewer::pacer::TonemapMode;
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
-use vec3::Color;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backend {
@@ -250,215 +250,6 @@ fn parse_args() -> Args {
     }
 }
 
-/// Gamma-correct (gamma 2) and clamp a linear color to 0..255.
-fn to_rgb(c: Color) -> [u8; 3] {
-    let f = |x: f64| (x.max(0.0).sqrt().min(0.999) * 256.0) as u8;
-    [f(c.x), f(c.y), f(c.z)]
-}
-
-struct PpmImage {
-    width: usize,
-    height: usize,
-    pixels: Vec<u8>,
-}
-
-fn parse_ppm(bytes: &[u8]) -> Result<PpmImage, String> {
-    let mut pos = 0;
-    let next_token = |pos: &mut usize| -> Result<String, String> {
-        loop {
-            while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
-                *pos += 1;
-            }
-            if *pos < bytes.len() && bytes[*pos] == b'#' {
-                while *pos < bytes.len() && bytes[*pos] != b'\n' {
-                    *pos += 1;
-                }
-                continue;
-            }
-            break;
-        }
-        let start = *pos;
-        while *pos < bytes.len() && !bytes[*pos].is_ascii_whitespace() {
-            *pos += 1;
-        }
-        if start == *pos {
-            return Err("unexpected EOF in PPM header".into());
-        }
-        String::from_utf8(bytes[start..*pos].to_vec())
-            .map_err(|e| format!("invalid UTF-8 in PPM header: {e}"))
-    };
-
-    let magic = next_token(&mut pos)?;
-    if magic != "P6" {
-        return Err(format!("expected P6 PPM, got {magic}"));
-    }
-    let width: usize = next_token(&mut pos)?
-        .parse()
-        .map_err(|e| format!("invalid PPM width: {e}"))?;
-    let height: usize = next_token(&mut pos)?
-        .parse()
-        .map_err(|e| format!("invalid PPM height: {e}"))?;
-    let maxval: usize = next_token(&mut pos)?
-        .parse()
-        .map_err(|e| format!("invalid PPM maxval: {e}"))?;
-    if maxval != 255 {
-        return Err(format!("expected PPM maxval 255, got {maxval}"));
-    }
-    if pos >= bytes.len() || !bytes[pos].is_ascii_whitespace() {
-        return Err("missing whitespace before PPM pixel data".into());
-    }
-    pos += 1;
-    let expected = width * height * 3;
-    let data = &bytes[pos..];
-    if data.len() != expected {
-        return Err(format!(
-            "PPM pixel byte length mismatch: expected {expected}, got {}",
-            data.len()
-        ));
-    }
-    Ok(PpmImage {
-        width,
-        height,
-        pixels: data.to_vec(),
-    })
-}
-
-struct PpmDiff {
-    rmse_norm: f64,
-    rmse_u8: f64,
-    mean_abs_diff: [f64; 3],
-    max_abs_diff_u8: u8,
-}
-
-fn compare_ppm_bytes(a: &[u8], b: &[u8]) -> PpmDiff {
-    let mut sq_sum = 0.0f64;
-    let mut abs_sum = [0.0f64; 3];
-    let mut max_diff = 0u8;
-    let px_count = a.len() / 3;
-    for i in 0..px_count {
-        for c in 0..3 {
-            let va = a[i * 3 + c] as f64;
-            let vb = b[i * 3 + c] as f64;
-            let diff = (va - vb).abs();
-            sq_sum += diff * diff;
-            abs_sum[c] += diff;
-            max_diff = max_diff.max(diff as u8);
-        }
-    }
-    let rmse_u8 = (sq_sum / a.len() as f64).sqrt();
-    PpmDiff {
-        rmse_norm: rmse_u8 / 255.0,
-        rmse_u8,
-        mean_abs_diff: [
-            abs_sum[0] / (px_count as f64 * 255.0),
-            abs_sum[1] / (px_count as f64 * 255.0),
-            abs_sum[2] / (px_count as f64 * 255.0),
-        ],
-        max_abs_diff_u8: max_diff,
-    }
-}
-
-/// Encode linear RGB pixels (top-to-bottom) as binary PFM (`PF`, little-endian `-1.0`,
-/// stored bottom-to-top per the Netpbm PFM convention).
-fn write_pfm<W: Write>(out: &mut W, w: usize, h: usize, pixels: &[Color]) -> std::io::Result<()> {
-    write!(out, "PF\n{w} {h}\n-1.0\n")?;
-    for j in (0..h).rev() {
-        let row = &pixels[j * w..(j + 1) * w];
-        for c in row {
-            out.write_all(&(c.x as f32).to_le_bytes())?;
-            out.write_all(&(c.y as f32).to_le_bytes())?;
-            out.write_all(&(c.z as f32).to_le_bytes())?;
-        }
-    }
-    Ok(())
-}
-
-struct PfmImage {
-    width: usize,
-    height: usize,
-    /// Top-to-bottom linear RGB pixels.
-    pixels: Vec<[f32; 3]>,
-}
-
-fn parse_pfm(bytes: &[u8]) -> Result<PfmImage, String> {
-    let mut lines = Vec::new();
-    let mut pos = 0usize;
-    for _ in 0..3 {
-        let start = pos;
-        while pos < bytes.len() && bytes[pos] != b'\n' {
-            pos += 1;
-        }
-        if pos >= bytes.len() {
-            return Err("unexpected EOF in PFM header".into());
-        }
-        let s = std::str::from_utf8(&bytes[start..pos])
-            .map_err(|e| format!("invalid UTF-8 in PFM header: {e}"))?
-            .trim();
-        lines.push(s);
-        pos += 1;
-    }
-    if lines[0] != "PF" {
-        return Err(format!("expected PF PFM, got {:?}", lines[0]));
-    }
-    let dims: Vec<&str> = lines[1].split_whitespace().collect();
-    if dims.len() != 2 {
-        return Err(format!("invalid PFM dimensions line: {:?}", lines[1]));
-    }
-    let width: usize = dims[0].parse().map_err(|e| format!("invalid PFM width: {e}"))?;
-    let height: usize = dims[1]
-        .parse()
-        .map_err(|e| format!("invalid PFM height: {e}"))?;
-    let scale: f32 = lines[2]
-        .parse()
-        .map_err(|e| format!("invalid PFM scale: {e}"))?;
-    if scale == 0.0 || !scale.is_finite() {
-        return Err(format!("invalid PFM scale: {scale}"));
-    }
-    let little_endian = scale < 0.0;
-    let abs_scale = scale.abs();
-    let data = &bytes[pos..];
-    let expected = width * height * 12;
-    if data.len() != expected {
-        return Err(format!(
-            "PFM pixel byte length mismatch: expected {expected}, got {}",
-            data.len()
-        ));
-    }
-    let mut pixels = vec![[0.0f32; 3]; width * height];
-    for j in 0..height {
-        let dst_row = height - 1 - j;
-        for i in 0..width {
-            let off = (j * width + i) * 12;
-            let mut rgb = [0.0f32; 3];
-            for c in 0..3 {
-                let b: [u8; 4] = data[off + c * 4..off + (c + 1) * 4].try_into().unwrap();
-                let v = if little_endian {
-                    f32::from_le_bytes(b)
-                } else {
-                    f32::from_be_bytes(b)
-                };
-                rgb[c] = v * abs_scale;
-            }
-            pixels[dst_row * width + i] = rgb;
-        }
-    }
-    Ok(PfmImage {
-        width,
-        height,
-        pixels,
-    })
-}
-
-fn write_pfm_file(path: &str, w: usize, h: usize, pixels: &[Color]) -> std::io::Result<()> {
-    if let Some(parent) = Path::new(path).parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let mut out = BufWriter::new(std::fs::File::create(path)?);
-    write_pfm(&mut out, w, h, pixels)
-}
-
 fn write_aovs(prefix: &str, aovs: &AovBuffers) -> std::io::Result<()> {
     let w = aovs.width;
     let h = aovs.height;
@@ -546,7 +337,266 @@ fn run_compare(path_a: &str, path_b: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn load_configured_scene(
+    scene_name: &str,
+    scene_file: Option<&str>,
+    spheres: usize,
+    aspect: f64,
+    scene_accel: AccelMode,
+    env_override: Option<&str>,
+    env_intensity_override: f64,
+    no_dof: bool,
+    integrator: Integrator,
+) -> (Scene, Camera, Option<String>, String) {
+    let (mut scene, mut cam, scene_env_path, scene_env_intensity, scene_label) =
+        if let Some(sf_path) = scene_file {
+            let loaded = load_scene_file(Path::new(sf_path), aspect, scene_accel)
+                .unwrap_or_else(|e| panic!("failed to load scene file {sf_path}: {e}"));
+            let label = Path::new(sf_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("scene")
+                .to_string();
+            (
+                loaded.scene,
+                loaded.camera,
+                loaded.env_path,
+                loaded.env_intensity,
+                label,
+            )
+        } else {
+            let (sc, cm) = match scene_name {
+                "demo" => (demo_scene(2026, scene_accel), demo_camera(aspect)),
+                "field" => (field_scene(spheres, 2026, scene_accel), field_camera(aspect)),
+                "cornell" => (cornell_scene(scene_accel), cornell_camera(aspect)),
+                "cornell-diffuse" => (cornell_diffuse_scene(scene_accel), cornell_camera(aspect)),
+                "cornell-mesh" => (cornell_mesh_scene(scene_accel), cornell_mesh_camera(aspect)),
+                "materials" => (materials_scene(scene_accel), materials_camera(aspect)),
+                "diffuse-env" => (diffuse_env_scene(scene_accel), diffuse_env_camera(aspect)),
+                other => panic!(
+                    "unknown scene {other} (use demo, field, cornell, cornell-diffuse, cornell-mesh, materials, or diffuse-env)"
+                ),
+            };
+            (sc, cm, None, 1.0, scene_name.to_string())
+        };
+
+    let effective_env_path = env_override.map(str::to_string).or(scene_env_path);
+    let env_map = effective_env_path.as_deref().map(|p| {
+        let e = EnvMap::load_hdr(Path::new(p)).unwrap_or_else(|err| panic!("{err}"));
+        let intensity = if env_override.is_some() {
+            env_intensity_override
+        } else {
+            scene_env_intensity
+        };
+        eprintln!("loaded HDR env {} ({}x{}, intensity={})", p, e.width, e.height, intensity);
+        Arc::new(e)
+    });
+    let final_env_intensity = if env_override.is_some() {
+        env_intensity_override
+    } else {
+        scene_env_intensity
+    };
+
+    if no_dof {
+        cam = cam.without_dof();
+    }
+    scene = scene
+        .with_env(env_map, final_env_intensity)
+        .with_integrator(integrator);
+
+    (scene, cam, effective_env_path, scene_label)
+}
+
+fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
+    let mut width = 1280usize;
+    let mut height = None;
+    let mut aspect = None;
+    let mut depth = 30u32;
+    let mut scene_name = "demo".to_string();
+    let mut scene_file: Option<String> = None;
+    let mut spheres = 10_000usize;
+    let mut integrator = Integrator::Mis;
+    let mut env: Option<String> = None;
+    let mut env_intensity = 1.0f64;
+    let mut no_dof = false;
+    let mut denoise = false;
+    let mut exposure_ev = 0.0f32;
+    #[cfg(feature = "gpu")]
+    let mut tonemap = TonemapMode::Aces;
+    #[cfg(not(feature = "gpu"))]
+    let mut _tonemap = "aces".to_string();
+    let mut fixed_spp: Option<u32> = None;
+    let mut max_spp = 16u32;
+    let mut headless = false;
+    let mut frames = 0usize;
+    let mut script: Option<PathBuf> = None;
+    let mut flythrough = false;
+    let mut out_dir_opt: Option<String> = None;
+    let mut pfm_out: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--no-dof" => {
+                no_dof = true;
+                i += 1;
+                continue;
+            }
+            "--headless" => {
+                headless = true;
+                i += 1;
+                continue;
+            }
+            "--flythrough" => {
+                flythrough = true;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let val = argv
+            .get(i + 1)
+            .unwrap_or_else(|| panic!("{} needs a value", argv[i]));
+        match argv[i].as_str() {
+            "--width" => width = val.parse().expect("width must be a number"),
+            "--height" => height = Some(val.parse().expect("height must be a number")),
+            "--aspect" => aspect = Some(parse_aspect(val)),
+            "--depth" => depth = val.parse().expect("depth must be a number"),
+            "--scene" => scene_name = val.clone(),
+            "--scene-file" => scene_file = Some(val.clone()),
+            "--spheres" => spheres = val.parse().expect("spheres must be a number"),
+            "--integrator" => integrator = parse_integrator(val),
+            "--env" => env = Some(val.clone()),
+            "--env-intensity" => env_intensity = val.parse().expect("env-intensity must be a number"),
+            "--denoise" => {
+                denoise = match val.as_str() {
+                    "atrous" | "on" | "true" | "1" => true,
+                    "none" | "off" | "false" | "0" => false,
+                    other => panic!("unknown denoise mode {other} (use atrous/on or none/off)"),
+                };
+            }
+            "--exposure" => exposure_ev = val.parse().expect("exposure must be a number"),
+            "--tonemap" => {
+                #[cfg(feature = "gpu")]
+                {
+                    tonemap = match val.as_str() {
+                        "aces" => TonemapMode::Aces,
+                        "reinhard" => TonemapMode::Reinhard,
+                        "none" => TonemapMode::None,
+                        other => panic!("unknown tonemap {other} (use aces, reinhard, or none)"),
+                    };
+                }
+                #[cfg(not(feature = "gpu"))]
+                {
+                    _tonemap = val.clone();
+                }
+            }
+            "--fixed-spp" | "--spp-per-frame" => {
+                let s: u32 = val.parse().expect("fixed-spp must be a number");
+                fixed_spp = Some(s.max(1));
+            }
+            "--max-spp" => {
+                max_spp = val.parse::<u32>().expect("max-spp must be a number").max(1);
+            }
+            "--frames" => frames = val.parse().expect("frames must be a number"),
+            "--script" => script = Some(PathBuf::from(val)),
+            "--out-dir" => out_dir_opt = Some(val.clone()),
+            "--pfm-out" => pfm_out = Some(PathBuf::from(val)),
+            other => panic!("unknown view flag {other}"),
+        }
+        i += 2;
+    }
+
+    let (w, h) = resolve_dimensions(width, height, aspect);
+    let aspect_ratio = w as f64 / h as f64;
+
+    if !headless {
+        #[cfg(not(feature = "viewer"))]
+        {
+            eprintln!(
+                "error: windowed viewer is not enabled in this build. Rebuild with `--features viewer` (e.g. `cargo run --release --features viewer -- view --scene-file scenes/sponza.json`)."
+            );
+            std::process::exit(1);
+        }
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        let _ = (
+            depth, scene_name, scene_file, spheres, integrator, env, env_intensity, no_dof,
+            denoise, exposure_ev, fixed_spp, max_spp, frames, script, flythrough, out_dir_opt,
+            pfm_out, aspect_ratio,
+        );
+        eprintln!(
+            "error: GPU backend is required for `view`. Rebuild with `--features viewer` (or `--features gpu` for `--headless`)."
+        );
+        std::process::exit(1);
+    }
+
+    #[cfg(feature = "gpu")]
+    {
+        let (scene, cam, _env_path, scene_label) = load_configured_scene(
+            &scene_name,
+            scene_file.as_deref(),
+            spheres,
+            aspect_ratio,
+            AccelMode::Bvh2,
+            env.as_deref(),
+            env_intensity,
+            no_dof,
+            integrator,
+        );
+        let config = ViewerConfig {
+            scene_name: scene_label,
+            integrator,
+            denoiser: denoise,
+            exposure_ev,
+            tonemap_mode: tonemap,
+            max_depth: depth,
+            fixed_spp,
+            max_spp_per_frame: max_spp,
+        };
+
+        if headless {
+            let out_dir = match out_dir_opt.as_deref() {
+                Some("none") | Some("-") => None,
+                Some(p) => Some(PathBuf::from(p)),
+                None => Some(PathBuf::from("viewer_frames")),
+            };
+            let opts = HeadlessOptions {
+                frames: if frames == 0 && script.is_none() { 60 } else { frames },
+                script_path: script,
+                flythrough,
+                out_dir,
+                pfm_out,
+            };
+            run_headless(&scene, &cam, w as u32, h as u32, config, &opts)
+                .unwrap_or_else(|e| {
+                    eprintln!("headless viewer error: {e}");
+                    std::process::exit(1);
+                });
+            return Ok(());
+        }
+
+        #[cfg(feature = "viewer")]
+        {
+            run_windowed(scene, cam, w as u32, h as u32, config).unwrap_or_else(|e| {
+                eprintln!("viewer error: {e}");
+                std::process::exit(1);
+            });
+            Ok(())
+        }
+        #[cfg(not(feature = "viewer"))]
+        unreachable!()
+    }
+}
+
 fn main() -> std::io::Result<()> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.first().map(String::as_str) == Some("view") {
+        return run_view_subcommand(&raw_args[1..]);
+    }
+
     let args = parse_args();
     if let Some((ref path_a, ref path_b)) = args.compare {
         return run_compare(path_a, path_b);
@@ -570,61 +620,17 @@ fn main() -> std::io::Result<()> {
 
     let t_build = Instant::now();
     let aspect = w as f64 / h as f64;
-    let (mut scene, mut cam, scene_env_path, scene_env_intensity, scene_label) =
-        if let Some(ref sf_path) = args.scene_file {
-            let loaded = load_scene_file(Path::new(sf_path), aspect, scene_accel)
-                .unwrap_or_else(|e| panic!("failed to load scene file {sf_path}: {e}"));
-            let label = Path::new(sf_path)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("scene")
-                .to_string();
-            (
-                loaded.scene,
-                loaded.camera,
-                loaded.env_path,
-                loaded.env_intensity,
-                label,
-            )
-        } else {
-            let (sc, cm) = match args.scene.as_str() {
-                "demo" => (demo_scene(2026, scene_accel), demo_camera(aspect)),
-                "field" => (field_scene(args.spheres, 2026, scene_accel), field_camera(aspect)),
-                "cornell" => (cornell_scene(scene_accel), cornell_camera(aspect)),
-                "cornell-diffuse" => (cornell_diffuse_scene(scene_accel), cornell_camera(aspect)),
-                "cornell-mesh" => (cornell_mesh_scene(scene_accel), cornell_mesh_camera(aspect)),
-                "materials" => (materials_scene(scene_accel), materials_camera(aspect)),
-                "diffuse-env" => (diffuse_env_scene(scene_accel), diffuse_env_camera(aspect)),
-                other => panic!(
-                    "unknown scene {other} (use demo, field, cornell, cornell-diffuse, cornell-mesh, materials, or diffuse-env)"
-                ),
-            };
-            (sc, cm, None, 1.0, args.scene.clone())
-        };
-
-    let effective_env_path = args.env.as_deref().or(scene_env_path.as_deref());
-    let env_map = effective_env_path.map(|p| {
-        let e = EnvMap::load_hdr(Path::new(p)).unwrap_or_else(|err| panic!("{err}"));
-        let intensity = if args.env.is_some() {
-            args.env_intensity
-        } else {
-            scene_env_intensity
-        };
-        eprintln!("loaded HDR env {} ({}x{}, intensity={})", p, e.width, e.height, intensity);
-        Arc::new(e)
-    });
-    let final_env_intensity = if args.env.is_some() {
-        args.env_intensity
-    } else {
-        scene_env_intensity
-    };
-
-    if args.no_dof {
-        cam = cam.without_dof();
-    }
-    scene = scene
-        .with_env(env_map, final_env_intensity)
-        .with_integrator(args.integrator);
+    let (scene, cam, effective_env_path, scene_label) = load_configured_scene(
+        &args.scene,
+        args.scene_file.as_deref(),
+        args.spheres,
+        aspect,
+        scene_accel,
+        args.env.as_deref(),
+        args.env_intensity,
+        args.no_dof,
+        args.integrator,
+    );
 
     if let Some(ref json_path) = args.export_scene {
         let json = scene.to_json_with_meshes(
@@ -635,7 +641,7 @@ fn main() -> std::io::Result<()> {
                 height: h,
                 samples: args.samples,
                 depth: args.depth,
-                env_path: effective_env_path,
+                env_path: effective_env_path.as_deref(),
             },
             Some(Path::new(json_path)),
         )?;

@@ -6,11 +6,13 @@ edition = "2021"
 [features]
 default = []
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+viewer = ["gpu", "dep:winit"]
 
 [dependencies]
 wgpu = { version = "31", optional = true }
 pollster = { version = "1", optional = true }
 bytemuck = { version = "1", features = ["derive"], optional = true }
+winit = { version = "0.30", optional = true }
 
 [profile.release]
 opt-level = 3

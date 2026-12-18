@@ -3,7 +3,10 @@
 //! passes, suitable for per-frame interactive viewing) as well as standalone
 //! `AovBuffers` for testing and offline parity checks.
 
-use crate::denoise::{AovBuffers, DenoiseConfig};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::denoise::AovBuffers;
+use crate::denoise::DenoiseConfig;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::vec3::Color;
 use bytemuck::{Pod, Zeroable};
 use std::num::NonZeroU64;
@@ -49,6 +52,7 @@ pub struct GpuDenoiser {
     pong_buf: wgpu::Buffer,
     depth_grad_buf: wgpu::Buffer,
     output_buf: wgpu::Buffer,
+    #[cfg(not(target_arch = "wasm32"))]
     readback_buf: wgpu::Buffer,
 }
 
@@ -91,6 +95,7 @@ impl GpuDenoiser {
         let depth_grad_buf = make_rw("denoise-depth-grad", vec2_size, false);
         let output_buf = make_rw("denoise-output", vec4_size, true);
 
+        #[cfg(not(target_arch = "wasm32"))]
         let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("denoise-readback"),
             size: vec4_size,
@@ -171,6 +176,7 @@ impl GpuDenoiser {
             pong_buf,
             depth_grad_buf,
             output_buf,
+            #[cfg(not(target_arch = "wasm32"))]
             readback_buf,
         }
     }
@@ -283,13 +289,28 @@ impl GpuDenoiser {
         cfg: &DenoiseConfig,
         variance_is_ready: bool,
     ) {
+        self.encode_with_timestamps(encoder, queue, target, sample_count, cfg, variance_is_ready, None);
+    }
+
+    /// Same as `encode`, with optional GPU timestamp writes around the denoiser compute pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with_timestamps(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        queue: &wgpu::Queue,
+        target: &DenoiseTarget,
+        sample_count: u32,
+        cfg: &DenoiseConfig,
+        variance_is_ready: bool,
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) {
         let iters = self.write_uniform_slots(queue, sample_count, cfg, variance_is_ready);
         let wg_x = self.width.div_ceil(8);
         let wg_y = self.height.div_ceil(8);
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("denoise-pass"),
-            timestamp_writes: None,
+            timestamp_writes,
         });
 
         pass.set_pipeline(&self.prepare_pipeline);
@@ -313,6 +334,7 @@ impl GpuDenoiser {
     }
 
     /// Execute the denoiser on `target` and wait for GPU completion.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn run(
         &self,
         device: &wgpu::Device,
@@ -338,11 +360,13 @@ impl GpuDenoiser {
     }
 
     /// Read back the denoised linear RGB image from `output_buf`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn read_output(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<Color> {
         pollster::block_on(self.read_output_async(device, queue))
     }
 
     /// Async readback of the denoised linear RGB image.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn read_output_async(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<Color> {
         let size = (self.width as u64) * (self.height as u64) * 16;
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -376,6 +400,7 @@ impl GpuDenoiser {
 
     /// Upload standalone `AovBuffers`, run the GPU denoiser, and read back the
     /// denoised pixels (used for CPU-vs-GPU numerical equivalence tests).
+    #[cfg(not(target_arch = "wasm32"))]
     #[allow(dead_code)]
     pub fn denoise_aovs(
         &self,

@@ -299,16 +299,50 @@ pub fn load_obj(path: &Path) -> Result<ObjMesh, String> {
     let bytes = std::fs::read(path)
         .map_err(|e| format!("failed to read OBJ {}: {e}", path.display()))?;
     let obj_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    parse_obj_bytes(&bytes, obj_dir, true)
+    parse_obj_with_assets(&bytes, obj_dir, |p| {
+        if p.exists() {
+            std::fs::read(p)
+                .map(Some)
+                .map_err(|e| format!("failed to read {}: {e}", p.display()))
+        } else {
+            Ok(None)
+        }
+    })
 }
 
 /// Parse Wavefront OBJ from bytes, optionally loading `.mtl` and `map_Kd` files relative to `base_dir`.
 #[allow(dead_code)]
 pub fn parse_obj_str(text: &str, base_dir: &Path) -> Result<ObjMesh, String> {
-    parse_obj_bytes(text.as_bytes(), base_dir, true)
+    parse_obj_with_assets(text.as_bytes(), base_dir, |p| {
+        if p.exists() {
+            std::fs::read(p)
+                .map(Some)
+                .map_err(|e| format!("failed to read {}: {e}", p.display()))
+        } else {
+            Ok(None)
+        }
+    })
 }
 
-fn parse_obj_bytes(bytes: &[u8], base_dir: &Path, load_external_files: bool) -> Result<ObjMesh, String> {
+/// Parse Wavefront OBJ from bytes using a caller-provided asset loader (no direct filesystem access).
+pub fn parse_obj_with_assets<F>(
+    bytes: &[u8],
+    base_dir: &Path,
+    mut load_asset: F,
+) -> Result<ObjMesh, String>
+where
+    F: FnMut(&Path) -> Result<Option<Vec<u8>>, String>,
+{
+    parse_obj_bytes(bytes, base_dir, &mut load_asset)
+}
+
+type AssetLoader<'a> = dyn FnMut(&Path) -> Result<Option<Vec<u8>>, String> + 'a;
+
+fn parse_obj_bytes(
+    bytes: &[u8],
+    base_dir: &Path,
+    load_asset: &mut AssetLoader<'_>,
+) -> Result<ObjMesh, String> {
     let mut positions: Vec<Point> = Vec::new();
     let mut texcoords: Vec<[f64; 2]> = Vec::new();
     let mut normals: Vec<Vec3> = Vec::new();
@@ -438,48 +472,55 @@ fn parse_obj_bytes(bytes: &[u8], base_dir: &Path, load_external_files: bool) -> 
                 }
             }
             "mtllib" => {
-                if load_external_files {
-                    let rel = line["mtllib".len()..].trim().replace('\\', "/");
-                    let mtl_path = base_dir.join(rel);
-                    if mtl_path.exists() {
-                        let mtl_text = std::fs::read_to_string(&mtl_path)
-                            .map_err(|e| format!("failed to read MTL {}: {e}", mtl_path.display()))?;
-                        let mtl_dir = mtl_path.parent().unwrap_or(base_dir);
-                        parse_mtl_str(&mtl_text, mtl_dir, &mut materials)?;
-                    }
+                let rel = line["mtllib".len()..].trim().replace('\\', "/");
+                let mtl_path = base_dir.join(rel);
+                if let Some(mtl_bytes) = load_asset(&mtl_path)? {
+                    let mtl_text = String::from_utf8(mtl_bytes)
+                        .map_err(|e| format!("invalid UTF-8 in MTL {}: {e}", mtl_path.display()))?;
+                    let mtl_dir = mtl_path.parent().unwrap_or(base_dir);
+                    parse_mtl_str(&mtl_text, mtl_dir, &mut materials)?;
                 }
             }
             "usemtl" => {
                 let name = line["usemtl".len()..].trim();
                 if let Some(pm) = materials.get(name) {
                     active_mat = pm.material;
-                    let kd_opt = pm.map_kd.as_ref().filter(|p| load_external_files && p.exists()).cloned();
-                    let d_opt = pm.map_d.as_ref().filter(|p| load_external_files && p.exists()).cloned();
-                    if kd_opt.is_none() && d_opt.is_none() {
+                    let kd_bytes = match pm.map_kd.as_ref() {
+                        Some(p) => load_asset(p)?.map(|b| (p.clone(), b)),
+                        None => None,
+                    };
+                    let d_bytes = match pm.map_d.as_ref() {
+                        Some(p) => load_asset(p)?.map(|b| (p.clone(), b)),
+                        None => None,
+                    };
+                    if kd_bytes.is_none() && d_bytes.is_none() {
                         active_tex = None;
                         active_has_alpha = false;
                     } else {
-                        let key = (kd_opt.clone(), d_opt.clone());
+                        let key = (
+                            kd_bytes.as_ref().map(|(p, _)| p.clone()),
+                            d_bytes.as_ref().map(|(p, _)| p.clone()),
+                        );
                         if let Some(&(id, ha)) = tex_cache.get(&key) {
                             active_tex = Some(id);
                             active_has_alpha = ha;
                         } else {
-                            let (tex, label_path, ha) = match (kd_opt, d_opt) {
-                                (Some(kd), Some(dp)) => {
-                                    let mut t = Texture::load(&kd)?;
-                                    let mask = Texture::load(&dp)?;
+                            let (tex, label_path, ha) = match (kd_bytes, d_bytes) {
+                                (Some((kd_p, kd_b)), Some((d_p, d_b))) => {
+                                    let mut t = Texture::parse(&kd_b, &kd_p)?;
+                                    let mask = Texture::parse(&d_b, &d_p)?;
                                     t.apply_opacity_mask(&mask);
-                                    (t, kd.to_string_lossy().into_owned(), true)
+                                    (t, kd_p.to_string_lossy().into_owned(), true)
                                 }
-                                (Some(kd), None) => {
-                                    let t = Texture::load(&kd)?;
-                                    (t, kd.to_string_lossy().into_owned(), false)
+                                (Some((kd_p, kd_b)), None) => {
+                                    let t = Texture::parse(&kd_b, &kd_p)?;
+                                    (t, kd_p.to_string_lossy().into_owned(), false)
                                 }
-                                (None, Some(dp)) => {
-                                    let mask = Texture::load(&dp)?;
+                                (None, Some((d_p, d_b))) => {
+                                    let mask = Texture::parse(&d_b, &d_p)?;
                                     (
                                         Texture::from_opacity_mask(&mask),
-                                        dp.to_string_lossy().into_owned(),
+                                        d_p.to_string_lossy().into_owned(),
                                         true,
                                     )
                                 }

@@ -1014,6 +1014,248 @@ pub fn decode_tga(bytes: &[u8]) -> Result<Texture, String> {
     })
 }
 
+/// Gamma-correct (gamma 2) and clamp a linear color to 0..255.
+pub fn to_rgb(c: Color) -> [u8; 3] {
+    let f = |x: f64| (x.max(0.0).sqrt().min(0.999) * 256.0) as u8;
+    [f(c.x), f(c.y), f(c.z)]
+}
+
+/// ACES filmic tonemap + IEC 61966-2-1 sRGB encoding (matches display shader).
+pub fn tonemap_aces_srgb(c: Color, exposure_ev: f64) -> [u8; 3] {
+    let scale = exposure_ev.exp2();
+    let tm = |x: f64| -> u8 {
+        let v = (x * scale).max(0.0);
+        let mapped = ((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14)).clamp(0.0, 1.0);
+        let srgb = if mapped <= 0.003_130_8 {
+            mapped * 12.92
+        } else {
+            1.055 * mapped.powf(1.0 / 2.4) - 0.055
+        };
+        (srgb.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+    };
+    [tm(c.x), tm(c.y), tm(c.z)]
+}
+
+pub struct PpmImage {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+}
+
+pub fn parse_ppm(bytes: &[u8]) -> Result<PpmImage, String> {
+    let mut pos = 0;
+    let next_token = |pos: &mut usize| -> Result<String, String> {
+        loop {
+            while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+                *pos += 1;
+            }
+            if *pos < bytes.len() && bytes[*pos] == b'#' {
+                while *pos < bytes.len() && bytes[*pos] != b'\n' {
+                    *pos += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        let start = *pos;
+        while *pos < bytes.len() && !bytes[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        }
+        if start == *pos {
+            return Err("unexpected EOF in PPM header".into());
+        }
+        String::from_utf8(bytes[start..*pos].to_vec())
+            .map_err(|e| format!("invalid UTF-8 in PPM header: {e}"))
+    };
+
+    let magic = next_token(&mut pos)?;
+    if magic != "P6" {
+        return Err(format!("expected P6 PPM, got {magic}"));
+    }
+    let width: usize = next_token(&mut pos)?
+        .parse()
+        .map_err(|e| format!("invalid PPM width: {e}"))?;
+    let height: usize = next_token(&mut pos)?
+        .parse()
+        .map_err(|e| format!("invalid PPM height: {e}"))?;
+    let maxval: usize = next_token(&mut pos)?
+        .parse()
+        .map_err(|e| format!("invalid PPM maxval: {e}"))?;
+    if maxval != 255 {
+        return Err(format!("expected PPM maxval 255, got {maxval}"));
+    }
+    if pos >= bytes.len() || !bytes[pos].is_ascii_whitespace() {
+        return Err("missing whitespace before PPM pixel data".into());
+    }
+    pos += 1;
+    let expected = width * height * 3;
+    let data = &bytes[pos..];
+    if data.len() != expected {
+        return Err(format!(
+            "PPM pixel byte length mismatch: expected {expected}, got {}",
+            data.len()
+        ));
+    }
+    Ok(PpmImage {
+        width,
+        height,
+        pixels: data.to_vec(),
+    })
+}
+
+pub struct PpmDiff {
+    pub rmse_norm: f64,
+    pub rmse_u8: f64,
+    pub mean_abs_diff: [f64; 3],
+    pub max_abs_diff_u8: u8,
+}
+
+pub fn compare_ppm_bytes(a: &[u8], b: &[u8]) -> PpmDiff {
+    let mut sq_sum = 0.0f64;
+    let mut abs_sum = [0.0f64; 3];
+    let mut max_diff = 0u8;
+    let px_count = a.len() / 3;
+    for i in 0..px_count {
+        for c in 0..3 {
+            let va = a[i * 3 + c] as f64;
+            let vb = b[i * 3 + c] as f64;
+            let diff = (va - vb).abs();
+            sq_sum += diff * diff;
+            abs_sum[c] += diff;
+            max_diff = max_diff.max(diff as u8);
+        }
+    }
+    let rmse_u8 = (sq_sum / a.len() as f64).sqrt();
+    PpmDiff {
+        rmse_norm: rmse_u8 / 255.0,
+        rmse_u8,
+        mean_abs_diff: [
+            abs_sum[0] / (px_count as f64 * 255.0),
+            abs_sum[1] / (px_count as f64 * 255.0),
+            abs_sum[2] / (px_count as f64 * 255.0),
+        ],
+        max_abs_diff_u8: max_diff,
+    }
+}
+
+/// Encode linear RGB pixels (top-to-bottom) as binary PFM (`PF`, little-endian `-1.0`,
+/// stored bottom-to-top per the Netpbm PFM convention).
+pub fn write_pfm<W: std::io::Write>(
+    out: &mut W,
+    w: usize,
+    h: usize,
+    pixels: &[Color],
+) -> std::io::Result<()> {
+    write!(out, "PF\n{w} {h}\n-1.0\n")?;
+    for j in (0..h).rev() {
+        let row = &pixels[j * w..(j + 1) * w];
+        for c in row {
+            out.write_all(&(c.x as f32).to_le_bytes())?;
+            out.write_all(&(c.y as f32).to_le_bytes())?;
+            out.write_all(&(c.z as f32).to_le_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+pub fn write_ppm_rgb_file(path: &Path, w: usize, h: usize, rgb: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    write!(out, "P6\n{w} {h}\n255\n")?;
+    out.write_all(rgb)
+}
+
+pub struct PfmImage {
+    pub width: usize,
+    pub height: usize,
+    /// Top-to-bottom linear RGB pixels.
+    pub pixels: Vec<[f32; 3]>,
+}
+
+pub fn parse_pfm(bytes: &[u8]) -> Result<PfmImage, String> {
+    let mut lines = Vec::new();
+    let mut pos = 0usize;
+    for _ in 0..3 {
+        let start = pos;
+        while pos < bytes.len() && bytes[pos] != b'\n' {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return Err("unexpected EOF in PFM header".into());
+        }
+        let s = std::str::from_utf8(&bytes[start..pos])
+            .map_err(|e| format!("invalid UTF-8 in PFM header: {e}"))?
+            .trim();
+        lines.push(s);
+        pos += 1;
+    }
+    if lines[0] != "PF" {
+        return Err(format!("expected PF PFM, got {:?}", lines[0]));
+    }
+    let dims: Vec<&str> = lines[1].split_whitespace().collect();
+    if dims.len() != 2 {
+        return Err(format!("invalid PFM dimensions line: {:?}", lines[1]));
+    }
+    let width: usize = dims[0].parse().map_err(|e| format!("invalid PFM width: {e}"))?;
+    let height: usize = dims[1]
+        .parse()
+        .map_err(|e| format!("invalid PFM height: {e}"))?;
+    let scale: f32 = lines[2]
+        .parse()
+        .map_err(|e| format!("invalid PFM scale: {e}"))?;
+    if scale == 0.0 || !scale.is_finite() {
+        return Err(format!("invalid PFM scale: {scale}"));
+    }
+    let little_endian = scale < 0.0;
+    let abs_scale = scale.abs();
+    let data = &bytes[pos..];
+    let expected = width * height * 12;
+    if data.len() != expected {
+        return Err(format!(
+            "PFM pixel byte length mismatch: expected {expected}, got {}",
+            data.len()
+        ));
+    }
+    let mut pixels = vec![[0.0f32; 3]; width * height];
+    for j in 0..height {
+        let dst_row = height - 1 - j;
+        for i in 0..width {
+            let off = (j * width + i) * 12;
+            let mut rgb = [0.0f32; 3];
+            for c in 0..3 {
+                let b: [u8; 4] = data[off + c * 4..off + (c + 1) * 4].try_into().unwrap();
+                let v = if little_endian {
+                    f32::from_le_bytes(b)
+                } else {
+                    f32::from_be_bytes(b)
+                };
+                rgb[c] = v * abs_scale;
+            }
+            pixels[dst_row * width + i] = rgb;
+        }
+    }
+    Ok(PfmImage {
+        width,
+        height,
+        pixels,
+    })
+}
+
+pub fn write_pfm_file(path: &str, w: usize, h: usize, pixels: &[Color]) -> std::io::Result<()> {
+    if let Some(parent) = Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    write_pfm(&mut out, w, h, pixels)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
