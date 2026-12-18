@@ -1,0 +1,542 @@
+import init, {
+  CpuCoordinator,
+  WebGpuViewer,
+  init_panic_hook,
+} from "./pkg/raytracer_web.js";
+
+const WASM_URL = "./pkg/raytracer_web_bg.wasm";
+
+const els = {
+  canvas: document.getElementById("rt-canvas"),
+  viewportWrap: document.getElementById("viewport-wrap"),
+  backendBanner: document.getElementById("backend-banner"),
+  adapterInfo: document.getElementById("adapter-info"),
+  loadingOverlay: document.getElementById("loading-overlay"),
+  loadingText: document.getElementById("loading-text"),
+  sceneSelect: document.getElementById("scene-select"),
+  integratorSelect: document.getElementById("integrator-select"),
+  denoiseToggle: document.getElementById("denoise-toggle"),
+  exposureSlider: document.getElementById("exposure-slider"),
+  exposureValue: document.getElementById("exposure-value"),
+  scaleSlider: document.getElementById("scale-slider"),
+  scaleValue: document.getElementById("scale-value"),
+  savePngBtn: document.getElementById("save-png-btn"),
+  resetBtn: document.getElementById("reset-btn"),
+  statSpp: document.getElementById("stat-spp"),
+  statFps: document.getElementById("stat-fps"),
+  statMrays: document.getElementById("stat-mrays"),
+  statRes: document.getElementById("stat-res"),
+  statMode: document.getElementById("stat-mode"),
+};
+
+const assetCache = new Map();
+
+async function fetchAssetBytes(url) {
+  if (assetCache.has(url)) {
+    return assetCache.get(url);
+  }
+  const resp = await fetch(url);
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch ${url}: HTTP ${resp.status}`);
+  }
+  const buf = new Uint8Array(await resp.arrayBuffer());
+  assetCache.set(url, buf);
+  return buf;
+}
+
+async function loadSceneAssets(sceneId) {
+  let hdrBytes = undefined;
+  let bunnyBytes = undefined;
+  if (sceneId === "materials" || sceneId === "bunny") {
+    setLoading(true, "Fetching HDR environment map…");
+    hdrBytes = await fetchAssetBytes("./assets/venice_sunset_1k.hdr");
+  }
+  if (sceneId === "bunny") {
+    setLoading(true, "Fetching Stanford Bunny mesh…");
+    bunnyBytes = await fetchAssetBytes("./assets/bunny.rtmesh");
+  }
+  return { hdrBytes, bunnyBytes };
+}
+
+function setLoading(show, text = "Loading…") {
+  els.loadingText.textContent = text;
+  els.loadingOverlay.classList.toggle("hidden", !show);
+}
+
+function computeCanvasSize(scale) {
+  const rect = els.viewportWrap.getBoundingClientRect();
+  const baseW = Math.max(320, Math.min(1280, Math.round(rect.width || 960)));
+  const baseH = Math.max(180, Math.round((baseW * 9) / 16));
+  const w = Math.max(160, Math.round(baseW * scale));
+  const h = Math.max(90, Math.round(baseH * scale));
+  return { w, h };
+}
+
+function saveCanvasPng(canvas, sceneId, spp) {
+  canvas.toBlob((blob) => {
+    if (!blob) return;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `raytracer-${sceneId}-${spp}spp.png`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }, "image/png");
+}
+
+function updateStatsUi(stats) {
+  els.statSpp.textContent = String(stats.spp);
+  els.statFps.textContent = stats.fps.toFixed(1);
+  els.statMrays.textContent = `${stats.mrays_per_sec.toFixed(2)} Mrays/s`;
+  els.statMode.textContent = stats.orbit_mode ? "orbit" : "fly";
+  els.denoiseToggle.checked = stats.denoiser_enabled;
+  if (els.integratorSelect.value !== stats.integrator) {
+    els.integratorSelect.value = stats.integrator;
+  }
+  const ev = Number(stats.exposure_ev);
+  if (Math.abs(parseFloat(els.exposureSlider.value) - ev) > 0.01) {
+    els.exposureSlider.value = ev.toFixed(1);
+  }
+  els.exposureValue.textContent = `${ev >= 0 ? "+" : ""}${ev.toFixed(2)} EV`;
+}
+
+async function main() {
+  const params = new URLSearchParams(window.location.search);
+  const forceCpu = params.get("backend") === "cpu";
+  const initialScene = els.sceneSelect.querySelector(`option[value="${params.get("scene")}"]`)
+    ? params.get("scene")
+    : "demo";
+  els.sceneSelect.value = initialScene;
+
+  await init(WASM_URL);
+  init_panic_hook();
+
+  let scale = parseFloat(els.scaleSlider.value);
+  let { w, h } = computeCanvasSize(scale);
+  els.canvas.width = w;
+  els.canvas.height = h;
+  els.statRes.textContent = `${w}×${h}`;
+
+  let backendMode = "cpu";
+  let gpuViewer = null;
+  let cpuCoord = null;
+  let cpuCtx2d = null;
+  let workers = [];
+  let pendingWorkers = 0;
+  let passStartMs = 0;
+  let sceneSwitching = false;
+  let pendingPngSave = false;
+  let activeSceneId = initialScene;
+  let fallbackReason = forceCpu ? "forced via ?backend=cpu" : "WebGPU unavailable";
+
+  const initialAssets = await loadSceneAssets(initialScene);
+
+  let gpuAdapterLabel = "";
+  if (!forceCpu && navigator.gpu) {
+    try {
+      const probeAdapter = await navigator.gpu.requestAdapter({
+        powerPreference: "high-performance",
+      });
+      if (!probeAdapter) {
+        fallbackReason = "no WebGPU adapter";
+      } else {
+        const info = probeAdapter.info || {};
+        gpuAdapterLabel =
+          info.description ||
+          [info.vendor, info.architecture, info.device].filter(Boolean).join(" ") ||
+          "";
+        setLoading(true, "Compiling WGSL shaders & building BVH…");
+        gpuViewer = await WebGpuViewer.create(
+          els.canvas,
+          initialScene,
+          w,
+          h,
+          initialAssets.hdrBytes,
+          initialAssets.bunnyBytes
+        );
+        backendMode = "webgpu";
+      }
+    } catch (err) {
+      console.warn("WebGPU init failed, falling back to CPU workers:", err);
+      fallbackReason = "WebGPU init failed";
+      // Replace canvas so 2d context can be acquired cleanly if webgpu locked it
+      const fresh = els.canvas.cloneNode(false);
+      els.canvas.replaceWith(fresh);
+      els.canvas = fresh;
+    }
+  }
+
+  if (backendMode === "webgpu") {
+    const adapterName = gpuAdapterLabel
+      ? `${gpuAdapterLabel} (WebGPU)`
+      : gpuViewer.adapter_name();
+    els.backendBanner.textContent = "Backend: WebGPU";
+    els.backendBanner.className = "banner banner-webgpu";
+    els.adapterInfo.textContent = adapterName;
+  } else {
+    // Default CPU scale slightly lighter on first load if user didn't drag it, or keep current
+    const numWorkers = Math.max(1, navigator.hardwareConcurrency || 4);
+    els.backendBanner.textContent = `Backend: CPU (${numWorkers} Web Workers — ${fallbackReason})`;
+    els.backendBanner.className = "banner banner-cpu";
+    els.adapterInfo.textContent = `${numWorkers} WASM Workers`;
+
+    setLoading(true, `Starting ${numWorkers} CPU Web Workers…`);
+    cpuCtx2d = els.canvas.getContext("2d");
+    cpuCoord = new CpuCoordinator(
+      initialScene,
+      w,
+      h,
+      initialAssets.hdrBytes,
+      initialAssets.bunnyBytes
+    );
+
+    workers = await Promise.all(
+      Array.from({ length: numWorkers }, (_, idx) => {
+        return new Promise((resolve, reject) => {
+          const worker = new Worker("./worker.js", { type: "module" });
+          const onMsg = (ev) => {
+            if (ev.data.type === "ready") {
+              worker.removeEventListener("message", onMsg);
+              resolve(worker);
+            } else if (ev.data.type === "error") {
+              reject(new Error(ev.data.error));
+            }
+          };
+          worker.addEventListener("message", onMsg);
+          worker.onerror = (err) => reject(err);
+          worker.postMessage({ type: "init", workerId: idx, wasmUrl: WASM_URL });
+        });
+      })
+    );
+
+    let sceneReqId = 1;
+    async function broadcastSceneToWorkers(sceneId, assets) {
+      const reqId = ++sceneReqId;
+      const aspect = els.canvas.width / els.canvas.height;
+      await Promise.all(
+        workers.map((worker) => {
+          return new Promise((resolve, reject) => {
+            const onMsg = (ev) => {
+              if (ev.data.type === "scene_ready" && ev.data.requestId === reqId) {
+                worker.removeEventListener("message", onMsg);
+                resolve();
+              } else if (ev.data.type === "error" && ev.data.requestId === reqId) {
+                worker.removeEventListener("message", onMsg);
+                reject(new Error(ev.data.error));
+              }
+            };
+            worker.addEventListener("message", onMsg);
+            const hdrCopy = assets.hdrBytes ? assets.hdrBytes.slice().buffer : null;
+            const bunnyCopy = assets.bunnyBytes ? assets.bunnyBytes.slice().buffer : null;
+            const transfers = [];
+            if (hdrCopy) transfers.push(hdrCopy);
+            if (bunnyCopy) transfers.push(bunnyCopy);
+            worker.postMessage(
+              {
+                type: "set_scene",
+                requestId: reqId,
+                sceneId,
+                aspect,
+                hdrBytes: hdrCopy,
+                bunnyBytes: bunnyCopy,
+              },
+              transfers
+            );
+          });
+        })
+      );
+    }
+
+    function paintCpuCanvas() {
+      const cw = els.canvas.width;
+      const ch = els.canvas.height;
+      const rgba = cpuCoord.tonemap_rgba();
+      const imgData = new ImageData(new Uint8ClampedArray(rgba.buffer), cw, ch);
+      cpuCtx2d.putImageData(imgData, 0, 0);
+    }
+
+    function dispatchCpuPass() {
+      if (sceneSwitching || pendingWorkers > 0) return;
+      const generation = cpuCoord.generation();
+      const passIdx = cpuCoord.pass_idx();
+      const integratorId = cpuCoord.integrator_id();
+      const camParams = cpuCoord.camera_params();
+      const cw = els.canvas.width;
+      const ch = els.canvas.height;
+      passStartMs = performance.now();
+      pendingWorkers = workers.length;
+
+      for (let id = 0; id < workers.length; id++) {
+        workers[id].postMessage({
+          type: "render",
+          workerId: id,
+          numWorkers: workers.length,
+          width: cw,
+          height: ch,
+          generation,
+          passIdx,
+          spp: 1,
+          integratorId,
+          camParams,
+        });
+      }
+    }
+
+    for (const worker of workers) {
+      worker.addEventListener("message", (ev) => {
+        const msg = ev.data;
+        if (msg.type !== "rows_done") return;
+        if (msg.generation !== cpuCoord.generation()) {
+          // Stale pass from before reset/movement
+          if (pendingWorkers > 0) pendingWorkers--;
+          if (pendingWorkers === 0 && !sceneSwitching) {
+            dispatchCpuPass();
+          }
+          return;
+        }
+        cpuCoord.ingest_worker_rows(
+          msg.generation,
+          msg.workerId,
+          workers.length,
+          msg.spp,
+          new Float32Array(msg.rgbBuffer),
+          new Float32Array(msg.aovBuffer),
+          msg.rays
+        );
+        pendingWorkers--;
+        if (pendingWorkers === 0) {
+          cpuCoord.finish_pass(performance.now() - passStartMs);
+          paintCpuCanvas();
+          const stats = cpuCoord.stats();
+          updateStatsUi(stats);
+          if (pendingPngSave || stats.screenshot_requested) {
+            pendingPngSave = false;
+            saveCanvasPng(els.canvas, activeSceneId, stats.spp);
+          }
+          if (!sceneSwitching) {
+            setTimeout(dispatchCpuPass, 0);
+          }
+        }
+      });
+    }
+
+    // Store helper on window-local closure for scene switching / resize
+    main._cpuHooks = { broadcastSceneToWorkers, dispatchCpuPass, paintCpuCanvas };
+    setLoading(true, "Building BVH in CPU workers…");
+    await broadcastSceneToWorkers(initialScene, initialAssets);
+    dispatchCpuPass();
+  }
+
+  setLoading(false);
+
+  const activeController = () => (backendMode === "webgpu" ? gpuViewer : cpuCoord);
+
+  function bindInputListeners(canvas) {
+    canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+    canvas.addEventListener("mousedown", (e) => {
+      canvas.focus();
+      activeController().on_mouse_button(e.button, true);
+    });
+
+    window.addEventListener("mouseup", (e) => {
+      activeController().on_mouse_button(e.button, false);
+    });
+
+    window.addEventListener("mousemove", (e) => {
+      const rect = els.canvas.getBoundingClientRect();
+      activeController().on_pointer_move(e.clientX - rect.left, e.clientY - rect.top);
+    });
+
+    canvas.addEventListener(
+      "wheel",
+      (e) => {
+        e.preventDefault();
+        const deltaLines = e.deltaMode === 1 ? -e.deltaY : -e.deltaY / 40.0;
+        activeController().on_wheel(deltaLines);
+      },
+      { passive: false }
+    );
+
+    let lastTouch = null;
+    canvas.addEventListener(
+      "touchstart",
+      (e) => {
+        if (e.touches.length === 1) {
+          lastTouch = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+        }
+      },
+      { passive: true }
+    );
+
+    canvas.addEventListener(
+      "touchmove",
+      (e) => {
+        if (e.touches.length === 1 && lastTouch) {
+          e.preventDefault();
+          const t = e.touches[0];
+          const dx = t.clientX - lastTouch.x;
+          const dy = t.clientY - lastTouch.y;
+          lastTouch = { x: t.clientX, y: t.clientY };
+          activeController().on_touch_drag(dx, dy);
+        }
+      },
+      { passive: false }
+    );
+
+    canvas.addEventListener("touchend", () => {
+      lastTouch = null;
+    });
+    canvas.addEventListener("touchcancel", () => {
+      lastTouch = null;
+    });
+  }
+
+  bindInputListeners(els.canvas);
+
+  window.addEventListener("keydown", (e) => {
+    const tag = e.target?.tagName;
+    if (tag === "SELECT" || tag === "INPUT") {
+      return;
+    }
+    if (activeController().on_key(e.code, true)) {
+      if (["Equal", "Minus", "BracketLeft", "BracketRight"].includes(e.code)) {
+        e.preventDefault();
+      }
+      if (backendMode === "cpu" && (e.code === "KeyF" || e.code === "Equal" || e.code === "Minus")) {
+        main._cpuHooks.paintCpuCanvas();
+        const st = cpuCoord.stats();
+        updateStatsUi(st);
+      }
+    }
+  });
+
+  window.addEventListener("keyup", (e) => {
+    activeController().on_key(e.code, false);
+  });
+
+  function applyResize() {
+    const sz = computeCanvasSize(scale);
+    if (sz.w === els.canvas.width && sz.h === els.canvas.height) return;
+    els.canvas.width = sz.w;
+    els.canvas.height = sz.h;
+    els.statRes.textContent = `${sz.w}×${sz.h}`;
+    activeController().resize(sz.w, sz.h);
+    if (backendMode === "cpu") {
+      cpuCoord.consume_reset();
+      if (pendingWorkers === 0) main._cpuHooks.dispatchCpuPass();
+    }
+  }
+
+  window.addEventListener("resize", applyResize);
+
+  els.scaleSlider.addEventListener("input", () => {
+    scale = parseFloat(els.scaleSlider.value);
+    els.scaleValue.textContent = `${Math.round(scale * 100)}%`;
+    applyResize();
+  });
+
+  els.denoiseToggle.addEventListener("change", () => {
+    activeController().set_denoiser(els.denoiseToggle.checked);
+    if (backendMode === "cpu") {
+      main._cpuHooks.paintCpuCanvas();
+    }
+  });
+
+  els.integratorSelect.addEventListener("change", () => {
+    activeController().set_integrator(els.integratorSelect.value);
+    if (backendMode === "cpu") {
+      cpuCoord.consume_reset();
+      if (pendingWorkers === 0) main._cpuHooks.dispatchCpuPass();
+    }
+  });
+
+  els.exposureSlider.addEventListener("input", () => {
+    const ev = parseFloat(els.exposureSlider.value);
+    els.exposureValue.textContent = `${ev >= 0 ? "+" : ""}${ev.toFixed(2)} EV`;
+    activeController().set_exposure_ev(ev);
+    if (backendMode === "cpu") {
+      main._cpuHooks.paintCpuCanvas();
+    }
+  });
+
+  els.resetBtn.addEventListener("click", () => {
+    activeController().reset();
+    if (backendMode === "cpu") {
+      cpuCoord.consume_reset();
+      if (pendingWorkers === 0) main._cpuHooks.dispatchCpuPass();
+    }
+  });
+
+  els.savePngBtn.addEventListener("click", () => {
+    if (backendMode === "webgpu") {
+      pendingPngSave = true;
+    } else {
+      const st = cpuCoord.stats();
+      saveCanvasPng(els.canvas, activeSceneId, st.spp);
+    }
+  });
+
+  els.sceneSelect.addEventListener("change", async () => {
+    const nextScene = els.sceneSelect.value;
+    sceneSwitching = true;
+    try {
+      const assets = await loadSceneAssets(nextScene);
+      setLoading(true, `Building ${nextScene} BVH…`);
+      if (backendMode === "webgpu") {
+        gpuViewer.switch_scene(nextScene, assets.hdrBytes, assets.bunnyBytes);
+      } else {
+        cpuCoord.switch_scene(nextScene, assets.hdrBytes, assets.bunnyBytes);
+        await main._cpuHooks.broadcastSceneToWorkers(nextScene, assets);
+      }
+      activeSceneId = nextScene;
+    } catch (err) {
+      console.error("Failed to switch scene:", err);
+      alert(`Failed to load scene ${nextScene}: ${err}`);
+      els.sceneSelect.value = activeSceneId;
+    } finally {
+      sceneSwitching = false;
+      setLoading(false);
+      if (backendMode === "cpu" && pendingWorkers === 0) {
+        main._cpuHooks.dispatchCpuPass();
+      }
+    }
+  });
+
+  let lastTs = performance.now();
+  function frameLoop(now) {
+    const dtMs = Math.max(0.1, now - lastTs);
+    lastTs = now;
+
+    if (!sceneSwitching) {
+      if (backendMode === "webgpu") {
+        const stats = gpuViewer.render_frame(dtMs);
+        if (stats) {
+          updateStatsUi(stats);
+          if (pendingPngSave || stats.screenshot_requested) {
+            pendingPngSave = false;
+            saveCanvasPng(els.canvas, activeSceneId, stats.spp);
+          }
+          stats.free();
+        }
+      } else {
+        cpuCoord.step_inputs(dtMs);
+        if (cpuCoord.consume_reset() && pendingWorkers === 0) {
+          main._cpuHooks.dispatchCpuPass();
+        }
+      }
+    }
+    requestAnimationFrame(frameLoop);
+  }
+
+  requestAnimationFrame(frameLoop);
+}
+
+main().catch((err) => {
+  console.error("Fatal viewer error:", err);
+  setLoading(false);
+  els.backendBanner.textContent = `Error: ${err.message || err}`;
+  els.backendBanner.className = "banner banner-cpu";
+});

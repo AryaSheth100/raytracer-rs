@@ -12,3 +12,5 @@ assets/*.zip
 assets/*.obj
 assets/*.mtl
 assets/*.ply
+web/dist/
+web/pkg/

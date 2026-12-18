@@ -2415,7 +2415,7 @@ pub fn render_cpu(
         for j in 0..h {
             let mut rng = Rng::new(j as u64 + 1);
             let row = &mut pixels[j * w..(j + 1) * w];
-            for i in 0..w {
+            for (i, dst) in row.iter_mut().enumerate() {
                 let mut c = Color::default();
                 for _ in 0..samples {
                     let u = (i as f64 + rng.next_f64()) / w as f64;
@@ -2427,10 +2427,10 @@ pub fn render_cpu(
                         &mut local_rays,
                     );
                 }
-                row[i] = c / samples.max(1) as f64;
+                *dst = c / samples.max(1) as f64;
             }
         }
-        return (pixels, local_rays);
+        (pixels, local_rays)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2506,7 +2506,7 @@ pub fn render_cpu_with_aovs(
         for j in 0..h {
             let mut rng = Rng::new(j as u64 + 1);
             let row = &mut accum[j * w..(j + 1) * w];
-            for i in 0..w {
+            for (i, dst) in row.iter_mut().enumerate() {
                 let mut c_sum = Color::default();
                 let mut a_sum = Color::default();
                 let mut n_sum = Vec3::default();
@@ -2539,7 +2539,7 @@ pub fn render_cpu_with_aovs(
                 } else {
                     0.0
                 };
-                row[i] = PixelAccum {
+                *dst = PixelAccum {
                     color: c_sum * inv,
                     albedo: a_sum * inv,
                     normal: n_sum * inv,

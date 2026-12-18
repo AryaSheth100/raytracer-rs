@@ -338,11 +338,109 @@ where
 
 type AssetLoader<'a> = dyn FnMut(&Path) -> Result<Option<Vec<u8>>, String> + 'a;
 
+fn parse_rtmesh_bytes(bytes: &[u8]) -> Result<ObjMesh, String> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RTM1" {
+        return Err("invalid RTM1 header".into());
+    }
+    let read_u32 = |off: usize| -> u32 {
+        u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+    };
+    let read_f32 = |off: usize| -> f32 {
+        f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+    };
+
+    let num_verts = read_u32(4) as usize;
+    let num_tris = read_u32(8) as usize;
+    let verts_bytes = num_verts
+        .checked_mul(24)
+        .ok_or("RTM1 vertex count overflow")?;
+    let tris_bytes = num_tris
+        .checked_mul(12)
+        .ok_or("RTM1 triangle count overflow")?;
+    let expected = 12usize
+        .checked_add(verts_bytes)
+        .and_then(|n| n.checked_add(tris_bytes))
+        .ok_or("RTM1 byte size overflow")?;
+    if bytes.len() != expected {
+        return Err(format!(
+            "RTM1 length mismatch: expected {expected} bytes, got {}",
+            bytes.len()
+        ));
+    }
+
+    let mut positions = Vec::with_capacity(num_verts);
+    let mut normals = Vec::with_capacity(num_verts);
+    let mut off = 12usize;
+    for _ in 0..num_verts {
+        let px = read_f32(off) as f64;
+        let py = read_f32(off + 4) as f64;
+        let pz = read_f32(off + 8) as f64;
+        let nx = read_f32(off + 12) as f64;
+        let ny = read_f32(off + 16) as f64;
+        let nz = read_f32(off + 20) as f64;
+        let n = Vec3::new(nx, ny, nz);
+        let len_sq = n.dot(n);
+        positions.push(Point::new(px, py, pz));
+        normals.push(if len_sq > 1e-24 {
+            n / len_sq.sqrt()
+        } else {
+            Vec3::default()
+        });
+        off += 24;
+    }
+
+    let default_mat = Material::Lambertian {
+        albedo: Color::new(0.7, 0.7, 0.7),
+    };
+    let mut triangles = Vec::with_capacity(num_tris);
+    for _ in 0..num_tris {
+        let i0 = read_u32(off) as usize;
+        let i1 = read_u32(off + 4) as usize;
+        let i2 = read_u32(off + 8) as usize;
+        off += 12;
+        if i0 >= num_verts || i1 >= num_verts || i2 >= num_verts {
+            return Err(format!(
+                "RTM1 triangle index out of bounds ({i0}, {i1}, {i2} >= {num_verts})"
+            ));
+        }
+        let p0 = positions[i0];
+        let p1 = positions[i1];
+        let p2 = positions[i2];
+        let cross = (p1 - p0).cross(p2 - p0);
+        if cross.dot(cross) <= 1e-30 {
+            continue;
+        }
+        triangles.push(ObjTriangle {
+            p0,
+            p1,
+            p2,
+            n0: normals[i0],
+            n1: normals[i1],
+            n2: normals[i2],
+            uv0: [0.0, 0.0],
+            uv1: [0.0, 0.0],
+            uv2: [0.0, 0.0],
+            material: default_mat,
+            tex_id: None,
+            has_alpha: false,
+        });
+    }
+
+    Ok(ObjMesh {
+        triangles,
+        textures: Vec::new(),
+        texture_paths: Vec::new(),
+    })
+}
+
 fn parse_obj_bytes(
     bytes: &[u8],
     base_dir: &Path,
     load_asset: &mut AssetLoader<'_>,
 ) -> Result<ObjMesh, String> {
+    if bytes.starts_with(b"RTM1") {
+        return parse_rtmesh_bytes(bytes);
+    }
     let mut positions: Vec<Point> = Vec::new();
     let mut texcoords: Vec<[f64; 2]> = Vec::new();
     let mut normals: Vec<Vec3> = Vec::new();
@@ -708,5 +806,50 @@ mod tests {
             Material::Emissive { color } => assert_eq!(color, Color::new(15.0, 12.0, 8.0)),
             other => panic!("unexpected bulb mapping: {other:?}"),
         }
+    }
+
+    #[test]
+    fn rtmesh_binary_format_matches_obj_vertices_and_normals() {
+        let obj = "\
+            v 0.0 0.0 0.0\n\
+            v 1.5 0.0 0.0\n\
+            v 0.0 2.0 0.0\n\
+            vn 0.0 0.0 1.0\n\
+            vn 0.0 0.6 0.8\n\
+            vn 0.6 0.0 0.8\n\
+            f 1//1 2//2 3//3\n";
+        let obj_mesh = parse_obj_str(obj, Path::new(".")).unwrap();
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"RTM1");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        let verts: [[f32; 6]; 3] = [
+            [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            [1.5, 0.0, 0.0, 0.0, 0.6, 0.8],
+            [0.0, 2.0, 0.0, 0.6, 0.0, 0.8],
+        ];
+        for v in verts {
+            for f in v {
+                buf.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        for i in [0u32, 1, 2] {
+            buf.extend_from_slice(&i.to_le_bytes());
+        }
+
+        let bin_mesh = parse_obj_with_assets(&buf, Path::new("."), |_| Ok(None)).unwrap();
+        assert_eq!(bin_mesh.triangles.len(), obj_mesh.triangles.len());
+        let t_o = &obj_mesh.triangles[0];
+        let t_b = &bin_mesh.triangles[0];
+        assert!((t_o.p0 - t_b.p0).length() < 1e-6);
+        assert!((t_o.p1 - t_b.p1).length() < 1e-6);
+        assert!((t_o.p2 - t_b.p2).length() < 1e-6);
+        assert!((t_o.n0 - t_b.n0).length() < 1e-6);
+        assert!((t_o.n1 - t_b.n1).length() < 1e-6);
+        assert!((t_o.n2 - t_b.n2).length() < 1e-6);
+
+        // Corrupt length is rejected cleanly
+        assert!(parse_rtmesh_bytes(&buf[..buf.len() - 1]).is_err());
     }
 }

@@ -242,8 +242,28 @@ impl ViewerApp {
         self.logic.denoiser_enabled
     }
 
+    pub fn set_denoiser(&mut self, enabled: bool) {
+        self.logic.denoiser_enabled = enabled;
+    }
+
     pub fn exposure_ev(&self) -> f32 {
         self.logic.exposure_ev
+    }
+
+    pub fn set_exposure_ev(&mut self, ev: f32) {
+        self.logic.exposure_ev = ev.clamp(-10.0, 10.0);
+    }
+
+    pub fn integrator(&self) -> Integrator {
+        self.logic.integrator
+    }
+
+    pub fn set_integrator(&mut self, integrator: Integrator) {
+        self.logic.apply_action(ViewerAction::SetIntegrator(integrator));
+    }
+
+    pub fn orbit_mode(&self) -> bool {
+        self.logic.camera.orbit_mode
     }
 
     pub fn camera(&self) -> Camera {

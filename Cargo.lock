@@ -1353,6 +1353,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "raytracer-web"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "raytracer-rs",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "wgpu",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,309 @@
+use crate::input::{map_dom_key, map_dom_mouse_button};
+use crate::scenes::{build_scene, integrator_name, parse_integrator};
+use crate::FrameStats;
+use raytracer_rs::scene::AccelMode;
+use raytracer_rs::viewer::app::{ViewerApp, ViewerConfig};
+use raytracer_rs::viewer::camera::ViewerAction;
+use wasm_bindgen::prelude::*;
+
+#[wasm_bindgen]
+pub struct WebGpuViewer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    surface: wgpu::Surface<'static>,
+    surface_config: wgpu::SurfaceConfiguration,
+    adapter_name: String,
+    app: ViewerApp,
+    width: u32,
+    height: u32,
+}
+
+#[wasm_bindgen]
+impl WebGpuViewer {
+    pub async fn create(
+        canvas: web_sys::HtmlCanvasElement,
+        scene_id: &str,
+        width: u32,
+        height: u32,
+        hdr_bytes: Option<Vec<u8>>,
+        bunny_bytes: Option<Vec<u8>>,
+    ) -> Result<WebGpuViewer, JsValue> {
+        let w = width.max(1);
+        let h = height.max(1);
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::BROWSER_WEBGPU,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let surface = instance
+            .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
+            .map_err(|e| JsValue::from_str(&format!("failed to create WebGPU surface: {e}")))?;
+
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| JsValue::from_str(&format!("no WebGPU adapter available: {e}")))?;
+
+        let info = adapter.get_info();
+        let adapter_name = if info.name.is_empty() {
+            format!("WebGPU ({:?})", info.backend)
+        } else {
+            format!("{} ({:?})", info.name, info.backend)
+        };
+
+        let adapter_limits = adapter.limits();
+        let mut required_limits = wgpu::Limits::default();
+        required_limits.max_storage_buffer_binding_size = adapter_limits
+            .max_storage_buffer_binding_size
+            .min(1024 * 1024 * 1024)
+            .max(required_limits.max_storage_buffer_binding_size);
+        required_limits.max_buffer_size = adapter_limits
+            .max_buffer_size
+            .min(2 * 1024 * 1024 * 1024)
+            .max(required_limits.max_buffer_size);
+        required_limits.max_texture_dimension_2d = adapter_limits
+            .max_texture_dimension_2d
+            .min(16384)
+            .max(required_limits.max_texture_dimension_2d);
+
+        let mut required_features = wgpu::Features::empty();
+        if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            required_features |= wgpu::Features::TIMESTAMP_QUERY;
+        }
+
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("web-viewer-device"),
+                required_features,
+                required_limits,
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                memory_hints: wgpu::MemoryHints::Performance,
+                trace: wgpu::Trace::Off,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| JsValue::from_str(&format!("failed to request WebGPU device: {e}")))?;
+
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| {
+                matches!(
+                    f,
+                    wgpu::TextureFormat::Bgra8Unorm
+                        | wgpu::TextureFormat::Rgba8Unorm
+                        | wgpu::TextureFormat::Bgra8UnormSrgb
+                        | wgpu::TextureFormat::Rgba8UnormSrgb
+                )
+            })
+            .unwrap_or(caps.formats[0]);
+
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
+            wgpu::PresentMode::Fifo
+        } else {
+            caps.present_modes[0]
+        };
+
+        let surface_config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: w,
+            height: h,
+            present_mode,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &surface_config);
+
+        let aspect = w as f64 / h as f64;
+        let (scene, cam, label) = build_scene(
+            scene_id,
+            aspect,
+            AccelMode::Bvh2,
+            hdr_bytes.as_deref(),
+            bunny_bytes.as_deref(),
+        )
+        .map_err(|e| JsValue::from_str(&e))?;
+
+        let config = ViewerConfig {
+            scene_name: label,
+            ..Default::default()
+        };
+
+        let app = ViewerApp::new(
+            device.clone(),
+            queue.clone(),
+            adapter_name.clone(),
+            format,
+            &scene,
+            &cam,
+            w,
+            h,
+            config,
+        )
+        .map_err(|e| JsValue::from_str(&e))?;
+
+        Ok(Self {
+            device,
+            queue,
+            surface,
+            surface_config,
+            adapter_name,
+            app,
+            width: w,
+            height: h,
+        })
+    }
+
+    pub fn adapter_name(&self) -> String {
+        self.adapter_name.clone()
+    }
+
+    pub fn switch_scene(
+        &mut self,
+        scene_id: &str,
+        hdr_bytes: Option<Vec<u8>>,
+        bunny_bytes: Option<Vec<u8>>,
+    ) -> Result<(), JsValue> {
+        let aspect = self.width as f64 / self.height as f64;
+        let (scene, cam, label) = build_scene(
+            scene_id,
+            aspect,
+            AccelMode::Bvh2,
+            hdr_bytes.as_deref(),
+            bunny_bytes.as_deref(),
+        )
+        .map_err(|e| JsValue::from_str(&e))?;
+
+        let config = ViewerConfig {
+            scene_name: label,
+            integrator: self.app.integrator(),
+            denoiser: self.app.denoiser_enabled(),
+            exposure_ev: self.app.exposure_ev(),
+            ..Default::default()
+        };
+
+        self.app = ViewerApp::new(
+            self.device.clone(),
+            self.queue.clone(),
+            self.adapter_name.clone(),
+            self.surface_config.format,
+            &scene,
+            &cam,
+            self.width,
+            self.height,
+            config,
+        )
+        .map_err(|e| JsValue::from_str(&e))?;
+        Ok(())
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        if (w, h) == (self.width, self.height) {
+            return;
+        }
+        self.width = w;
+        self.height = h;
+        self.surface_config.width = w;
+        self.surface_config.height = h;
+        self.surface.configure(&self.device, &self.surface_config);
+        self.app.resize(w, h);
+    }
+
+    pub fn render_frame(&mut self, dt_ms: f64) -> Option<FrameStats> {
+        let dt_secs = (dt_ms * 1e-3).clamp(0.0001, 0.25);
+        self.app.step_inputs(dt_secs);
+
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) => f,
+            wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
+                self.surface.configure(&self.device, &self.surface_config);
+                f
+            }
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                self.surface.configure(&self.device, &self.surface_config);
+                return None;
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return None;
+            }
+            _ => return None,
+        };
+
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let report = self.app.render_frame(&view, dt_ms.max(0.1), false);
+        drop(view);
+        self.queue.present(frame);
+
+        let screenshot_requested = self.app.take_screenshot_request();
+        Some(FrameStats {
+            fps: report.fps,
+            ms_per_frame: report.ms_per_frame,
+            spp: report.spp_accumulated,
+            mrays_per_sec: report.mrays_per_sec,
+            denoiser_enabled: report.denoiser_enabled,
+            integrator: integrator_name(report.integrator).to_string(),
+            orbit_mode: report.orbit_mode,
+            exposure_ev: self.app.exposure_ev(),
+            screenshot_requested,
+        })
+    }
+
+    pub fn on_key(&mut self, code: &str, pressed: bool) -> bool {
+        if let Some(k) = map_dom_key(code) {
+            self.app.handle_key(k, pressed);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn on_mouse_button(&mut self, button: i16, pressed: bool) {
+        if let Some(b) = map_dom_mouse_button(button) {
+            self.app.handle_mouse_button(b, pressed);
+        }
+    }
+
+    pub fn on_pointer_move(&mut self, x: f64, y: f64) {
+        self.app.handle_cursor_moved(x, y);
+    }
+
+    pub fn on_wheel(&mut self, delta_lines: f64) {
+        self.app.handle_scroll(delta_lines);
+    }
+
+    pub fn on_touch_drag(&mut self, dx: f64, dy: f64) {
+        self.app.apply_action(ViewerAction::MouseDrag { dx, dy });
+    }
+
+    pub fn set_denoiser(&mut self, enabled: bool) {
+        self.app.set_denoiser(enabled);
+    }
+
+    pub fn set_integrator(&mut self, name: &str) -> Result<(), JsValue> {
+        let integ = parse_integrator(name).map_err(|e| JsValue::from_str(&e))?;
+        self.app.set_integrator(integ);
+        Ok(())
+    }
+
+    pub fn set_exposure_ev(&mut self, ev: f32) {
+        self.app.set_exposure_ev(ev);
+    }
+
+    pub fn reset(&mut self) {
+        self.app.apply_action(ViewerAction::Reset);
+    }
+}

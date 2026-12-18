@@ -1,6 +1,10 @@
 # raytracer-rs
 
-A multithreaded **path tracer** in Rust with a **zero-dependency CPU core** and an optional **`wgpu` GPU compute backend** (`--features gpu`). It simulates light bouncing around a scene to render photorealistic images with soft shadows, reflections, glass refraction, emissive area lights, HDRI lighting, triangle meshes with alpha cutouts, and edge-avoiding denoising.
+**[▶ Live Browser Demo](https://aryasheth100.github.io/raytracer-rs/)** *(requires a WebGPU-capable browser such as Chrome/Edge 113+ for GPU path tracing, with an automatic multi-worker CPU WebAssembly fallback on browsers without WebGPU — or force CPU mode with `?backend=cpu`)*
+
+[![Interactive WebGPU browser demo](docs/web_demo.jpg)](https://aryasheth100.github.io/raytracer-rs/)
+
+A multithreaded **path tracer** in Rust with a **zero-dependency CPU core**, an optional **`wgpu` GPU compute backend** (`--features gpu`), and a **WebGPU + WebAssembly browser demo** (`web/`). It simulates light bouncing around a scene to render photorealistic images with soft shadows, reflections, glass refraction, emissive area lights, HDRI lighting, triangle meshes with alpha cutouts, and edge-avoiding denoising.
 
 **Headline numbers** (32-thread AMD Ryzen 9 5900XT CPU / AMD Radeon RX 9070 XT GPU via Vulkan RADV):
 - **3.25 Grays/s** on `demo` (1920×1080 @ 256 spp, **20.1×** over 32-thread CPU), **4.85 Grays/s** on `cornell` (1280×720 @ 2048 spp), **2.74 Grays/s** on `field` (10,002 spheres)
@@ -324,6 +328,52 @@ Measured on **AMD Radeon RX 9070 XT (Vulkan RADV)** via `raytracer-rs view --hea
 | `dragon` (`scenes/dragon.json`) | 871,198 tris | **5.51 ms** | **181.5** | 3.79 | 1.46 | 488.0 | 1–3 spp (`12.04 ms` / `83.0 fps`, 627 Mrays/s) |
 | `sponza` (`scenes/sponza.json`) | 262,266 tris (24 tex, `map_d`) | **24.17 ms** | **41.4** | 22.13 | 1.66 | 298.9 | 1 spp (`24.03 ms` / `41.6 fps`, 300 Mrays/s) |
 
+## Web build (WebGPU + WebAssembly)
+
+The [`web/`](web/) workspace crate compiles the exact same `ViewerApp`, `GpuRenderer`, `GpuDenoiser`, `DisplayPipeline`, and CPU `Scene` tracer to `wasm32-unknown-unknown` via `wasm-bindgen`, `web-sys`, and `wgpu` (`webgpu` backend) with zero forked rendering code:
+
+- **WebGPU path (`WebGpuViewer`)**: renders directly onto an HTML `<canvas>` using `wgpu`'s `BROWSER_WEBGPU` backend, sharing `ViewerApp`'s progressive accumulation, `GpuDenoiser`, `DisplayPipeline`, `CameraController`, and `FramePacer` (with touch drag-look added alongside mouse drag, `WASD`/`QE`, scroll speed, `O`, `F`, `1`/`2`/`3`, `+`/`-`, `[`/`]`, `P` PNG export, and `R` reset).
+- **Automatic multi-worker CPU fallback (`CpuCoordinator` + `CpuWorker`)**: when `navigator.gpu` / a WebGPU adapter is unavailable (e.g. Firefox stable, older Safari, or forced via `?backend=cpu`), the page automatically spawns `N = navigator.hardwareConcurrency` Web Workers, each instantiating the cached `.wasm` module and tracing interleaved rows (`j = id, id + N, ...`) with `ViewerLogic` and `denoise_cpu` on the coordinator. Results transfer back via zero-copy `ArrayBuffer` transfers—requiring **no `SharedArrayBuffer`** and no `COOP`/`COEP` headers, so it works out of the box on GitHub Pages. A top banner clearly displays which backend is active.
+- **Compact web scenes & payload sizes**: ships `demo`, `cornell`, `cornell-mesh`, `materials` (fetching `venice_sunset_1k.hdr`), and the 144k-triangle glass Stanford Bunny (`scripts/obj_to_rtmesh.py` converts `assets/bunny/bunny.obj` into the compact binary `RTM1` format parsed by `src/obj.rs`). Measured `web/dist/` sizes from `./scripts/build_web.sh` (`[profile.wasm-release]` with `opt-level = "s"` and `lto = true`):
+  - `pkg/raytracer_web_bg.wasm`: **698.7 KiB** raw (**228.7 KiB** gzipped)
+  - `assets/bunny.rtmesh` (72,027 vertices, 144,046 triangles): **3.30 MiB** raw (**1.69 MiB** gzipped)
+  - `assets/venice_sunset_1k.hdr`: **1.37 MiB** raw (**1.07 MiB** gzipped)
+  - Total static bundle (`web/dist/`): **5.46 MiB** raw (**3.01 MiB** gzipped)
+
+### Headless Chrome WebGPU vs. Native (`1280×720`, RX 9070 XT)
+
+Measured on **AMD Radeon RX 9070 XT (Vulkan RADV)** at `1280×720` with adaptive `spp/frame` (`FramePacer` targeting 60 fps):
+
+| Scene | Native headless (`view --headless`) | Headless Chrome WebGPU | Native vs. Chrome |
+|---|---:|---:|---:|
+| `demo` (144 spheres) | **3189.3 Mrays/s** (86.4 fps) | **1822.9 Mrays/s** (60.0 fps) | 1.75× |
+| `cornell` (8 spheres) | **4408.9 Mrays/s** (74.1 fps) | **2294.5 Mrays/s** (60.0 fps) | 1.92× |
+| `cornell-mesh` (32 tris) | **2228.7 Mrays/s** (73.1 fps) | **1315.1 Mrays/s** (60.1 fps) | 1.69× |
+| `materials` (HDRI) | **3657.5 Mrays/s** (95.0 fps) | **2885.3 Mrays/s** (60.0 fps) | 1.27× |
+| `bunny` (144k tris, glass + HDRI) | **369.6 Mrays/s** (120.3 fps) | **189.2 Mrays/s** (59.9 fps) | 1.95× |
+
+In `--disable-features=WebGPU` fallback mode on the 32-core Ryzen 9 5900XT (`948×533`, 32 WASM Web Workers), the CPU path tracer reaches **49.2 Mrays/s** (`32.5 fps`) on `demo` and **62.5 Mrays/s** (`14.9 fps`) on `cornell`.
+
+### Building & serving locally
+
+```bash
+# Prerequisites: wasm32 target + wasm-bindgen-cli matching Cargo.lock
+rustup target add wasm32-unknown-unknown
+cargo install --locked wasm-bindgen-cli --version 0.2.130
+
+# Build web/dist/ (also fetches bunny.zip if assets/bunny/bunny.obj is absent)
+./scripts/build_web.sh
+
+# Serve locally and open http://127.0.0.1:8080/ (add ?backend=cpu to test workers)
+python3 -m http.server 8080 --directory web/dist
+```
+
+### GitHub Pages deployment
+
+[`.github/workflows/pages.yml`](.github/workflows/pages.yml) runs `./scripts/build_web.sh` on every push to `main` and deploys `web/dist/` using `actions/deploy-pages`. A separate workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `cargo test --release`, `cargo test --release --features gpu` (GPU tests skip cleanly without an adapter), and `cargo clippy` across default, `gpu`, and `wasm32` targets.
+
+> **Repository setup note**: GitHub Pages must be enabled once by the repository admin under **Settings → Pages → Source: GitHub Actions** for `https://aryasheth100.github.io/raytracer-rs/` to go live.
+
 ## Validation
 
 Both CPU and GPU backends are validated in **linear HDR space** (`.pfm`, 32-bit float per channel) against **Mitsuba 3** (`3.9.1`, `scalar_rgb` variant).
@@ -406,7 +456,7 @@ mkdir -p validation/out
 src/lib.rs              # Library root exposing CPU core, GPU backend, and viewer core for CLI & wasm32
 src/main.rs             # CLI (render, `view` subcommand, --width/--height/--aspect, --bench, --compare), backend dispatch
 src/scene.rs            # camera, built-in scenes, byte-based & file JSON scene loaders, OBJ export, NEE/MIS + AOVs
-src/obj.rs              # zero-dependency Wavefront .obj + .mtl parser (incl. map_d opacity masks) with byte-loader hook
+src/obj.rs              # zero-dependency Wavefront .obj + .mtl parser (incl. map_d opacity masks) & RTM1 binary mesh loader
 src/image.rs            # zero-dependency PNG/PPM/TGA decoders, PPM/PFM writers/parsers, ACES+sRGB tonemapper, bilinear sampling
 src/json.rs             # zero-dependency JSON parser for --scene-file and viewer camera scripts
 src/denoise.rs          # zero-dependency multithreaded CPU À-trous wavelet denoiser & AOV buffers
@@ -420,6 +470,7 @@ src/gpu/pathtracer.wgsl # WGSL compute path tracer (8x4 wave32, BVH2 + any-hit s
 src/gpu/denoise.rs      # reusable wgpu GpuDenoiser callable directly on GpuRenderer's accumulation buffer
 src/gpu/denoise.wgsl    # WGSL compute À-trous denoiser (demodulate, 3x3 variance prefilter, 5-pass À-trous, remodulate)
 src/viewer/             # interactive viewer: camera controller, frame pacer, display.rs/wgsl tonemap pass, ViewerApp, headless & winit hosts
+web/                    # wasm-bindgen + WebGPU browser demo (WebGpuViewer + multi-worker CPU fallback + HTML/CSS/JS UI)
 scenes/                 # JSON scene files (bunny.json, dragon.json, sponza.json)
 validation/mitsuba_scenes.py # Mitsuba 3 (scalar_rgb) scene builder from --export-scene JSON (spheres + OBJ meshes)
 validation/compare.py   # linear PFM RMSE / NRMSE / relMSE / SSIM / bias & false-color error heatmaps
@@ -427,6 +478,8 @@ validation/convergence.py # naive/nee/mis log-log convergence sweep & docs/conve
 validation/eval_denoise.py # 1/4/16/64 spp denoising eval, equal-quality speedup, 1280x720 timings & docs/denoise_comparison.jpg
 assets/                 # CC0 Poly Haven 1k HDRI (venice_sunset_1k.hdr); downloaded OBJ/PNG assets ignored by git
 scripts/fetch_assets.sh # downloads Stanford Bunny, Stanford Dragon, and Crytek Sponza into assets/
+scripts/obj_to_rtmesh.py # converts Wavefront .obj to compact binary RTM1 mesh for the web bundle
+scripts/build_web.sh    # builds raytracer-web wasm + bindings + web/dist/ static bundle and reports sizes
 scripts/bench_scaling.sh # thread-scaling benchmark (1..32 threads, markdown table)
 ```
 
@@ -436,5 +489,4 @@ scripts/bench_scaling.sh # thread-scaling benchmark (1..32 threads, markdown tab
 - Normal maps (`map_bump`) for surface micro-detail in Sponza and other `.obj` assets
 - Optional `oidn` feature flag integrating Intel Open Image Denoise alongside the built-in À-trous denoiser
 - ReSTIR DI / spatial-temporal reservoir resampling for many-light scenes
-- WebGPU/WebAssembly (`wasm32`) browser frontend reusing the platform-independent `ViewerApp` & `GpuRenderer` core
 - Hardware ray-tracing (`ray_query` / Vulkan RT pipelines) or wave-cooperative BVH traversal to compare against compute BVH2
