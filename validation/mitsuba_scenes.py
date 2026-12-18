@@ -26,19 +26,32 @@ def make_sky_exr(path: str, width: int = 128, height: int = 64) -> None:
     mi.Bitmap(img).write(path)
 
 
-def material_to_mitsuba(mat: dict) -> tuple[dict | None, dict | None]:
+def material_to_mitsuba(mat: dict, repo_root: str | None = None) -> tuple[dict | None, dict | None]:
     """Convert a JSON material dict into Mitsuba (bsdf_dict, emitter_dict)."""
     mtype = mat["type"]
+    tex_path = mat.get("texture")
+    if tex_path and repo_root and not os.path.isabs(tex_path) and not os.path.exists(tex_path):
+        tex_path = os.path.join(repo_root, tex_path)
     if mtype == "lambertian":
+        refl = (
+            {"type": "bitmap", "filename": tex_path}
+            if tex_path
+            else {"type": "rgb", "value": mat["albedo"]}
+        )
         return (
             {
                 "type": "diffuse",
-                "reflectance": {"type": "rgb", "value": mat["albedo"]},
+                "reflectance": refl,
             },
             None,
         )
     if mtype == "metal":
         r = float(mat["roughness"])
+        base = (
+            {"type": "bitmap", "filename": tex_path}
+            if tex_path
+            else {"type": "rgb", "value": mat["albedo"]}
+        )
         # Use Mitsuba's principled BSDF (metallic=1.0) so alpha = roughness^2 and
         # Schlick Fresnel F0 = albedo match our Metal BSDF. Note that Mitsuba uses
         # separable Smith G1*G1 whereas our renderer uses height-correlated G2.
@@ -47,7 +60,7 @@ def material_to_mitsuba(mat: dict) -> tuple[dict | None, dict | None]:
         return (
             {
                 "type": "principled",
-                "base_color": {"type": "rgb", "value": mat["albedo"]},
+                "base_color": base,
                 "metallic": 1.0,
                 "roughness": r,
                 "specular": 0.5,
@@ -146,7 +159,7 @@ def build_mitsuba_scene_dict(
     }
 
     for idx, sp in enumerate(data["spheres"]):
-        bsdf, emitter = material_to_mitsuba(sp["material"])
+        bsdf, emitter = material_to_mitsuba(sp["material"], repo_root)
         obj: dict = {
             "type": "sphere",
             "center": sp["center"],
@@ -156,6 +169,21 @@ def build_mitsuba_scene_dict(
         if emitter is not None:
             obj["emitter"] = emitter
         scene_dict[f"sphere_{idx}"] = obj
+
+    for idx, mesh in enumerate(data.get("meshes", [])):
+        bsdf, emitter = material_to_mitsuba(mesh["material"], repo_root)
+        obj_path = mesh["obj"]
+        if repo_root and not os.path.isabs(obj_path) and not os.path.exists(obj_path):
+            obj_path = os.path.join(repo_root, obj_path)
+        m_obj: dict = {
+            "type": "obj",
+            "filename": obj_path,
+            "face_normals": bool(mesh.get("face_normals", False)),
+            "bsdf": bsdf,
+        }
+        if emitter is not None:
+            m_obj["emitter"] = emitter
+        scene_dict[f"mesh_{idx}"] = m_obj
 
     env_path = data.get("env")
     if env_path:

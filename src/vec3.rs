@@ -31,6 +31,14 @@ impl Vec3 {
     pub fn unit(self) -> Vec3 {
         self / self.length()
     }
+    #[inline]
+    pub fn get(self, axis: usize) -> f64 {
+        match axis {
+            0 => self.x,
+            1 => self.y,
+            _ => self.z,
+        }
+    }
     /// Component-wise product (used to tint light by a surface color).
     pub fn hadamard(self, o: Vec3) -> Vec3 {
         Vec3::new(self.x * o.x, self.y * o.y, self.z * o.z)

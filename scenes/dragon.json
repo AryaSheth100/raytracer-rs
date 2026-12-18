@@ -1,0 +1,24 @@
+{
+  "sky": false,
+  "env": "../assets/venice_sunset_1k.hdr",
+  "env_intensity": 1.1,
+  "camera": {
+    "from": [-0.95, 0.32, 0.80],
+    "at": [-0.02, 0.06, 0.02],
+    "vfov": 35.0,
+    "aperture": 0.0
+  },
+  "spheres": [
+    {
+      "center": [0.0, -1000.283, 0.0],
+      "radius": 1000.0,
+      "material": { "type": "lambertian", "albedo": [0.32, 0.32, 0.35] }
+    }
+  ],
+  "meshes": [
+    {
+      "obj": "../assets/dragon/dragon.obj",
+      "material": { "type": "metal", "albedo": [0.92, 0.74, 0.42], "roughness": 0.16 }
+    }
+  ]
+}

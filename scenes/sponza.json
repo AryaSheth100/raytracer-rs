@@ -1,0 +1,22 @@
+{
+  "sky": false,
+  "env": "../assets/venice_sunset_1k.hdr",
+  "env_intensity": 0.95,
+  "camera": {
+    "from": [-1150.0, 210.0, -30.0],
+    "at": [400.0, 310.0, 0.0],
+    "vfov": 50.0,
+    "aperture": 0.0
+  },
+  "sun": {
+    "dir": [0.42, 1.0, 0.28],
+    "color": [18000.0, 16000.0, 12800.0],
+    "distance": 30000.0,
+    "radius_deg": 0.8
+  },
+  "meshes": [
+    {
+      "obj": "../assets/sponza/sponza.obj"
+    }
+  ]
+}

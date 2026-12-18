@@ -1,9 +1,12 @@
-// WGSL compute path tracer with binary BVH traversal, GGX VNDF microfacet BSDFs,
-// NEE + MIS (power heuristic), HDR environment-map CDF importance sampling,
+// WGSL compute path tracer with unified binary BVH traversal (spheres + triangles),
+// Woop-Benthin-Wald (2013) watertight triangle intersection, RTG Ch.6 ray offset,
+// GGX VNDF microfacet BSDFs, NEE + MIS (area lights + HDR env CDFs), texture atlas,
 // unbiased Russian roulette, progressive accumulation, PCG RNG, and 64-bit ray counting.
 
 const LEAF_BIT: u32 = 0x80000000u;
+const PRIM_TRI_BIT: u32 = 0x80000000u;
 const EMPTY_NODE: u32 = 0xffffffffu;
+const NO_TEX: u32 = 0xffffffffu;
 
 const MAT_LAMBERTIAN: u32 = 0u;
 const MAT_METAL: u32 = 1u;
@@ -32,15 +35,19 @@ struct Uniforms {
     max_depth: u32,
     sky: u32,
     bvh_root: u32,
+    prim_order_offset: u32,
     sphere_count: u32,
+    tri_count: u32,
     integrator: u32,
     light_count: u32,
+    lights_offset: u32,
+    tex_rects_offset: u32,
+    env_cdf_offset: u32,
     has_env: u32,
     env_width: u32,
     env_height: u32,
     env_intensity: f32,
     _pad_u0: u32,
-    _pad_u1: u32,
 };
 
 struct Sphere {
@@ -50,6 +57,19 @@ struct Sphere {
     param2: f32,
     _pad1: u32,
     _pad2: u32,
+};
+
+struct TriGeom {
+    p0: vec4<f32>,
+    p1: vec4<f32>,
+    p2: vec4<f32>,
+};
+
+struct TriAttrib {
+    n0_u0: vec4<f32>,
+    n1_v0: vec4<f32>,
+    n2_u1: vec4<f32>,
+    uv12_mat: vec4<f32>, // (uv1.y, uv2.x, uv2.y, bitcast<f32>(mat_id))
 };
 
 struct BvhNode {
@@ -63,35 +83,85 @@ struct BvhNode {
     _pad1: u32,
 };
 
-struct BvhLeaf {
-    start: u32,
-    count: u32,
-};
-
 struct Stats {
     rays_lo: atomic<u32>,
     rays_hi: atomic<u32>,
 };
 
+struct MatInfo {
+    albedo_param: vec4<f32>,
+    mat_type: u32,
+    tex_id: u32,
+    param2: f32,
+};
+
 struct Light {
-    sphere_idx: u32,
+    prim_ref: u32,
     select_prob: f32,
     cdf: f32,
-    _pad: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: Uniforms;
-@group(0) @binding(1) var<storage, read> spheres: array<Sphere>;
-@group(0) @binding(2) var<storage, read> bvh_nodes: array<BvhNode>;
-@group(0) @binding(3) var<storage, read> bvh_leaves: array<BvhLeaf>;
-@group(0) @binding(4) var<storage, read_write> accum: array<vec4<f32>>;
-@group(0) @binding(5) var<storage, read_write> stats: Stats;
-@group(0) @binding(6) var<storage, read> lights: array<Light>;
-@group(0) @binding(7) var<storage, read> env_pixels: array<vec4<f32>>;
-// Marginal CDF occupies [0 .. env_height + 1], conditional CDFs follow at [env_height + 1 ..].
-@group(0) @binding(8) var<storage, read> env_cdfs: array<f32>;
+@group(0) @binding(1) var<storage, read> bvh_nodes: array<BvhNode>;
+// [0 .. prim_order_offset): BvhLeaf pairs (start, count); [prim_order_offset ..): prim_order
+@group(0) @binding(2) var<storage, read> bvh_indices: array<u32>;
+@group(0) @binding(3) var<storage, read> spheres: array<Sphere>;
+@group(0) @binding(4) var<storage, read> tri_geom: array<TriGeom>;
+@group(0) @binding(5) var<storage, read> tri_attrib: array<TriAttrib>;
+// Packed vec4<f32>: materials (2 vec4/mat), lights (1 vec4/light), tex_rects (1 vec4/tex), env_cdfs (4 f32/vec4)
+@group(0) @binding(6) var<storage, read> scene_data: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read_write> accum: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read_write> stats: Stats;
+@group(0) @binding(9) var env_tex: texture_2d<f32>;
+@group(0) @binding(10) var tex_atlas: texture_2d<f32>;
 
 var<workgroup> wg_rays: atomic<u32>;
+
+fn read_material(mat_id: u32) -> MatInfo {
+    let base = mat_id * 2u;
+    let a = scene_data[base];
+    let b = scene_data[base + 1u];
+    return MatInfo(a, bitcast<u32>(b.x), bitcast<u32>(b.y), b.z);
+}
+
+fn read_light(idx: u32) -> Light {
+    let v = scene_data[params.lights_offset + idx];
+    return Light(bitcast<u32>(v.x), v.y, v.z);
+}
+
+fn read_env_cdf(idx: u32) -> f32 {
+    return scene_data[params.env_cdf_offset + (idx >> 2u)][idx & 3u];
+}
+
+fn sample_tex_atlas(tex_id: u32, uv: vec2<f32>) -> vec3<f32> {
+    let rect_f = scene_data[params.tex_rects_offset + tex_id];
+    let rx = i32(bitcast<u32>(rect_f.x));
+    let ry = i32(bitcast<u32>(rect_f.y));
+    let rw = i32(bitcast<u32>(rect_f.z));
+    let rh = i32(bitcast<u32>(rect_f.w));
+
+    let uw = fract(uv.x);
+    let vw = fract(1.0 - uv.y);
+
+    let fx = uw * f32(rw) - 0.5;
+    let fy = vw * f32(rh) - 0.5;
+    let x0 = i32(floor(fx));
+    let y0 = i32(floor(fy));
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+
+    let ix0 = ((x0 % rw) + rw) % rw;
+    let ix1 = (ix0 + 1) % rw;
+    let iy0 = ((y0 % rh) + rh) % rh;
+    let iy1 = (iy0 + 1) % rh;
+
+    let c00 = textureLoad(tex_atlas, vec2<i32>(rx + ix0, ry + iy0), 0).xyz;
+    let c10 = textureLoad(tex_atlas, vec2<i32>(rx + ix1, ry + iy0), 0).xyz;
+    let c01 = textureLoad(tex_atlas, vec2<i32>(rx + ix0, ry + iy1), 0).xyz;
+    let c11 = textureLoad(tex_atlas, vec2<i32>(rx + ix1, ry + iy1), 0).xyz;
+
+    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
 
 fn pcg_hash(v: u32) -> u32 {
     let state = v * 747796405u + 2891336453u;
@@ -148,9 +218,6 @@ fn hit_sphere(
     t_min: f32,
     t_max: f32,
 ) -> f32 {
-    // Ray Tracing Gems Ch. 7: compute the discriminant from the perpendicular
-    // offset `oc - half_b * unit_dir` so distant small spheres don't lose
-    // mantissa bits to `half_b^2 - c`, and use Citardauq's formula for roots.
     let oc = origin - center_radius.xyz;
     let radius = center_radius.w;
     let half_b = dot(oc, unit_dir);
@@ -179,23 +246,176 @@ fn hit_sphere(
     return -1.0;
 }
 
-struct Hit {
-    t: f32,
-    sphere_idx: u32,
+// --- Woop, Benthin, Wald (2013) watertight ray-triangle intersection ---
+
+struct WoopRay {
+    kx: u32,
+    ky: u32,
+    kz: u32,
+    sx: f32,
+    sy: f32,
+    sz: f32,
 };
 
-fn hit_scene(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max: f32, ignore_idx: u32) -> Hit {
+fn vec_comp(v: vec3<f32>, axis: u32) -> f32 {
+    if (axis == 0u) { return v.x; }
+    if (axis == 1u) { return v.y; }
+    return v.z;
+}
+
+fn make_woop_ray(dir: vec3<f32>) -> WoopRay {
+    let ad = abs(dir);
+    var kz = 2u;
+    if (ad.x > ad.y && ad.x > ad.z) {
+        kz = 0u;
+    } else if (ad.y > ad.z) {
+        kz = 1u;
+    }
+    var kx = (kz + 1u) % 3u;
+    var ky = (kx + 1u) % 3u;
+    let dz = vec_comp(dir, kz);
+    if (dz < 0.0) {
+        let tmp = kx;
+        kx = ky;
+        ky = tmp;
+    }
+    let sz = 1.0 / dz;
+    let sx = vec_comp(dir, kx) * sz;
+    let sy = vec_comp(dir, ky) * sz;
+    return WoopRay(kx, ky, kz, sx, sy, sz);
+}
+
+fn hit_triangle_woop(
+    tri: TriGeom,
+    origin: vec3<f32>,
+    wr: WoopRay,
+    t_min: f32,
+    t_max: f32,
+) -> vec3<f32> {
+    let a = tri.p0.xyz - origin;
+    let b = tri.p1.xyz - origin;
+    let c = tri.p2.xyz - origin;
+
+    let akz = vec_comp(a, wr.kz);
+    let bkz = vec_comp(b, wr.kz);
+    let ckz = vec_comp(c, wr.kz);
+
+    let ax = vec_comp(a, wr.kx) - wr.sx * akz;
+    let ay = vec_comp(a, wr.ky) - wr.sy * akz;
+    let bx = vec_comp(b, wr.kx) - wr.sx * bkz;
+    let by = vec_comp(b, wr.ky) - wr.sy * bkz;
+    let cx = vec_comp(c, wr.kx) - wr.sx * ckz;
+    let cy = vec_comp(c, wr.ky) - wr.sy * ckz;
+
+    let u = cx * by - cy * bx;
+    let v = ax * cy - ay * cx;
+    let w = bx * ay - by * ax;
+
+    if ((u < 0.0 || v < 0.0 || w < 0.0) && (u > 0.0 || v > 0.0 || w > 0.0)) {
+        return vec3<f32>(-1.0);
+    }
+
+    let det = u + v + w;
+    if (det == 0.0) {
+        return vec3<f32>(-1.0);
+    }
+
+    let az = wr.sz * akz;
+    let bz = wr.sz * bkz;
+    let cz = wr.sz * ckz;
+    let t_scaled = u * az + v * bz + w * cz;
+
+    if (det > 0.0) {
+        if (t_scaled <= t_min * det || t_scaled >= t_max * det) {
+            return vec3<f32>(-1.0);
+        }
+    } else {
+        if (t_scaled >= t_min * det || t_scaled <= t_max * det) {
+            return vec3<f32>(-1.0);
+        }
+    }
+
+    let inv_det = 1.0 / det;
+    return vec3<f32>(t_scaled * inv_det, u * inv_det, v * inv_det);
+}
+
+// Wächter & Binder (Ray Tracing Gems Ch. 6) scale-adaptive self-intersection offset.
+fn offset_ray(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let origin = 1.0 / 32.0;
+    let float_scale = 1.0 / 65536.0;
+    let int_scale = 256.0;
+    let of_i = vec3<i32>(i32(int_scale * n.x), i32(int_scale * n.y), i32(int_scale * n.z));
+    let p_i = vec3<f32>(
+        bitcast<f32>(bitcast<i32>(p.x) + select(of_i.x, -of_i.x, p.x < 0.0)),
+        bitcast<f32>(bitcast<i32>(p.y) + select(of_i.y, -of_i.y, p.y < 0.0)),
+        bitcast<f32>(bitcast<i32>(p.z) + select(of_i.z, -of_i.z, p.z < 0.0)),
+    );
+    return vec3<f32>(
+        select(p_i.x, p.x + float_scale * n.x, abs(p.x) < origin),
+        select(p_i.y, p.y + float_scale * n.y, abs(p.y) < origin),
+        select(p_i.z, p.z + float_scale * n.z, abs(p.z) < origin),
+    );
+}
+
+struct Hit {
+    t: f32,
+    prim_ref: u32,
+    b0: f32,
+    b1: f32,
+};
+
+fn test_leaf(
+    leaf_idx: u32,
+    origin: vec3<f32>,
+    unit_dir: vec3<f32>,
+    wr: WoopRay,
+    has_tris: bool,
+    t_min: f32,
+    ignore_idx: u32,
+    closest: ptr<function, f32>,
+    best_prim: ptr<function, u32>,
+    best_b0: ptr<function, f32>,
+    best_b1: ptr<function, f32>,
+) {
+    let start = bvh_indices[leaf_idx * 2u] + params.prim_order_offset;
+    let count = bvh_indices[leaf_idx * 2u + 1u];
+    let end = start + count;
+    for (var i: u32 = start; i < end; i = i + 1u) {
+        let k = bvh_indices[i];
+        if (k == ignore_idx) { continue; }
+        if (!has_tris || (k & PRIM_TRI_BIT) == 0u) {
+            let t = hit_sphere(spheres[k].center_radius, origin, unit_dir, t_min, *closest);
+            if (t > 0.0) {
+                *closest = t;
+                *best_prim = k;
+            }
+        } else {
+            let ti = k & (~PRIM_TRI_BIT);
+            let res = hit_triangle_woop(tri_geom[ti], origin, wr, t_min, *closest);
+            if (res.x > 0.0) {
+                *closest = res.x;
+                *best_prim = k;
+                *best_b0 = res.y;
+                *best_b1 = res.z;
+            }
+        }
+    }
+}
+
+fn hit_scene_spheres(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max: f32, ignore_idx: u32) -> Hit {
     var closest = min(t_max, 1e20);
     var best_idx = EMPTY_NODE;
 
     if (params.sphere_count == 0u || params.bvh_root == EMPTY_NODE) {
-        return Hit(closest, best_idx);
+        return Hit(closest, best_idx, 0.0, 0.0);
     }
 
     if ((params.bvh_root & LEAF_BIT) != 0u) {
-        let leaf = bvh_leaves[params.bvh_root & (~LEAF_BIT)];
-        let end = leaf.start + leaf.count;
-        for (var i: u32 = leaf.start; i < end; i = i + 1u) {
+        let leaf_idx = params.bvh_root & (~LEAF_BIT);
+        let start = bvh_indices[leaf_idx * 2u];
+        let count = bvh_indices[leaf_idx * 2u + 1u];
+        let end = start + count;
+        for (var i: u32 = start; i < end; i = i + 1u) {
             if (i == ignore_idx) { continue; }
             let t = hit_sphere(spheres[i].center_radius, origin, unit_dir, t_min, closest);
             if (t > 0.0) {
@@ -203,7 +423,7 @@ fn hit_scene(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max: f32, ign
                 best_idx = i;
             }
         }
-        return Hit(closest, best_idx);
+        return Hit(closest, best_idx, 0.0, 0.0);
     }
 
     let inv_dir = safe_inv_dir(unit_dir);
@@ -221,9 +441,11 @@ fn hit_scene(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max: f32, ign
         var hit_r = t_r <= closest;
 
         if (hit_l && (node.left_child & LEAF_BIT) != 0u) {
-            let leaf = bvh_leaves[node.left_child & (~LEAF_BIT)];
-            let end = leaf.start + leaf.count;
-            for (var i: u32 = leaf.start; i < end; i = i + 1u) {
+            let leaf_idx = node.left_child & (~LEAF_BIT);
+            let start = bvh_indices[leaf_idx * 2u];
+            let count = bvh_indices[leaf_idx * 2u + 1u];
+            let end = start + count;
+            for (var i: u32 = start; i < end; i = i + 1u) {
                 if (i == ignore_idx) { continue; }
                 let t = hit_sphere(spheres[i].center_radius, origin, unit_dir, t_min, closest);
                 if (t > 0.0) {
@@ -234,9 +456,11 @@ fn hit_scene(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max: f32, ign
             hit_l = false;
         }
         if (hit_r && (node.right_child & LEAF_BIT) != 0u) {
-            let leaf = bvh_leaves[node.right_child & (~LEAF_BIT)];
-            let end = leaf.start + leaf.count;
-            for (var i: u32 = leaf.start; i < end; i = i + 1u) {
+            let leaf_idx = node.right_child & (~LEAF_BIT);
+            let start = bvh_indices[leaf_idx * 2u];
+            let count = bvh_indices[leaf_idx * 2u + 1u];
+            let end = start + count;
+            for (var i: u32 = start; i < end; i = i + 1u) {
                 if (i == ignore_idx) { continue; }
                 let t = hit_sphere(spheres[i].center_radius, origin, unit_dir, t_min, closest);
                 if (t > 0.0) {
@@ -247,7 +471,6 @@ fn hit_scene(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max: f32, ign
             hit_r = false;
         }
 
-        // Re-prune remaining inner children if a leaf hit shrunk `closest`.
         hit_l = hit_l && (t_l <= closest);
         hit_r = hit_r && (t_r <= closest);
 
@@ -283,7 +506,95 @@ fn hit_scene(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max: f32, ign
         }
     }
 
-    return Hit(closest, best_idx);
+    return Hit(closest, best_idx, 0.0, 0.0);
+}
+
+fn hit_scene_mixed(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max: f32, ignore_idx: u32) -> Hit {
+    var closest = min(t_max, 1e20);
+    var best_prim = EMPTY_NODE;
+    var best_b0 = 0.0;
+    var best_b1 = 0.0;
+
+    if (params.bvh_root == EMPTY_NODE) {
+        return Hit(closest, best_prim, 0.0, 0.0);
+    }
+
+    let wr = make_woop_ray(unit_dir);
+    let inv_dir = safe_inv_dir(unit_dir);
+    var stack_node: array<u32, 64>;
+    var stack_t: array<f32, 64>;
+    var sp: u32 = 0u;
+    var cur: u32 = params.bvh_root;
+
+    loop {
+        if ((cur & LEAF_BIT) != 0u) {
+            test_leaf(
+                cur & (~LEAF_BIT),
+                origin, unit_dir, wr, true, t_min, ignore_idx,
+                &closest, &best_prim, &best_b0, &best_b1
+            );
+            var found = false;
+            while (sp > 0u) {
+                sp = sp - 1u;
+                if (stack_t[sp] <= closest) {
+                    cur = stack_node[sp];
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                break;
+            }
+            continue;
+        }
+
+        let node = bvh_nodes[cur];
+        let t_l = hit_aabb(node.left_min, node.left_max, origin, inv_dir, t_min, closest);
+        let t_r = hit_aabb(node.right_min, node.right_max, origin, inv_dir, t_min, closest);
+
+        let hit_l = t_l <= closest;
+        let hit_r = t_r <= closest;
+
+        if (hit_l && hit_r) {
+            if (t_l <= t_r) {
+                stack_node[sp] = node.right_child;
+                stack_t[sp] = t_r;
+                sp = sp + 1u;
+                cur = node.left_child;
+            } else {
+                stack_node[sp] = node.left_child;
+                stack_t[sp] = t_l;
+                sp = sp + 1u;
+                cur = node.right_child;
+            }
+        } else if (hit_l) {
+            cur = node.left_child;
+        } else if (hit_r) {
+            cur = node.right_child;
+        } else {
+            var found = false;
+            while (sp > 0u) {
+                sp = sp - 1u;
+                if (stack_t[sp] <= closest) {
+                    cur = stack_node[sp];
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                break;
+            }
+        }
+    }
+
+    return Hit(closest, best_prim, best_b0, best_b1);
+}
+
+fn hit_scene(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max: f32, ignore_idx: u32) -> Hit {
+    if (!HAS_TRIS) {
+        return hit_scene_spheres(origin, unit_dir, t_min, t_max, ignore_idx);
+    }
+    return hit_scene_mixed(origin, unit_dir, t_min, t_max, ignore_idx);
 }
 
 // --- Orthonormal basis (Duff et al. 2017) ---
@@ -517,7 +828,13 @@ struct BsdfSample {
     is_specular: bool,
 };
 
-fn bsdf_is_delta(sp: Sphere) -> bool {
+struct SurfaceMat {
+    albedo_param: vec4<f32>,
+    mat_type: u32,
+    param2: f32,
+};
+
+fn bsdf_is_delta(sp: SurfaceMat) -> bool {
     if (sp.mat_type == MAT_METAL) {
         return sp.albedo_param.w < DELTA_ROUGHNESS;
     }
@@ -528,7 +845,7 @@ fn bsdf_is_delta(sp: Sphere) -> bool {
 }
 
 fn bsdf_sample(
-    sp: Sphere,
+    sp: SurfaceMat,
     onb: Onb,
     front_face: bool,
     wo: vec3<f32>,
@@ -647,7 +964,7 @@ fn bsdf_sample(
     return BsdfSample(onb.n, vec3<f32>(0.0), 0.0, false);
 }
 
-fn bsdf_eval(sp: Sphere, onb: Onb, front_face: bool, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> {
+fn bsdf_eval(sp: SurfaceMat, onb: Onb, front_face: bool, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> {
     let wo_l = to_local(onb, wo);
     let wi_l = to_local(onb, wi);
     if (wo_l.z <= 1e-6) {
@@ -676,7 +993,7 @@ fn bsdf_eval(sp: Sphere, onb: Onb, front_face: bool, wo: vec3<f32>, wi: vec3<f32
     return vec3<f32>(0.0);
 }
 
-fn bsdf_pdf(sp: Sphere, onb: Onb, front_face: bool, wo: vec3<f32>, wi: vec3<f32>) -> f32 {
+fn bsdf_pdf(sp: SurfaceMat, onb: Onb, front_face: bool, wo: vec3<f32>, wi: vec3<f32>) -> f32 {
     let wo_l = to_local(onb, wo);
     let wi_l = to_local(onb, wi);
     if (wo_l.z <= 1e-6) {
@@ -705,7 +1022,7 @@ fn bsdf_pdf(sp: Sphere, onb: Onb, front_face: bool, wo: vec3<f32>, wi: vec3<f32>
     return 0.0;
 }
 
-// --- Sphere light cone sampling ---
+// --- Sphere & Triangle area light sampling ---
 
 fn sample_sphere_cone(
     origin: vec3<f32>,
@@ -756,17 +1073,73 @@ fn sphere_cone_pdf_on_hit(origin: vec3<f32>, center: vec3<f32>, radius: f32) -> 
     return 1.0 / (TWO_PI * one_minus_cos);
 }
 
+fn sample_tri_light(origin: vec3<f32>, tri: TriGeom, rng: ptr<function, u32>) -> vec4<f32> {
+    let cross_e = cross(tri.p1.xyz - tri.p0.xyz, tri.p2.xyz - tri.p0.xyz);
+    let len = length(cross_e);
+    let area = 0.5 * len;
+    if (area <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let ng = cross_e / len;
+    let r1 = rand_f32(rng);
+    let r2 = rand_f32(rng);
+    let su = sqrt(r1);
+    let b0 = 1.0 - su;
+    let b1 = r2 * su;
+    let b2 = 1.0 - b0 - b1;
+    let lp = tri.p0.xyz * b0 + tri.p1.xyz * b1 + tri.p2.xyz * b2;
+
+    let to_light = lp - origin;
+    let dist_sq = dot(to_light, to_light);
+    if (dist_sq <= 1e-12) {
+        return vec4<f32>(0.0);
+    }
+    let dir = to_light / sqrt(dist_sq);
+    let cos_light = abs(dot(dir, ng));
+    if (cos_light <= 1e-6) {
+        return vec4<f32>(0.0);
+    }
+    let pdf = dist_sq / (area * cos_light);
+    return vec4<f32>(dir, pdf);
+}
+
+fn tri_light_pdf_on_hit(origin: vec3<f32>, hit_point: vec3<f32>, tri: TriGeom) -> f32 {
+    let cross_e = cross(tri.p1.xyz - tri.p0.xyz, tri.p2.xyz - tri.p0.xyz);
+    let len = length(cross_e);
+    let area = 0.5 * len;
+    if (area <= 0.0) {
+        return 0.0;
+    }
+    let ng = cross_e / len;
+    let d = hit_point - origin;
+    let dist_sq = dot(d, d);
+    if (dist_sq <= 1e-12) {
+        return 0.0;
+    }
+    let dir = d / sqrt(dist_sq);
+    let cos_light = abs(dot(dir, ng));
+    if (cos_light <= 1e-6) {
+        return 0.0;
+    }
+    return dist_sq / (area * cos_light);
+}
+
 fn sample_light(rng: ptr<function, u32>) -> Light {
     if (params.light_count == 1u) {
-        return lights[0];
+        return read_light(0u);
     }
     let u = rand_f32(rng);
-    for (var i: u32 = 0u; i < params.light_count; i = i + 1u) {
-        if (u <= lights[i].cdf) {
-            return lights[i];
+    var lo: u32 = 0u;
+    var hi: u32 = params.light_count - 1u;
+    while (lo < hi) {
+        let mid = (lo + hi) >> 1u;
+        if (read_light(mid).cdf < u) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
         }
     }
-    return lights[params.light_count - 1u];
+    return read_light(lo);
 }
 
 // --- HDR environment map equirectangular lookup & 2D CDF sampling ---
@@ -803,15 +1176,15 @@ fn env_eval(dir: vec3<f32>) -> vec3<f32> {
     let tx = fx - f32(x0);
     let ty = fy - f32(y0);
 
-    let ix0 = u32(((x0 % w) + w) % w);
-    let ix1 = (ix0 + 1u) % params.env_width;
-    let iy0 = u32(clamp(y0, 0, h - 1));
-    let iy1 = min(iy0 + 1u, params.env_height - 1u);
+    let ix0 = ((x0 % w) + w) % w;
+    let ix1 = (ix0 + 1) % w;
+    let iy0 = clamp(y0, 0, h - 1);
+    let iy1 = min(iy0 + 1, h - 1);
 
-    let c00 = env_pixels[iy0 * params.env_width + ix0].xyz;
-    let c10 = env_pixels[iy0 * params.env_width + ix1].xyz;
-    let c01 = env_pixels[iy1 * params.env_width + ix0].xyz;
-    let c11 = env_pixels[iy1 * params.env_width + ix1].xyz;
+    let c00 = textureLoad(env_tex, vec2<i32>(ix0, iy0), 0).xyz;
+    let c10 = textureLoad(env_tex, vec2<i32>(ix1, iy0), 0).xyz;
+    let c01 = textureLoad(env_tex, vec2<i32>(ix0, iy1), 0).xyz;
+    let c11 = textureLoad(env_tex, vec2<i32>(ix1, iy1), 0).xyz;
 
     let top = mix(c00, c10, tx);
     let bot = mix(c01, c11, tx);
@@ -823,9 +1196,9 @@ fn env_pdf(dir: vec3<f32>) -> f32 {
     if (uvs.z < 1e-6) {
         return 0.0;
     }
-    let ix = min(u32(uvs.x * f32(params.env_width)), params.env_width - 1u);
-    let iy = min(u32(uvs.y * f32(params.env_height)), params.env_height - 1u);
-    let p_uv = env_pixels[iy * params.env_width + ix].w;
+    let ix = min(i32(uvs.x * f32(params.env_width)), i32(params.env_width) - 1);
+    let iy = min(i32(uvs.y * f32(params.env_height)), i32(params.env_height) - 1);
+    let p_uv = textureLoad(env_tex, vec2<i32>(ix, iy), 0).w;
     return p_uv / (2.0 * PI * PI * uvs.z);
 }
 
@@ -834,14 +1207,14 @@ fn sample_cdf(offset: u32, len: u32, u: f32) -> vec2<f32> {
     var hi: u32 = len - 2u;
     while (lo < hi) {
         let mid = (lo + hi + 1u) >> 1u;
-        if (env_cdfs[offset + mid] <= u) {
+        if (read_env_cdf(offset + mid) <= u) {
             lo = mid;
         } else {
             hi = mid - 1u;
         }
     }
-    let c0 = env_cdfs[offset + lo];
-    let c1 = env_cdfs[offset + lo + 1u];
+    let c0 = read_env_cdf(offset + lo);
+    let c1 = read_env_cdf(offset + lo + 1u);
     let du = select(0.0, clamp((u - c0) / (c1 - c0), 0.0, 0.9999999), c1 > c0);
     return vec2<f32>(f32(lo), du);
 }
@@ -873,7 +1246,7 @@ fn env_sample(rng: ptr<function, u32>) -> EnvSample {
     if (sin_theta < 1e-6) {
         return EnvSample(dir, env_eval(dir), 0.0);
     }
-    let p_uv = env_pixels[iy * params.env_width + ix].w;
+    let p_uv = textureLoad(env_tex, vec2<i32>(i32(ix), i32(iy)), 0).w;
     let pdf = p_uv / (2.0 * PI * PI * sin_theta);
     return EnvSample(dir, env_eval(dir), pdf);
 }
@@ -906,6 +1279,7 @@ fn trace_path(
 ) -> TraceResult {
     var cur_origin = init_origin;
     var cur_dir = normalize(init_dir);
+    var cur_t_min: f32 = select(0.001, 1e-4, HAS_TRIS);
     var radiance = vec3<f32>(0.0);
     var throughput = vec3<f32>(1.0);
     var ignore_idx = EMPTY_NODE;
@@ -922,8 +1296,8 @@ fn trace_path(
 
     for (var bounce: u32 = 0u; bounce < params.max_depth; bounce = bounce + 1u) {
         *ray_count = *ray_count + 1u;
-        let hit = hit_scene(cur_origin, cur_dir, 0.001, 1e20, ignore_idx);
-        if (hit.sphere_idx == EMPTY_NODE) {
+        let hit = hit_scene(cur_origin, cur_dir, cur_t_min, 1e20, ignore_idx);
+        if (hit.prim_ref == EMPTY_NODE) {
             let bg = background(cur_dir);
             if (!aov_recorded) {
                 aov_albedo = aov_throughput * bg;
@@ -944,11 +1318,73 @@ fn trace_path(
         }
 
         aov_dist = aov_dist + hit.t;
-        let sp = spheres[hit.sphere_idx];
-        let point = cur_origin + cur_dir * hit.t;
-        let outward = (point - sp.center_radius.xyz) / sp.center_radius.w;
-        let front_face = dot(cur_dir, outward) < 0.0;
-        let normal = select(-outward, outward, front_face);
+        let is_tri = HAS_TRIS && ((hit.prim_ref & PRIM_TRI_BIT) != 0u);
+
+        var point: vec3<f32>;
+        var normal: vec3<f32>;
+        var ng: vec3<f32>;
+        var front_face: bool;
+        var sp: SurfaceMat;
+        var p_sel: f32 = 0.0;
+
+        if (!is_tri) {
+            let gsp = spheres[hit.prim_ref];
+            point = cur_origin + cur_dir * hit.t;
+            let outward = (point - gsp.center_radius.xyz) / gsp.center_radius.w;
+            front_face = dot(cur_dir, outward) < 0.0;
+            normal = select(-outward, outward, front_face);
+            ng = normal;
+            sp = SurfaceMat(gsp.albedo_param, gsp.mat_type, gsp.param2);
+            p_sel = gsp.param2;
+        } else {
+            let ti = hit.prim_ref & (~PRIM_TRI_BIT);
+            let tg = tri_geom[ti];
+            let ta = tri_attrib[ti];
+            let b0 = hit.b0;
+            let b1 = hit.b1;
+            let b2 = 1.0 - b0 - b1;
+            point = tg.p0.xyz * b0 + tg.p1.xyz * b1 + tg.p2.xyz * b2;
+            let ng_raw = cross(tg.p1.xyz - tg.p0.xyz, tg.p2.xyz - tg.p0.xyz);
+            let ng_len2 = dot(ng_raw, ng_raw);
+            let ng_unit = select(vec3<f32>(0.0, 1.0, 0.0), ng_raw / sqrt(ng_len2), ng_len2 > 1e-24);
+            front_face = dot(cur_dir, ng_unit) < 0.0;
+            ng = select(-ng_unit, ng_unit, front_face);
+
+            let n_interp = ta.n0_u0.xyz * b0 + ta.n1_v0.xyz * b1 + ta.n2_u1.xyz * b2;
+            let n_len2 = dot(n_interp, n_interp);
+            var ns = select(ng, n_interp / sqrt(n_len2), n_len2 > 1e-20);
+            if (dot(ns, ng) < 0.0) {
+                ns = -ns;
+            }
+            let wo_dir = -cur_dir;
+            let dot_wo_ns = dot(wo_dir, ns);
+            if (dot_wo_ns < 1e-4) {
+                let dot_wo_ng = dot(wo_dir, ng);
+                if (dot_wo_ng > 1e-4) {
+                    let alpha = clamp((1e-4 - dot_wo_ns) / (dot_wo_ng - dot_wo_ns), 0.0, 1.0);
+                    let blended = mix(ns, ng, alpha);
+                    let bl2 = dot(blended, blended);
+                    ns = select(ng, blended / sqrt(bl2), bl2 > 1e-20);
+                } else {
+                    ns = ng;
+                }
+            }
+            normal = ns;
+
+            let mat_id = bitcast<u32>(ta.uv12_mat.w);
+            let minfo = read_material(mat_id);
+            var alb_param = minfo.albedo_param;
+            if (minfo.tex_id != NO_TEX) {
+                let uv0 = vec2<f32>(ta.n0_u0.w, ta.n1_v0.w);
+                let uv1 = vec2<f32>(ta.n2_u1.w, ta.uv12_mat.x);
+                let uv2 = vec2<f32>(ta.uv12_mat.y, ta.uv12_mat.z);
+                let uv = uv0 * b0 + uv1 * b1 + uv2 * b2;
+                let tc = sample_tex_atlas(minfo.tex_id, uv);
+                alb_param = vec4<f32>(alb_param.xyz * tc, alb_param.w);
+            }
+            sp = SurfaceMat(alb_param, minfo.mat_type, minfo.param2);
+            p_sel = minfo.param2;
+        }
 
         if (sp.mat_type == MAT_EMISSIVE) {
             if (!aov_recorded) {
@@ -961,11 +1397,15 @@ fn trace_path(
             if (bounce > 0u && !prev_specular) {
                 if (params.integrator == INT_NEE) {
                     w = 0.0;
-                } else if (params.integrator == INT_MIS) {
-                    let p_sel = sp.param2;
-                    if (p_sel > 0.0) {
-                        let p_cone = sphere_cone_pdf_on_hit(prev_hit_point, sp.center_radius.xyz, sp.center_radius.w);
+                } else if (params.integrator == INT_MIS && p_sel > 0.0) {
+                    if (!is_tri) {
+                        let gsp = spheres[hit.prim_ref];
+                        let p_cone = sphere_cone_pdf_on_hit(prev_hit_point, gsp.center_radius.xyz, gsp.center_radius.w);
                         w = power_heuristic(prev_bsdf_pdf, p_sel * p_cone);
+                    } else {
+                        let ti = hit.prim_ref & (~PRIM_TRI_BIT);
+                        let p_area = tri_light_pdf_on_hit(prev_hit_point, point, tri_geom[ti]);
+                        w = power_heuristic(prev_bsdf_pdf, p_sel * p_area);
                     }
                 }
             }
@@ -988,25 +1428,48 @@ fn trace_path(
         if (params.integrator != INT_NAIVE && !is_delta) {
             if (params.light_count > 0u) {
                 let light = sample_light(rng);
-                let lsp = spheres[light.sphere_idx];
-                let cone = sample_sphere_cone(point, lsp.center_radius.xyz, lsp.center_radius.w, rng);
-                let cone_pdf = cone.w;
-                if (cone_pdf > 0.0) {
-                    let wi = cone.xyz;
-                    let f = bsdf_eval(sp, onb, front_face, wo, wi);
-                    let cos_i = abs(dot(wi, normal));
-                    if (cos_i > 0.0 && (f.x > 0.0 || f.y > 0.0 || f.z > 0.0)) {
-                        *ray_count = *ray_count + 1u;
-                        let shadow_outward = front_face == (dot(wi, normal) > 0.0);
-                        let shadow_ignore = select(EMPTY_NODE, hit.sphere_idx, shadow_outward);
-                        let sh = hit_scene(point, wi, 0.001, 1e20, shadow_ignore);
-                        if (sh.sphere_idx == light.sphere_idx) {
-                            let p_light = light.select_prob * cone_pdf;
-                            var w = 1.0;
-                            if (params.integrator == INT_MIS) {
-                                w = power_heuristic(p_light, bsdf_pdf(sp, onb, front_face, wo, wi));
+                var sampled = vec4<f32>(0.0);
+                var le = vec3<f32>(0.0);
+                if (!HAS_TRIS || (light.prim_ref & PRIM_TRI_BIT) == 0u) {
+                    let lsp = spheres[light.prim_ref];
+                    sampled = sample_sphere_cone(point, lsp.center_radius.xyz, lsp.center_radius.w, rng);
+                    le = lsp.albedo_param.xyz;
+                } else {
+                    let lti = light.prim_ref & (~PRIM_TRI_BIT);
+                    sampled = sample_tri_light(point, tri_geom[lti], rng);
+                    let lmat_id = bitcast<u32>(tri_attrib[lti].uv12_mat.w);
+                    le = read_material(lmat_id).albedo_param.xyz;
+                }
+                let light_pdf = sampled.w;
+                if (light_pdf > 0.0) {
+                    let wi = sampled.xyz;
+                    let same_side = (dot(wi, ng) > 0.0) == (dot(wi, normal) > 0.0);
+                    if (same_side) {
+                        let f = bsdf_eval(sp, onb, front_face, wo, wi);
+                        let cos_i = abs(dot(wi, normal));
+                        if (cos_i > 0.0 && (f.x > 0.0 || f.y > 0.0 || f.z > 0.0)) {
+                            *ray_count = *ray_count + 1u;
+                            var shadow_origin = point;
+                            var shadow_t_min: f32 = 0.001;
+                            var shadow_ignore = EMPTY_NODE;
+                            if (is_tri) {
+                                let n_out = select(-ng, ng, dot(wi, ng) >= 0.0);
+                                shadow_origin = offset_ray(point, n_out);
+                                shadow_t_min = 1e-6;
+                                shadow_ignore = hit.prim_ref;
+                            } else {
+                                let shadow_outward = front_face == (dot(wi, ng) > 0.0);
+                                shadow_ignore = select(EMPTY_NODE, hit.prim_ref, shadow_outward);
                             }
-                            radiance = radiance + throughput * f * lsp.albedo_param.xyz * (cos_i * w / p_light);
+                            let sh = hit_scene(shadow_origin, wi, shadow_t_min, 1e20, shadow_ignore);
+                            if (sh.prim_ref == light.prim_ref) {
+                                let p_light = light.select_prob * light_pdf;
+                                var w = 1.0;
+                                if (params.integrator == INT_MIS) {
+                                    w = power_heuristic(p_light, bsdf_pdf(sp, onb, front_face, wo, wi));
+                                }
+                                radiance = radiance + throughput * f * le * (cos_i * w / p_light);
+                            }
                         }
                     }
                 }
@@ -1016,19 +1479,32 @@ fn trace_path(
                 let es = env_sample(rng);
                 if (es.pdf > 0.0) {
                     let wi = es.dir;
-                    let f = bsdf_eval(sp, onb, front_face, wo, wi);
-                    let cos_i = abs(dot(wi, normal));
-                    if (cos_i > 0.0 && (f.x > 0.0 || f.y > 0.0 || f.z > 0.0)) {
-                        *ray_count = *ray_count + 1u;
-                        let shadow_outward = front_face == (dot(wi, normal) > 0.0);
-                        let shadow_ignore = select(EMPTY_NODE, hit.sphere_idx, shadow_outward);
-                        let sh = hit_scene(point, wi, 0.001, 1e20, shadow_ignore);
-                        if (sh.sphere_idx == EMPTY_NODE) {
-                            var w = 1.0;
-                            if (params.integrator == INT_MIS) {
-                                w = power_heuristic(es.pdf, bsdf_pdf(sp, onb, front_face, wo, wi));
+                    let same_side = (dot(wi, ng) > 0.0) == (dot(wi, normal) > 0.0);
+                    if (same_side) {
+                        let f = bsdf_eval(sp, onb, front_face, wo, wi);
+                        let cos_i = abs(dot(wi, normal));
+                        if (cos_i > 0.0 && (f.x > 0.0 || f.y > 0.0 || f.z > 0.0)) {
+                            *ray_count = *ray_count + 1u;
+                            var shadow_origin = point;
+                            var shadow_t_min: f32 = 0.001;
+                            var shadow_ignore = EMPTY_NODE;
+                            if (is_tri) {
+                                let n_out = select(-ng, ng, dot(wi, ng) >= 0.0);
+                                shadow_origin = offset_ray(point, n_out);
+                                shadow_t_min = 1e-6;
+                                shadow_ignore = hit.prim_ref;
+                            } else {
+                                let shadow_outward = front_face == (dot(wi, ng) > 0.0);
+                                shadow_ignore = select(EMPTY_NODE, hit.prim_ref, shadow_outward);
                             }
-                            radiance = radiance + throughput * f * es.radiance * (cos_i * w / es.pdf);
+                            let sh = hit_scene(shadow_origin, wi, shadow_t_min, 1e20, shadow_ignore);
+                            if (sh.prim_ref == EMPTY_NODE) {
+                                var w = 1.0;
+                                if (params.integrator == INT_MIS) {
+                                    w = power_heuristic(es.pdf, bsdf_pdf(sp, onb, front_face, wo, wi));
+                                }
+                                radiance = radiance + throughput * f * es.radiance * (cos_i * w / es.pdf);
+                            }
                         }
                     }
                 }
@@ -1043,6 +1519,9 @@ fn trace_path(
         if (bs.pdf <= 0.0) {
             break;
         }
+        if ((dot(bs.wi, ng) > 0.0) != (dot(bs.wi, normal) > 0.0)) {
+            break;
+        }
         let cos_i = abs(dot(bs.wi, normal));
         let bsdf_weight = bs.f * (cos_i / bs.pdf);
         if (!aov_recorded && sp.mat_type == MAT_METAL) {
@@ -1053,7 +1532,6 @@ fn trace_path(
             break;
         }
 
-        // Unbiased Russian roulette after 3 bounces
         if (bounce >= 3u) {
             let p = min(max(throughput.x, max(throughput.y, throughput.z)), 0.95);
             if (rand_f32(rng) >= p) {
@@ -1062,12 +1540,20 @@ fn trace_path(
             throughput = throughput / p;
         }
 
-        let next_outward = front_face == (dot(bs.wi, normal) > 0.0);
-        ignore_idx = select(EMPTY_NODE, hit.sphere_idx, next_outward);
         prev_bsdf_pdf = bs.pdf;
         prev_specular = bs.is_specular;
         prev_hit_point = point;
-        cur_origin = point;
+        if (is_tri) {
+            let n_out = select(-ng, ng, dot(bs.wi, ng) >= 0.0);
+            cur_origin = offset_ray(point, n_out);
+            cur_t_min = 1e-6;
+            ignore_idx = hit.prim_ref;
+        } else {
+            let next_outward = front_face == (dot(bs.wi, ng) > 0.0);
+            ignore_idx = select(EMPTY_NODE, hit.prim_ref, next_outward);
+            cur_origin = point;
+            cur_t_min = 0.001;
+        }
         cur_dir = bs.wi;
     }
 

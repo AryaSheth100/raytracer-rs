@@ -1,13 +1,20 @@
 use crate::bsdf::{power_heuristic, Bsdf};
-use crate::bvh::{Bvh, Bvh4};
+use crate::bvh::{Bvh, Bvh4, NO_PRIM, PRIM_TRI_BIT};
 use crate::denoise::{compute_spatial_variance_cpu, luminance, AovBuffers, DenoiseConfig};
 use crate::hdr::EnvMap;
+use crate::image::Texture;
+use crate::json::{parse_json, JsonValue};
+use crate::obj::{load_obj, transform_triangles, ObjTriangle};
 use crate::rng::Rng;
 use crate::vec3::{Color, Point, Vec3};
+use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
+use std::path::Path;
 use std::sync::Arc;
 
 pub use crate::bsdf::Material;
+
+pub const NO_TEX: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccelMode {
@@ -35,16 +42,266 @@ impl Ray {
     }
 }
 
+/// Precomputed ray data for Woop, Benthin, Wald (2013) watertight ray/triangle intersection.
+#[derive(Clone, Copy, Debug)]
+pub struct WoopRay {
+    pub origin: Point,
+    pub kx: usize,
+    pub ky: usize,
+    pub kz: usize,
+    pub sx: f64,
+    pub sy: f64,
+    pub sz: f64,
+}
+
+impl WoopRay {
+    #[inline]
+    pub fn new(ray: &Ray) -> Self {
+        let ax = ray.dir.x.abs();
+        let ay = ray.dir.y.abs();
+        let az = ray.dir.z.abs();
+        let kz = if ax > ay && ax > az {
+            0
+        } else if ay > az {
+            1
+        } else {
+            2
+        };
+        let mut kx = kz + 1;
+        if kx == 3 {
+            kx = 0;
+        }
+        let mut ky = kx + 1;
+        if ky == 3 {
+            ky = 0;
+        }
+        let dz = ray.dir.get(kz);
+        if dz < 0.0 {
+            std::mem::swap(&mut kx, &mut ky);
+        }
+        let sz = 1.0 / dz;
+        let sx = ray.dir.get(kx) * sz;
+        let sy = ray.dir.get(ky) * sz;
+        Self {
+            origin: ray.origin,
+            kx,
+            ky,
+            kz,
+            sx,
+            sy,
+            sz,
+        }
+    }
+}
+
+/// Hot geometry data for a triangle (kept separate from shading attributes for BVH cache locality).
+#[derive(Clone, Copy, Debug)]
+pub struct TriGeom {
+    pub p0: Point,
+    pub p1: Point,
+    pub p2: Point,
+}
+
+impl TriGeom {
+    /// Watertight ray/triangle intersection (Woop, Benthin, Wald 2013).
+    /// Returns `(t, b0, b1)` where hit point = `b0*p0 + b1*p1 + (1-b0-b1)*p2`.
+    #[inline]
+    pub fn hit_woop(&self, wr: &WoopRay, t_min: f64, t_max: f64) -> Option<(f64, f64, f64)> {
+        let a = self.p0 - wr.origin;
+        let b = self.p1 - wr.origin;
+        let c = self.p2 - wr.origin;
+
+        let ax = a.get(wr.kx) - wr.sx * a.get(wr.kz);
+        let ay = a.get(wr.ky) - wr.sy * a.get(wr.kz);
+        let bx = b.get(wr.kx) - wr.sx * b.get(wr.kz);
+        let by = b.get(wr.ky) - wr.sy * b.get(wr.kz);
+        let cx = c.get(wr.kx) - wr.sx * c.get(wr.kz);
+        let cy = c.get(wr.ky) - wr.sy * c.get(wr.kz);
+
+        let u = cx * by - cy * bx;
+        let v = ax * cy - ay * cx;
+        let w = bx * ay - by * ax;
+
+        if (u < 0.0 || v < 0.0 || w < 0.0) && (u > 0.0 || v > 0.0 || w > 0.0) {
+            return None;
+        }
+
+        let det = u + v + w;
+        if det == 0.0 {
+            return None;
+        }
+
+        let az = wr.sz * a.get(wr.kz);
+        let bz = wr.sz * b.get(wr.kz);
+        let cz = wr.sz * c.get(wr.kz);
+        let t_scaled = u * az + v * bz + w * cz;
+
+        if det > 0.0 {
+            if t_scaled <= t_min * det || t_scaled >= t_max * det {
+                return None;
+            }
+        } else if t_scaled >= t_min * det || t_scaled <= t_max * det {
+            return None;
+        }
+
+        let inv_det = 1.0 / det;
+        Some((t_scaled * inv_det, u * inv_det, v * inv_det))
+    }
+
+    #[inline]
+    pub fn area_and_normal(&self) -> (f64, Vec3) {
+        let cross = (self.p1 - self.p0).cross(self.p2 - self.p0);
+        let len = cross.length();
+        if len > 1e-24 {
+            (0.5 * len, cross / len)
+        } else {
+            (0.0, Vec3::new(0.0, 1.0, 0.0))
+        }
+    }
+}
+
+/// Cold shading attributes for a triangle (fetched only for the closest winning hit).
+#[derive(Clone, Copy, Debug)]
+pub struct TriAttrib {
+    pub n0: Vec3,
+    pub n1: Vec3,
+    pub n2: Vec3,
+    pub uv0: [f64; 2],
+    pub uv1: [f64; 2],
+    pub uv2: [f64; 2],
+    pub material: Material,
+    pub tex_id: u32,
+}
+
+impl TriAttrib {
+    pub fn flat(material: Material) -> Self {
+        Self {
+            n0: Vec3::default(),
+            n1: Vec3::default(),
+            n2: Vec3::default(),
+            uv0: [0.0, 0.0],
+            uv1: [0.0, 0.0],
+            uv2: [0.0, 0.0],
+            material,
+            tex_id: NO_TEX,
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn make_hit(
+        &self,
+        geom: &TriGeom,
+        ray: &Ray,
+        t: f64,
+        b0: f64,
+        b1: f64,
+        tri_idx: usize,
+        textures: &[Texture],
+    ) -> Hit {
+        let b2 = 1.0 - b0 - b1;
+        let point = geom.p0 * b0 + geom.p1 * b1 + geom.p2 * b2;
+        let ng_raw = (geom.p1 - geom.p0).cross(geom.p2 - geom.p0);
+        let ng_len2 = ng_raw.dot(ng_raw);
+        let ng_unit = if ng_len2 > 1e-30 {
+            ng_raw / ng_len2.sqrt()
+        } else {
+            Vec3::new(0.0, 1.0, 0.0)
+        };
+        let front_face = ray.dir.dot(ng_unit) < 0.0;
+        let ng = if front_face { ng_unit } else { -ng_unit };
+
+        let n_interp = self.n0 * b0 + self.n1 * b1 + self.n2 * b2;
+        let n_len2 = n_interp.dot(n_interp);
+        let mut ns = if n_len2 > 1e-24 {
+            n_interp / n_len2.sqrt()
+        } else {
+            ng
+        };
+        if ns.dot(ng) < 0.0 {
+            ns = -ns;
+        }
+        // Prevent grazing-silhouette black faces where interpolated shading normal tilts away from wo.
+        let ray_len = ray.dir.length();
+        let wo = if ray_len > 0.0 { -ray.dir / ray_len } else { ng };
+        let dot_wo_ns = wo.dot(ns);
+        if dot_wo_ns < 1e-4 {
+            let dot_wo_ng = wo.dot(ng);
+            if dot_wo_ng > 1e-4 {
+                let alpha = ((1e-4 - dot_wo_ns) / (dot_wo_ng - dot_wo_ns)).clamp(0.0, 1.0);
+                let blended = ns * (1.0 - alpha) + ng * alpha;
+                let bl2 = blended.dot(blended);
+                ns = if bl2 > 1e-24 { blended / bl2.sqrt() } else { ng };
+            } else {
+                ns = ng;
+            }
+        }
+
+        let mut mat = self.material;
+        if self.tex_id != NO_TEX {
+            let u = self.uv0[0] * b0 + self.uv1[0] * b1 + self.uv2[0] * b2;
+            let v = self.uv0[1] * b0 + self.uv1[1] * b1 + self.uv2[1] * b2;
+            let tc = textures[self.tex_id as usize].sample_bilinear(u, v);
+            mat = match mat {
+                Material::Lambertian { albedo } => Material::Lambertian {
+                    albedo: albedo.hadamard(tc),
+                },
+                Material::Metal { albedo, roughness } => Material::Metal {
+                    albedo: albedo.hadamard(tc),
+                    roughness,
+                },
+                other => other,
+            };
+        }
+
+        Hit {
+            t,
+            point,
+            normal: ns,
+            ng,
+            front_face,
+            material: mat,
+            prim_ref: (tri_idx as u32) | PRIM_TRI_BIT,
+        }
+    }
+}
+
+/// Wächter & Binder (Ray Tracing Gems Ch. 6) scale-adaptive self-intersection offset.
+#[inline]
+pub fn offset_ray_origin(p: Point, n_out: Vec3) -> Point {
+    const ORIGIN: f64 = 1.0 / 32.0;
+    const FLOAT_SCALE: f64 = 1e-8;
+    const INT_SCALE: f64 = 65536.0;
+    #[inline]
+    fn shift(x: f64, ni: f64) -> f64 {
+        if x.abs() < ORIGIN {
+            x + FLOAT_SCALE * ni
+        } else {
+            let bits = x.to_bits() as i64;
+            let delta = (INT_SCALE * ni) as i64;
+            let next = if x < 0.0 { bits - delta } else { bits + delta };
+            f64::from_bits(next as u64)
+        }
+    }
+    Point::new(
+        shift(p.x, n_out.x),
+        shift(p.y, n_out.y),
+        shift(p.z, n_out.z),
+    )
+}
+
 pub struct Hit {
     #[allow(dead_code)]
     pub t: f64,
     pub point: Point,
-    pub normal: Vec3, // always points against the incoming ray
+    pub normal: Vec3, // shading normal (faces incoming ray)
+    pub ng: Vec3,     // geometric normal (faces incoming ray)
     pub front_face: bool,
     pub material: Material,
-    pub sphere_idx: usize,
+    pub prim_ref: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
 pub struct Sphere {
     pub center: Point,
     pub radius: f64,
@@ -76,21 +333,23 @@ impl Sphere {
 
     /// Construct full surface `Hit` data once the closest `t` is known.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub fn make_hit(&self, ray: &Ray, t: f64, sphere_idx: usize) -> Hit {
         let point = ray.at(t);
         let outward = (point - self.center) / self.radius;
         let front_face = ray.dir.dot(outward) < 0.0;
+        let n = if front_face { outward } else { -outward };
         Hit {
             t,
             point,
-            normal: if front_face { outward } else { -outward },
+            normal: n,
+            ng: n,
             front_face,
             material: self.material,
-            sphere_idx,
+            prim_ref: sphere_idx as u32,
         }
     }
 
-    /// Solve |origin + t·dir − center|² = r² for the nearest t in (t_min, t_max).
     #[allow(dead_code)]
     pub fn hit(&self, ray: &Ray, t_min: f64, t_max: f64) -> Option<Hit> {
         self.hit_t(ray, t_min, t_max)
@@ -99,8 +358,8 @@ impl Sphere {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct SphereLight {
-    pub sphere_idx: usize,
+pub struct AreaLight {
+    pub prim_ref: u32,
     pub select_prob: f64,
     pub cdf: f64,
 }
@@ -113,13 +372,19 @@ pub enum Accel {
 
 pub struct Scene {
     pub spheres: Vec<Sphere>,
+    pub tri_geoms: Vec<TriGeom>,
+    pub tri_attribs: Vec<TriAttrib>,
+    pub textures: Vec<Texture>,
+    pub texture_paths: Vec<String>,
     pub sky: bool,
     pub env: Option<Arc<EnvMap>>,
     pub env_intensity: f64,
     pub integrator: Integrator,
-    pub lights: Vec<SphereLight>,
+    pub lights: Vec<AreaLight>,
     light_prob_by_sphere: Vec<f64>,
+    light_prob_by_tri: Vec<f64>,
     accel: Accel,
+    pub bvh_build_secs: f64,
 }
 
 pub struct ExportConfig<'a> {
@@ -132,29 +397,56 @@ pub struct ExportConfig<'a> {
 }
 
 impl Scene {
-    /// Build a scene and its default 4-wide bounding volume hierarchy (BVH4).
     #[allow(dead_code)]
     pub fn new(spheres: Vec<Sphere>, sky: bool) -> Scene {
         Self::with_accel(spheres, sky, AccelMode::Bvh4)
     }
 
-    /// Build a scene with the requested acceleration structure.
     pub fn with_accel(spheres: Vec<Sphere>, sky: bool, mode: AccelMode) -> Scene {
-        let (lights, light_prob_by_sphere) = build_lights(&spheres);
+        Self::with_prims(
+            spheres,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            sky,
+            mode,
+        )
+    }
+
+    pub fn with_prims(
+        spheres: Vec<Sphere>,
+        tri_geoms: Vec<TriGeom>,
+        tri_attribs: Vec<TriAttrib>,
+        textures: Vec<Texture>,
+        texture_paths: Vec<String>,
+        sky: bool,
+        mode: AccelMode,
+    ) -> Scene {
+        let (lights, light_prob_by_sphere, light_prob_by_tri) =
+            build_lights(&spheres, &tri_geoms, &tri_attribs);
+        let t0 = std::time::Instant::now();
         let accel = match mode {
-            AccelMode::Bvh4 => Accel::Bvh4(Bvh4::build(&spheres)),
-            AccelMode::Bvh2 => Accel::Bvh2(Bvh::build(&spheres)),
+            AccelMode::Bvh4 => Accel::Bvh4(Bvh4::build(&spheres, &tri_geoms)),
+            AccelMode::Bvh2 => Accel::Bvh2(Bvh::build(&spheres, &tri_geoms)),
             AccelMode::None => Accel::None,
         };
+        let bvh_build_secs = t0.elapsed().as_secs_f64();
         Scene {
             spheres,
+            tri_geoms,
+            tri_attribs,
+            textures,
+            texture_paths,
             sky,
             env: None,
             env_intensity: 1.0,
             integrator: Integrator::Mis,
             lights,
             light_prob_by_sphere,
+            light_prob_by_tri,
             accel,
+            bvh_build_secs,
         }
     }
 
@@ -169,7 +461,6 @@ impl Scene {
         self
     }
 
-    /// Same scene without acceleration (every ray tests every sphere); for benchmarks.
     #[allow(dead_code)]
     pub fn without_bvh(mut self) -> Scene {
         self.accel = Accel::None;
@@ -180,48 +471,121 @@ impl Scene {
         &self.accel
     }
 
+    #[allow(dead_code)]
     pub fn hit(&self, ray: &Ray, t_min: f64, t_max: f64) -> Option<Hit> {
+        self.hit_ignoring(ray, t_min, t_max, NO_PRIM)
+    }
+
+    #[inline]
+    pub fn hit_ignoring(&self, ray: &Ray, t_min: f64, t_max: f64, ignore_prim: u32) -> Option<Hit> {
         match &self.accel {
-            Accel::Bvh4(b) => b.hit(&self.spheres, ray, t_min, t_max),
-            Accel::Bvh2(b) => b.hit(&self.spheres, ray, t_min, t_max),
-            Accel::None => self.hit_brute_force(ray, t_min, t_max),
+            Accel::Bvh4(b) => b.hit(
+                &self.spheres,
+                &self.tri_geoms,
+                &self.tri_attribs,
+                &self.textures,
+                ray,
+                t_min,
+                t_max,
+                ignore_prim,
+            ),
+            Accel::Bvh2(b) => b.hit(
+                &self.spheres,
+                &self.tri_geoms,
+                &self.tri_attribs,
+                &self.textures,
+                ray,
+                t_min,
+                t_max,
+                ignore_prim,
+            ),
+            Accel::None => self.hit_brute_force(ray, t_min, t_max, ignore_prim),
         }
     }
 
-    /// Test every sphere: O(n) per ray.
-    pub fn hit_brute_force(&self, ray: &Ray, t_min: f64, t_max: f64) -> Option<Hit> {
+    /// Test every sphere and triangle: O(n) per ray.
+    pub fn hit_brute_force(
+        &self,
+        ray: &Ray,
+        t_min: f64,
+        t_max: f64,
+        ignore_prim: u32,
+    ) -> Option<Hit> {
         let mut closest = t_max;
-        let mut best_idx = usize::MAX;
+        let mut best_prim = NO_PRIM;
+        let mut best_b0 = 0.0;
+        let mut best_b1 = 0.0;
+
         for (idx, s) in self.spheres.iter().enumerate() {
+            let pref = idx as u32;
+            if pref == ignore_prim {
+                continue;
+            }
             if let Some(t) = s.hit_t(ray, t_min, closest) {
                 closest = t;
-                best_idx = idx;
+                best_prim = pref;
             }
         }
-        if best_idx == usize::MAX {
+        if !self.tri_geoms.is_empty() {
+            let wr = WoopRay::new(ray);
+            for (idx, tri) in self.tri_geoms.iter().enumerate() {
+                let pref = (idx as u32) | PRIM_TRI_BIT;
+                if pref == ignore_prim {
+                    continue;
+                }
+                if let Some((t, b0, b1)) = tri.hit_woop(&wr, t_min, closest) {
+                    closest = t;
+                    best_prim = pref;
+                    best_b0 = b0;
+                    best_b1 = b1;
+                }
+            }
+        }
+
+        if best_prim == NO_PRIM {
             None
+        } else if (best_prim & PRIM_TRI_BIT) == 0 {
+            Some(self.spheres[best_prim as usize].make_hit(ray, closest, best_prim as usize))
         } else {
-            Some(self.spheres[best_idx].make_hit(ray, closest, best_idx))
+            let ti = (best_prim & !PRIM_TRI_BIT) as usize;
+            Some(self.tri_attribs[ti].make_hit(
+                &self.tri_geoms[ti],
+                ray,
+                closest,
+                best_b0,
+                best_b1,
+                ti,
+                &self.textures,
+            ))
         }
     }
 
-    fn sample_light(&self, rng: &mut Rng) -> SphereLight {
+    fn sample_light(&self, rng: &mut Rng) -> AreaLight {
         if self.lights.len() == 1 {
             return self.lights[0];
         }
         let u = rng.next_f64();
-        for &l in &self.lights {
-            if u <= l.cdf {
-                return l;
-            }
-        }
-        *self.lights.last().unwrap()
+        let idx = self.lights.partition_point(|l| l.cdf < u);
+        self.lights[idx.min(self.lights.len() - 1)]
     }
 
     /// Iterative BSDF path tracer with NEE, MIS (power heuristic), and unbiased Russian roulette.
-    /// Increments `ray_count` by every ray traced (primary, bounce, and shadow rays).
-    /// Also returns per-sample first-non-delta AOVs (albedo, world-space normal, linear depth).
     pub fn trace_counted_with_aov(
+        &self,
+        ray: &Ray,
+        depth: u32,
+        rng: &mut Rng,
+        ray_count: &mut u64,
+    ) -> (Color, SampleAov) {
+        if self.tri_geoms.is_empty() {
+            self.trace_inner::<false>(ray, depth, rng, ray_count)
+        } else {
+            self.trace_inner::<true>(ray, depth, rng, ray_count)
+        }
+    }
+
+    #[inline(always)]
+    fn trace_inner<const HAS_TRIS: bool>(
         &self,
         ray: &Ray,
         depth: u32,
@@ -232,6 +596,8 @@ impl Scene {
             origin: ray.origin,
             dir: ray.dir.unit(),
         };
+        let mut cur_ignore = NO_PRIM;
+        let mut cur_t_min = if HAS_TRIS { 1e-4 } else { 0.001 };
         let mut radiance = Color::default();
         let mut throughput = Color::new(1.0, 1.0, 1.0);
         let mut prev_bsdf_pdf = 0.0f64;
@@ -245,8 +611,8 @@ impl Scene {
 
         for bounce in 0..depth {
             *ray_count += 1;
-            // t_min of 0.001 avoids "shadow acne" from re-hitting the same surface.
-            let Some(hit) = self.hit(&cur_ray, 0.001, f64::INFINITY) else {
+            let Some(hit) = self.hit_ignoring(&cur_ray, cur_t_min, f64::INFINITY, cur_ignore)
+            else {
                 let bg = self.background(&cur_ray);
                 if !aov_recorded {
                     aov.albedo = aov_throughput.hadamard(bg);
@@ -272,6 +638,7 @@ impl Scene {
             };
 
             aov_dist += hit.t;
+            let is_tri = HAS_TRIS && (hit.prim_ref & PRIM_TRI_BIT) != 0;
 
             if let Material::Emissive { color } = hit.material {
                 if !aov_recorded {
@@ -286,14 +653,35 @@ impl Scene {
                         Integrator::Naive => 1.0,
                         Integrator::Nee => 0.0,
                         Integrator::Mis => {
-                            let p_sel = self.light_prob_by_sphere[hit.sphere_idx];
-                            if p_sel <= 0.0 {
-                                1.0
+                            if !is_tri {
+                                let si = hit.prim_ref as usize;
+                                let p_sel = self.light_prob_by_sphere[si];
+                                if p_sel <= 0.0 {
+                                    1.0
+                                } else {
+                                    let sp = &self.spheres[si];
+                                    let p_cone = sphere_cone_pdf_on_hit(
+                                        prev_hit_point,
+                                        sp.center,
+                                        sp.radius,
+                                    );
+                                    power_heuristic(prev_bsdf_pdf, p_sel * p_cone)
+                                }
                             } else {
-                                let sp = &self.spheres[hit.sphere_idx];
-                                let p_cone =
-                                    sphere_cone_pdf_on_hit(prev_hit_point, sp.center, sp.radius);
-                                power_heuristic(prev_bsdf_pdf, p_sel * p_cone)
+                                let ti = (hit.prim_ref & !PRIM_TRI_BIT) as usize;
+                                let p_sel = self.light_prob_by_tri[ti];
+                                if p_sel <= 0.0 {
+                                    1.0
+                                } else {
+                                    let (area, ng_light) = self.tri_geoms[ti].area_and_normal();
+                                    let p_area = tri_light_pdf_on_hit(
+                                        prev_hit_point,
+                                        hit.point,
+                                        ng_light,
+                                        area,
+                                    );
+                                    power_heuristic(prev_bsdf_pdf, p_sel * p_area)
+                                }
                             }
                         }
                     }
@@ -323,22 +711,51 @@ impl Scene {
             if self.integrator != Integrator::Naive && !is_delta {
                 if !self.lights.is_empty() {
                     let light = self.sample_light(rng);
-                    let sp = &self.spheres[light.sphere_idx];
-                    if let Some((wi, cone_pdf)) =
+                    let sampled = if !HAS_TRIS || (light.prim_ref & PRIM_TRI_BIT) == 0 {
+                        let sp = &self.spheres[light.prim_ref as usize];
+                        let Material::Emissive { color: le } = sp.material else {
+                            unreachable!();
+                        };
                         sample_sphere_cone(hit.point, sp.center, sp.radius, rng)
-                    {
-                        let f = bsdf.eval(wo, wi);
-                        let cos_i = wi.dot(hit.normal).abs();
-                        if cos_i > 0.0 && (f.x > 0.0 || f.y > 0.0 || f.z > 0.0) {
-                            *ray_count += 1;
-                            let shadow = Ray {
-                                origin: hit.point,
-                                dir: wi,
-                            };
-                            if let Some(sh) = self.hit(&shadow, 0.001, f64::INFINITY) {
-                                if sh.sphere_idx == light.sphere_idx {
-                                    if let Material::Emissive { color: le } = sp.material {
-                                        let p_light = light.select_prob * cone_pdf;
+                            .map(|(wi, pdf)| (wi, pdf, le))
+                    } else {
+                        let ti = (light.prim_ref & !PRIM_TRI_BIT) as usize;
+                        let Material::Emissive { color: le } = self.tri_attribs[ti].material else {
+                            unreachable!();
+                        };
+                        sample_tri_light(hit.point, &self.tri_geoms[ti], rng)
+                            .map(|(wi, pdf)| (wi, pdf, le))
+                    };
+
+                    if let Some((wi, light_pdf, le)) = sampled {
+                        let same_side = !HAS_TRIS || (wi.dot(hit.ng) > 0.0) == (wi.dot(hit.normal) > 0.0);
+                        if same_side {
+                            let f = bsdf.eval(wo, wi);
+                            let cos_i = wi.dot(hit.normal).abs();
+                            if cos_i > 0.0 && (f.x > 0.0 || f.y > 0.0 || f.z > 0.0) {
+                                *ray_count += 1;
+                                let (shadow_origin, shadow_t_min, shadow_ignore) = if is_tri {
+                                    let n_out = if wi.dot(hit.ng) >= 0.0 {
+                                        hit.ng
+                                    } else {
+                                        -hit.ng
+                                    };
+                                    (offset_ray_origin(hit.point, n_out), 1e-6, hit.prim_ref)
+                                } else {
+                                    (hit.point, 0.001, NO_PRIM)
+                                };
+                                let shadow = Ray {
+                                    origin: shadow_origin,
+                                    dir: wi,
+                                };
+                                if let Some(sh) = self.hit_ignoring(
+                                    &shadow,
+                                    shadow_t_min,
+                                    f64::INFINITY,
+                                    shadow_ignore,
+                                ) {
+                                    if sh.prim_ref == light.prim_ref {
+                                        let p_light = light.select_prob * light_pdf;
                                         let w = match self.integrator {
                                             Integrator::Mis => {
                                                 power_heuristic(p_light, bsdf.pdf(wo, wi))
@@ -357,16 +774,31 @@ impl Scene {
 
                 if let Some(ref env) = self.env {
                     let (wi, le_raw, env_pdf) = env.sample(rng);
-                    if env_pdf > 0.0 {
+                    if env_pdf > 0.0
+                        && (!HAS_TRIS || (wi.dot(hit.ng) > 0.0) == (wi.dot(hit.normal) > 0.0))
+                    {
                         let f = bsdf.eval(wo, wi);
                         let cos_i = wi.dot(hit.normal).abs();
                         if cos_i > 0.0 && (f.x > 0.0 || f.y > 0.0 || f.z > 0.0) {
                             *ray_count += 1;
+                            let (shadow_origin, shadow_t_min, shadow_ignore) = if is_tri {
+                                let n_out = if wi.dot(hit.ng) >= 0.0 {
+                                    hit.ng
+                                } else {
+                                    -hit.ng
+                                };
+                                (offset_ray_origin(hit.point, n_out), 1e-6, hit.prim_ref)
+                            } else {
+                                (hit.point, 0.001, NO_PRIM)
+                            };
                             let shadow = Ray {
-                                origin: hit.point,
+                                origin: shadow_origin,
                                 dir: wi,
                             };
-                            if self.hit(&shadow, 0.001, f64::INFINITY).is_none() {
+                            if self
+                                .hit_ignoring(&shadow, shadow_t_min, f64::INFINITY, shadow_ignore)
+                                .is_none()
+                            {
                                 let le = le_raw * self.env_intensity;
                                 let w = match self.integrator {
                                     Integrator::Mis => power_heuristic(env_pdf, bsdf.pdf(wo, wi)),
@@ -389,6 +821,9 @@ impl Scene {
             if sample.pdf <= 0.0 {
                 break;
             }
+            if HAS_TRIS && (sample.wi.dot(hit.ng) > 0.0) != (sample.wi.dot(hit.normal) > 0.0) {
+                break;
+            }
             let cos_i = sample.wi.dot(hit.normal).abs();
             let bsdf_weight = sample.f * (cos_i / sample.pdf);
             if !aov_recorded && matches!(hit.material, Material::Metal { .. }) {
@@ -399,7 +834,6 @@ impl Scene {
                 break;
             }
 
-            // Unbiased Russian roulette after 3 bounces
             if bounce >= 3 {
                 let p = throughput.x.max(throughput.y).max(throughput.z).min(0.95);
                 if rng.next_f64() >= p {
@@ -411,22 +845,35 @@ impl Scene {
             prev_bsdf_pdf = sample.pdf;
             prev_specular = sample.is_specular;
             prev_hit_point = hit.point;
-            cur_ray = Ray {
-                origin: hit.point,
-                dir: sample.wi,
-            };
+            if is_tri {
+                let n_out = if sample.wi.dot(hit.ng) >= 0.0 {
+                    hit.ng
+                } else {
+                    -hit.ng
+                };
+                cur_ray = Ray {
+                    origin: offset_ray_origin(hit.point, n_out),
+                    dir: sample.wi,
+                };
+                cur_ignore = hit.prim_ref;
+                cur_t_min = 1e-6;
+            } else {
+                cur_ray = Ray {
+                    origin: hit.point,
+                    dir: sample.wi,
+                };
+                cur_ignore = NO_PRIM;
+                cur_t_min = 0.001;
+            }
         }
 
         (radiance, aov)
     }
 
-    /// Iterative BSDF path tracer with NEE, MIS (power heuristic), and unbiased Russian roulette.
-    /// Increments `ray_count` by every ray traced (primary, bounce, and shadow rays).
     pub fn trace_counted(&self, ray: &Ray, depth: u32, rng: &mut Rng, ray_count: &mut u64) -> Color {
         self.trace_counted_with_aov(ray, depth, rng, ray_count).0
     }
 
-    /// Follow a ray through up to `depth` bounces and return the light it carries.
     #[allow(dead_code)]
     pub fn trace(&self, ray: &Ray, depth: u32, rng: &mut Rng) -> Color {
         let mut count = 0;
@@ -434,7 +881,14 @@ impl Scene {
     }
 
     /// Export scene and camera description as JSON for independent reference renderers.
-    pub fn to_json(&self, cam: &Camera, cfg: &ExportConfig<'_>) -> String {
+    /// If triangles are present, writes per-material `.obj` mesh files next to `json_path`
+    /// (or into `.` when `out_dir` is None).
+    pub fn to_json_with_meshes(
+        &self,
+        cam: &Camera,
+        cfg: &ExportConfig<'_>,
+        json_path: Option<&Path>,
+    ) -> std::io::Result<String> {
         use std::fmt::Write;
         let mut out = String::with_capacity(2048);
         let integrator_str = match self.integrator {
@@ -446,6 +900,34 @@ impl Scene {
             Some(p) => format!("\"{}\"", p.replace('\\', "\\\\").replace('"', "\\\"")),
             None => "null".to_string(),
         };
+        let mat_to_json = |m: Material, tex_id: u32| -> String {
+            let tex_str = if tex_id != NO_TEX {
+                self.texture_paths
+                    .get(tex_id as usize)
+                    .map(|p| format!(", \"texture\": \"{}\"", p.replace('\\', "\\\\").replace('"', "\\\"")))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            match m {
+                Material::Lambertian { albedo } => format!(
+                    "{{\"type\": \"lambertian\", \"albedo\": [{}, {}, {}]{tex_str}}}",
+                    albedo.x, albedo.y, albedo.z
+                ),
+                Material::Metal { albedo, roughness } => format!(
+                    "{{\"type\": \"metal\", \"albedo\": [{}, {}, {}], \"roughness\": {roughness}{tex_str}}}",
+                    albedo.x, albedo.y, albedo.z
+                ),
+                Material::Dielectric { ior, roughness } => {
+                    format!("{{\"type\": \"dielectric\", \"ior\": {ior}, \"roughness\": {roughness}}}")
+                }
+                Material::Emissive { color } => format!(
+                    "{{\"type\": \"emissive\", \"color\": [{}, {}, {}]}}",
+                    color.x, color.y, color.z
+                ),
+            }
+        };
+
         writeln!(out, "{{").unwrap();
         writeln!(out, "  \"scene\": \"{}\",", cfg.name).unwrap();
         writeln!(out, "  \"width\": {},", cfg.width).unwrap();
@@ -457,12 +939,7 @@ impl Scene {
         writeln!(out, "  \"env\": {env_json},").unwrap();
         writeln!(out, "  \"env_intensity\": {},", self.env_intensity).unwrap();
         writeln!(out, "  \"camera\": {{").unwrap();
-        writeln!(
-            out,
-            "    \"from\": [{}, {}, {}],",
-            cam.origin.x, cam.origin.y, cam.origin.z
-        )
-        .unwrap();
+        writeln!(out, "    \"from\": [{}, {}, {}],", cam.origin.x, cam.origin.y, cam.origin.z).unwrap();
         writeln!(out, "    \"at\": [{}, {}, {}],", cam.at.x, cam.at.y, cam.at.z).unwrap();
         writeln!(out, "    \"up\": [0.0, 1.0, 0.0],").unwrap();
         writeln!(out, "    \"vfov_deg\": {},", cam.vfov_deg).unwrap();
@@ -472,23 +949,7 @@ impl Scene {
         writeln!(out, "  \"spheres\": [").unwrap();
         for (idx, sp) in self.spheres.iter().enumerate() {
             let comma = if idx + 1 < self.spheres.len() { "," } else { "" };
-            let mat_json = match sp.material {
-                Material::Lambertian { albedo } => format!(
-                    "{{\"type\": \"lambertian\", \"albedo\": [{}, {}, {}]}}",
-                    albedo.x, albedo.y, albedo.z
-                ),
-                Material::Metal { albedo, roughness } => format!(
-                    "{{\"type\": \"metal\", \"albedo\": [{}, {}, {}], \"roughness\": {roughness}}}",
-                    albedo.x, albedo.y, albedo.z
-                ),
-                Material::Dielectric { ior, roughness } => {
-                    format!("{{\"type\": \"dielectric\", \"ior\": {ior}, \"roughness\": {roughness}}}")
-                }
-                Material::Emissive { color } => format!(
-                    "{{\"type\": \"emissive\", \"color\": [{}, {}, {}]}}",
-                    color.x, color.y, color.z
-                ),
-            };
+            let mat_json = mat_to_json(sp.material, NO_TEX);
             writeln!(
                 out,
                 "    {{\"center\": [{}, {}, {}], \"radius\": {}, \"material\": {mat_json}}}{comma}",
@@ -496,9 +957,104 @@ impl Scene {
             )
             .unwrap();
         }
+        writeln!(out, "  ],").unwrap();
+
+        // Group triangles by material key and export OBJ files for Mitsuba validation.
+        let mut group_map: HashMap<String, usize> = HashMap::new();
+        let mut groups: Vec<(Material, u32, Vec<usize>)> = Vec::new();
+        for (ti, ta) in self.tri_attribs.iter().enumerate() {
+            let key = mat_to_json(ta.material, ta.tex_id);
+            if let Some(&g) = group_map.get(&key) {
+                groups[g].2.push(ti);
+            } else {
+                let g = groups.len();
+                group_map.insert(key, g);
+                groups.push((ta.material, ta.tex_id, vec![ti]));
+            }
+        }
+
+        writeln!(out, "  \"meshes\": [").unwrap();
+        if let Some(jp) = json_path {
+            let parent = jp.parent().unwrap_or_else(|| Path::new("."));
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let stem = jp.file_stem().and_then(|s| s.to_str()).unwrap_or("scene");
+            for (gi, (mat, tex_id, indices)) in groups.iter().enumerate() {
+                let obj_name = format!("{stem}_mesh_{gi}.obj");
+                let obj_path = parent.join(&obj_name);
+                let mut obj_out = std::io::BufWriter::new(std::fs::File::create(&obj_path)?);
+                use std::io::Write as IoWrite;
+                let has_normals = indices.iter().any(|&ti| {
+                    let a = &self.tri_attribs[ti];
+                    a.n0.dot(a.n0) > 1e-12 || a.n1.dot(a.n1) > 1e-12 || a.n2.dot(a.n2) > 1e-12
+                });
+                let has_uvs = *tex_id != NO_TEX;
+                for (k, &ti) in indices.iter().enumerate() {
+                    let g = &self.tri_geoms[ti];
+                    let a = &self.tri_attribs[ti];
+                    writeln!(obj_out, "v {} {} {}", g.p0.x, g.p0.y, g.p0.z)?;
+                    writeln!(obj_out, "v {} {} {}", g.p1.x, g.p1.y, g.p1.z)?;
+                    writeln!(obj_out, "v {} {} {}", g.p2.x, g.p2.y, g.p2.z)?;
+                    if has_uvs {
+                        writeln!(obj_out, "vt {} {}", a.uv0[0], a.uv0[1])?;
+                        writeln!(obj_out, "vt {} {}", a.uv1[0], a.uv1[1])?;
+                        writeln!(obj_out, "vt {} {}", a.uv2[0], a.uv2[1])?;
+                    }
+                    if has_normals {
+                        let (_, ng) = g.area_and_normal();
+                        let n0 = if a.n0.dot(a.n0) > 1e-12 { a.n0 } else { ng };
+                        let n1 = if a.n1.dot(a.n1) > 1e-12 { a.n1 } else { ng };
+                        let n2 = if a.n2.dot(a.n2) > 1e-12 { a.n2 } else { ng };
+                        writeln!(obj_out, "vn {} {} {}", n0.x, n0.y, n0.z)?;
+                        writeln!(obj_out, "vn {} {} {}", n1.x, n1.y, n1.z)?;
+                        writeln!(obj_out, "vn {} {} {}", n2.x, n2.y, n2.z)?;
+                    }
+                    let base = k * 3 + 1;
+                    match (has_uvs, has_normals) {
+                        (true, true) => writeln!(
+                            obj_out,
+                            "f {0}/{0}/{0} {1}/{1}/{1} {2}/{2}/{2}",
+                            base,
+                            base + 1,
+                            base + 2
+                        )?,
+                        (true, false) => writeln!(
+                            obj_out,
+                            "f {0}/{0} {1}/{1} {2}/{2}",
+                            base,
+                            base + 1,
+                            base + 2
+                        )?,
+                        (false, true) => writeln!(
+                            obj_out,
+                            "f {0}//{0} {1}//{1} {2}//{2}",
+                            base,
+                            base + 1,
+                            base + 2
+                        )?,
+                        (false, false) => writeln!(obj_out, "f {} {} {}", base, base + 1, base + 2)?,
+                    }
+                }
+                let comma = if gi + 1 < groups.len() { "," } else { "" };
+                let obj_str = obj_path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+                writeln!(
+                    out,
+                    "    {{\"obj\": \"{obj_str}\", \"face_normals\": {}, \"material\": {}}}{comma}",
+                    !has_normals,
+                    mat_to_json(*mat, *tex_id)
+                )
+                .unwrap();
+            }
+        }
         writeln!(out, "  ]").unwrap();
         writeln!(out, "}}").unwrap();
-        out
+        Ok(out)
+    }
+
+    #[allow(dead_code)]
+    pub fn to_json(&self, cam: &Camera, cfg: &ExportConfig<'_>) -> String {
+        self.to_json_with_meshes(cam, cfg, None).unwrap()
     }
 
     fn background(&self, ray: &Ray) -> Color {
@@ -513,32 +1069,54 @@ impl Scene {
     }
 }
 
-/// Build power-proportional selection CDF over all emissive spheres in `spheres`.
-fn build_lights(spheres: &[Sphere]) -> (Vec<SphereLight>, Vec<f64>) {
+/// Build power-proportional selection CDF over all emissive spheres and triangles.
+fn build_lights(
+    spheres: &[Sphere],
+    tri_geoms: &[TriGeom],
+    tri_attribs: &[TriAttrib],
+) -> (Vec<AreaLight>, Vec<f64>, Vec<f64>) {
     let mut prob_by_sphere = vec![0.0; spheres.len()];
+    let mut prob_by_tri = vec![0.0; tri_geoms.len()];
     let mut raw = Vec::new();
     let mut total_power = 0.0;
+
     for (idx, s) in spheres.iter().enumerate() {
         if let Material::Emissive { color } = s.material {
             let luma = (0.2126 * color.x + 0.7152 * color.y + 0.0722 * color.z).max(0.0);
             let power = 4.0 * PI * PI * s.radius * s.radius * luma;
             if power > 0.0 {
                 total_power += power;
-                raw.push((idx, power));
+                raw.push((idx as u32, power));
             }
         }
     }
+    for (idx, (g, a)) in tri_geoms.iter().zip(tri_attribs.iter()).enumerate() {
+        if let Material::Emissive { color } = a.material {
+            let luma = (0.2126 * color.x + 0.7152 * color.y + 0.0722 * color.z).max(0.0);
+            let (area, _) = g.area_and_normal();
+            let power = PI * area * luma;
+            if power > 0.0 {
+                total_power += power;
+                raw.push(((idx as u32) | PRIM_TRI_BIT, power));
+            }
+        }
+    }
+
     if total_power <= 0.0 {
-        return (Vec::new(), prob_by_sphere);
+        return (Vec::new(), prob_by_sphere, prob_by_tri);
     }
     let mut lights = Vec::with_capacity(raw.len());
     let mut acc = 0.0;
-    for (idx, power) in raw {
+    for (prim_ref, power) in raw {
         let p = power / total_power;
         acc += p;
-        prob_by_sphere[idx] = p;
-        lights.push(SphereLight {
-            sphere_idx: idx,
+        if (prim_ref & PRIM_TRI_BIT) == 0 {
+            prob_by_sphere[prim_ref as usize] = p;
+        } else {
+            prob_by_tri[(prim_ref & !PRIM_TRI_BIT) as usize] = p;
+        }
+        lights.push(AreaLight {
+            prim_ref,
             select_prob: p,
             cdf: acc,
         });
@@ -546,7 +1124,53 @@ fn build_lights(spheres: &[Sphere]) -> (Vec<SphereLight>, Vec<f64>) {
     if let Some(last) = lights.last_mut() {
         last.cdf = 1.0;
     }
-    (lights, prob_by_sphere)
+    (lights, prob_by_sphere, prob_by_tri)
+}
+
+/// Uniformly sample a point on triangle `tri` and convert area PDF to solid-angle PDF.
+pub fn sample_tri_light(origin: Point, tri: &TriGeom, rng: &mut Rng) -> Option<(Vec3, f64)> {
+    let (area, ng) = tri.area_and_normal();
+    if area <= 0.0 {
+        return None;
+    }
+    let r1 = rng.next_f64();
+    let r2 = rng.next_f64();
+    let su = r1.sqrt();
+    let b0 = 1.0 - su;
+    let b1 = r2 * su;
+    let b2 = 1.0 - b0 - b1;
+    let lp = tri.p0 * b0 + tri.p1 * b1 + tri.p2 * b2;
+
+    let to_light = lp - origin;
+    let dist_sq = to_light.dot(to_light);
+    if dist_sq <= 1e-12 {
+        return None;
+    }
+    let dir = to_light / dist_sq.sqrt();
+    let cos_light = dir.dot(ng).abs();
+    if cos_light <= 1e-8 {
+        return None;
+    }
+    let pdf = dist_sq / (area * cos_light);
+    Some((dir, pdf))
+}
+
+#[inline]
+pub fn tri_light_pdf_on_hit(origin: Point, hit_point: Point, ng_light: Vec3, area: f64) -> f64 {
+    if area <= 0.0 {
+        return 0.0;
+    }
+    let d = hit_point - origin;
+    let dist_sq = d.dot(d);
+    if dist_sq <= 1e-12 {
+        return 0.0;
+    }
+    let dir = d / dist_sq.sqrt();
+    let cos_light = dir.dot(ng_light).abs();
+    if cos_light <= 1e-8 {
+        return 0.0;
+    }
+    dist_sq / (area * cos_light)
 }
 
 /// Sample a direction uniformly inside the cone subtended by sphere `(center, radius)` from `origin`.
@@ -565,7 +1189,6 @@ pub fn sample_sphere_cone(
     let dist = dist_sq.sqrt();
     let sin_theta_max_sq = (r2 / dist_sq).min(1.0);
     let cos_theta_max = (1.0 - sin_theta_max_sq).max(0.0).sqrt();
-    // 1 - cos(theta_max) = sin^2(theta_max) / (1 + cos(theta_max)) avoids cancellation for small lights.
     let one_minus_cos = sin_theta_max_sq / (1.0 + cos_theta_max);
     if one_minus_cos <= 0.0 {
         return None;
@@ -595,7 +1218,6 @@ pub fn sample_sphere_cone(
     Some((dir, pdf))
 }
 
-/// Solid-angle PDF of uniform cone sampling for a sphere light from `origin` along `dir`.
 #[allow(dead_code)]
 pub fn sphere_cone_pdf(origin: Point, center: Point, radius: f64, dir: Vec3) -> f64 {
     let to_center = center - origin;
@@ -683,8 +1305,6 @@ impl Camera {
         self
     }
 
-    /// Ray through image coordinates (s, t) in [0,1]². Jittering the origin
-    /// across a lens disk produces depth of field.
     pub fn ray(&self, s: f64, t: f64, rng: &mut Rng) -> Ray {
         let rd = rng.in_unit_disk() * self.lens_radius;
         let offset = self.u * rd.x + self.v * rd.y;
@@ -694,6 +1314,10 @@ impl Camera {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Built-in procedural scenes
+// ---------------------------------------------------------------------------
 
 pub fn demo_scene(seed: u64, accel: AccelMode) -> Scene {
     let mut rng = Rng::new(seed);
@@ -783,8 +1407,6 @@ pub fn demo_camera(aspect: f64) -> Camera {
     )
 }
 
-/// A stress-test scene: a dense field of `n` small spheres. Without the BVH
-/// every ray would test all of them.
 pub fn field_scene(n: usize, seed: u64, accel: AccelMode) -> Scene {
     let mut rng = Rng::new(seed);
     let mut spheres = vec![Sphere {
@@ -842,7 +1464,6 @@ pub fn field_camera(aspect: f64) -> Camera {
 fn cornell_base_spheres() -> Vec<Sphere> {
     let r = 1000.0;
     vec![
-        // Left wall (red)
         Sphere {
             center: Vec3::new(-2.5 - r, 2.5, -2.5),
             radius: r,
@@ -850,7 +1471,6 @@ fn cornell_base_spheres() -> Vec<Sphere> {
                 albedo: Color::new(0.65, 0.05, 0.05),
             },
         },
-        // Right wall (green)
         Sphere {
             center: Vec3::new(2.5 + r, 2.5, -2.5),
             radius: r,
@@ -858,7 +1478,6 @@ fn cornell_base_spheres() -> Vec<Sphere> {
                 albedo: Color::new(0.12, 0.45, 0.15),
             },
         },
-        // Back wall (white)
         Sphere {
             center: Vec3::new(0.0, 2.5, -5.0 - r),
             radius: r,
@@ -866,7 +1485,6 @@ fn cornell_base_spheres() -> Vec<Sphere> {
                 albedo: Color::new(0.73, 0.73, 0.73),
             },
         },
-        // Floor (white)
         Sphere {
             center: Vec3::new(0.0, -r, -2.5),
             radius: r,
@@ -874,7 +1492,6 @@ fn cornell_base_spheres() -> Vec<Sphere> {
                 albedo: Color::new(0.73, 0.73, 0.73),
             },
         },
-        // Ceiling (white)
         Sphere {
             center: Vec3::new(0.0, 5.0 + r, -2.5),
             radius: r,
@@ -882,7 +1499,6 @@ fn cornell_base_spheres() -> Vec<Sphere> {
                 albedo: Color::new(0.73, 0.73, 0.73),
             },
         },
-        // Small ceiling sphere light
         Sphere {
             center: Vec3::new(0.0, 4.65, -2.5),
             radius: 0.25,
@@ -893,11 +1509,8 @@ fn cornell_base_spheres() -> Vec<Sphere> {
     ]
 }
 
-/// Smallpt-style Cornell box built from large spheres, with one small emissive
-/// sphere light, a rough GGX metal ball, and a glass ball.
 pub fn cornell_scene(accel: AccelMode) -> Scene {
     let mut spheres = cornell_base_spheres();
-    // Rough GGX metal ball
     spheres.push(Sphere {
         center: Vec3::new(-1.05, 0.9, -3.2),
         radius: 0.9,
@@ -906,7 +1519,6 @@ pub fn cornell_scene(accel: AccelMode) -> Scene {
             roughness: 0.22,
         },
     });
-    // Glass ball
     spheres.push(Sphere {
         center: Vec3::new(1.05, 0.9, -2.1),
         radius: 0.9,
@@ -928,7 +1540,6 @@ pub fn cornell_camera(aspect: f64) -> Camera {
     )
 }
 
-/// Diffuse-only variant of the Cornell box (no metal or glass spheres).
 pub fn cornell_diffuse_scene(accel: AccelMode) -> Scene {
     let mut spheres = cornell_base_spheres();
     spheres.push(Sphere {
@@ -948,7 +1559,242 @@ pub fn cornell_diffuse_scene(accel: AccelMode) -> Scene {
     Scene::with_accel(spheres, false, accel)
 }
 
-/// Simple diffuse sphere lit by an HDR environment map (for HDRI validation).
+fn push_quad(
+    geoms: &mut Vec<TriGeom>,
+    attribs: &mut Vec<TriAttrib>,
+    p0: Point,
+    p1: Point,
+    p2: Point,
+    p3: Point,
+    mat: Material,
+) {
+    geoms.push(TriGeom { p0, p1, p2 });
+    attribs.push(TriAttrib::flat(mat));
+    geoms.push(TriGeom { p0, p1: p2, p2: p3 });
+    attribs.push(TriAttrib::flat(mat));
+}
+
+/// Classic Cornell box built from triangles using the published Cornell Program of
+/// Computer Graphics dataset (555×548.8×559.2 mm room, two boxes, ceiling quad area light).
+pub fn cornell_mesh_scene(accel: AccelMode) -> Scene {
+    let mut geoms = Vec::new();
+    let mut attribs = Vec::new();
+
+    let white = Material::Lambertian {
+        albedo: Color::new(0.725, 0.71, 0.68),
+    };
+    let red = Material::Lambertian {
+        albedo: Color::new(0.63, 0.065, 0.05),
+    };
+    let green = Material::Lambertian {
+        albedo: Color::new(0.14, 0.45, 0.091),
+    };
+    let light = Material::Emissive {
+        color: Color::new(17.0, 12.0, 4.0),
+    };
+
+    // Floor (y = 0, normal +Y)
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(552.8, 0.0, 0.0),
+        Point::new(0.0, 0.0, 0.0),
+        Point::new(0.0, 0.0, 559.2),
+        Point::new(549.6, 0.0, 559.2),
+        white,
+    );
+
+    // Ceiling (y = 548.8, normal -Y), split around the quad light opening [213..343] x [227..332]
+    // so there is zero z-fighting with the emissive quad.
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(556.0, 548.8, 0.0),
+        Point::new(556.0, 548.8, 227.0),
+        Point::new(0.0, 548.8, 227.0),
+        Point::new(0.0, 548.8, 0.0),
+        white,
+    );
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(556.0, 548.8, 332.0),
+        Point::new(556.0, 548.8, 559.2),
+        Point::new(0.0, 548.8, 559.2),
+        Point::new(0.0, 548.8, 332.0),
+        white,
+    );
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(556.0, 548.8, 227.0),
+        Point::new(556.0, 548.8, 332.0),
+        Point::new(343.0, 548.8, 332.0),
+        Point::new(343.0, 548.8, 227.0),
+        white,
+    );
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(213.0, 548.8, 227.0),
+        Point::new(213.0, 548.8, 332.0),
+        Point::new(0.0, 548.8, 332.0),
+        Point::new(0.0, 548.8, 227.0),
+        white,
+    );
+
+    // Ceiling area light (y = 548.8, normal -Y pointing into the box for Mitsuba area emitter)
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(343.0, 548.8, 227.0),
+        Point::new(343.0, 548.8, 332.0),
+        Point::new(213.0, 548.8, 332.0),
+        Point::new(213.0, 548.8, 227.0),
+        light,
+    );
+
+    // Back wall (z = 559.2, normal -Z)
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(549.6, 0.0, 559.2),
+        Point::new(0.0, 0.0, 559.2),
+        Point::new(0.0, 548.8, 559.2),
+        Point::new(556.0, 548.8, 559.2),
+        white,
+    );
+
+    // Right wall (x = 0, green)
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(0.0, 0.0, 559.2),
+        Point::new(0.0, 0.0, 0.0),
+        Point::new(0.0, 548.8, 0.0),
+        Point::new(0.0, 548.8, 559.2),
+        green,
+    );
+
+    // Left wall (x ~ 555, red)
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(552.8, 0.0, 0.0),
+        Point::new(549.6, 0.0, 559.2),
+        Point::new(556.0, 548.8, 559.2),
+        Point::new(556.0, 548.8, 0.0),
+        red,
+    );
+
+    // Short box (right side in camera view)
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(130.0, 165.0, 65.0),
+        Point::new(82.0, 165.0, 225.0),
+        Point::new(240.0, 165.0, 272.0),
+        Point::new(290.0, 165.0, 114.0),
+        white,
+    );
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(290.0, 0.0, 114.0),
+        Point::new(290.0, 165.0, 114.0),
+        Point::new(240.0, 165.0, 272.0),
+        Point::new(240.0, 0.0, 272.0),
+        white,
+    );
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(130.0, 0.0, 65.0),
+        Point::new(130.0, 165.0, 65.0),
+        Point::new(290.0, 165.0, 114.0),
+        Point::new(290.0, 0.0, 114.0),
+        white,
+    );
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(82.0, 0.0, 225.0),
+        Point::new(82.0, 165.0, 225.0),
+        Point::new(130.0, 165.0, 65.0),
+        Point::new(130.0, 0.0, 65.0),
+        white,
+    );
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(240.0, 0.0, 272.0),
+        Point::new(240.0, 165.0, 272.0),
+        Point::new(82.0, 165.0, 225.0),
+        Point::new(82.0, 0.0, 225.0),
+        white,
+    );
+
+    // Tall box (left side in camera view)
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(423.0, 330.0, 247.0),
+        Point::new(265.0, 330.0, 296.0),
+        Point::new(314.0, 330.0, 456.0),
+        Point::new(472.0, 330.0, 406.0),
+        white,
+    );
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(423.0, 0.0, 247.0),
+        Point::new(423.0, 330.0, 247.0),
+        Point::new(472.0, 330.0, 406.0),
+        Point::new(472.0, 0.0, 406.0),
+        white,
+    );
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(472.0, 0.0, 406.0),
+        Point::new(472.0, 330.0, 406.0),
+        Point::new(314.0, 330.0, 456.0),
+        Point::new(314.0, 0.0, 456.0),
+        white,
+    );
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(314.0, 0.0, 456.0),
+        Point::new(314.0, 330.0, 456.0),
+        Point::new(265.0, 330.0, 296.0),
+        Point::new(265.0, 0.0, 296.0),
+        white,
+    );
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(265.0, 0.0, 296.0),
+        Point::new(265.0, 330.0, 296.0),
+        Point::new(423.0, 330.0, 247.0),
+        Point::new(423.0, 0.0, 247.0),
+        white,
+    );
+
+    Scene::with_prims(Vec::new(), geoms, attribs, Vec::new(), Vec::new(), false, accel)
+}
+
+pub fn cornell_mesh_camera(aspect: f64) -> Camera {
+    let vfov_deg = 2.0 * (0.025f64 / (2.0 * 0.035)).atan().to_degrees();
+    Camera::new(
+        Vec3::new(278.0, 273.0, -800.0),
+        Vec3::new(278.0, 273.0, 0.0),
+        vfov_deg,
+        aspect,
+        0.0,
+    )
+}
+
 pub fn diffuse_env_scene(accel: AccelMode) -> Scene {
     let spheres = vec![Sphere {
         center: Vec3::new(0.0, 0.0, 0.0),
@@ -970,8 +1816,6 @@ pub fn diffuse_env_camera(aspect: f64) -> Camera {
     )
 }
 
-/// GGX materials showcase: a row of rough metals and a row of rough dielectrics
-/// with increasing roughness, designed to be lit by an HDR environment map.
 pub fn materials_scene(accel: AccelMode) -> Scene {
     let mut spheres = vec![Sphere {
         center: Vec3::new(0.0, -1000.0, 0.0),
@@ -1019,6 +1863,246 @@ pub fn materials_camera(aspect: f64) -> Camera {
     )
 }
 
+// ---------------------------------------------------------------------------
+// JSON scene file loader (`--scene-file path`)
+// ---------------------------------------------------------------------------
+
+pub struct LoadedSceneFile {
+    pub scene: Scene,
+    pub camera: Camera,
+    pub env_path: Option<String>,
+    pub env_intensity: f64,
+}
+
+fn parse_material_json(v: &JsonValue) -> Result<Material, String> {
+    let mtype = v
+        .get("type")
+        .ok_or("material missing 'type'")?
+        .as_str()?;
+    match mtype {
+        "lambertian" | "diffuse" => {
+            let a = v
+                .get("albedo")
+                .ok_or("lambertian missing 'albedo'")?
+                .as_vec3()?;
+            Ok(Material::Lambertian {
+                albedo: Color::new(a[0], a[1], a[2]),
+            })
+        }
+        "metal" => {
+            let a = v
+                .get("albedo")
+                .ok_or("metal missing 'albedo'")?
+                .as_vec3()?;
+            let roughness = v.get("roughness").map_or(Ok(0.0), |r| r.as_f64())?;
+            Ok(Material::Metal {
+                albedo: Color::new(a[0], a[1], a[2]),
+                roughness,
+            })
+        }
+        "dielectric" | "glass" => {
+            let ior = v.get("ior").map_or(Ok(1.5), |x| x.as_f64())?;
+            let roughness = v.get("roughness").map_or(Ok(0.0), |r| r.as_f64())?;
+            Ok(Material::Dielectric { ior, roughness })
+        }
+        "emissive" => {
+            let c = v
+                .get("color")
+                .ok_or("emissive missing 'color'")?
+                .as_vec3()?;
+            Ok(Material::Emissive {
+                color: Color::new(c[0], c[1], c[2]),
+            })
+        }
+        other => Err(format!("unknown material type {other:?}")),
+    }
+}
+
+fn resolve_asset_path(base_dir: &Path, rel: &str) -> std::path::PathBuf {
+    let p = Path::new(rel);
+    if p.is_absolute() || p.exists() {
+        return p.to_path_buf();
+    }
+    base_dir.join(p)
+}
+
+/// Load a scene description JSON file (`--scene-file path`).
+pub fn load_scene_file(
+    path: &Path,
+    aspect: f64,
+    accel: AccelMode,
+) -> Result<LoadedSceneFile, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read scene file {}: {e}", path.display()))?;
+    let root = parse_json(&text)?;
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+
+    let sky = root.get("sky").map_or(Ok(true), |v| v.as_bool())?;
+    let env_intensity = root
+        .get("env_intensity")
+        .map_or(Ok(1.0), |v| v.as_f64())?;
+    let env_path = match root.get("env") {
+        Some(JsonValue::Null) | None => None,
+        Some(v) => Some(
+            resolve_asset_path(base_dir, v.as_str()?)
+                .to_string_lossy()
+                .into_owned(),
+        ),
+    };
+
+    let cam_obj = root.get("camera").ok_or("scene file missing 'camera'")?;
+    let from = cam_obj.get("from").ok_or("camera missing 'from'")?.as_vec3()?;
+    let at = cam_obj.get("at").ok_or("camera missing 'at'")?.as_vec3()?;
+    let vfov = match cam_obj.get("vfov").or_else(|| cam_obj.get("vfov_deg")) {
+        Some(v) => v.as_f64()?,
+        None => 40.0,
+    };
+    let aperture = cam_obj.get("aperture").map_or(Ok(0.0), |v| v.as_f64())?;
+    let camera = Camera::new(
+        Vec3::new(from[0], from[1], from[2]),
+        Vec3::new(at[0], at[1], at[2]),
+        vfov,
+        aspect,
+        aperture,
+    );
+
+    let mut spheres = Vec::new();
+    if let Some(sp_arr) = root.get("spheres") {
+        for item in sp_arr.as_array()? {
+            let c = item.get("center").ok_or("sphere missing 'center'")?.as_vec3()?;
+            let r = item.get("radius").ok_or("sphere missing 'radius'")?.as_f64()?;
+            let mat = parse_material_json(item.get("material").ok_or("sphere missing 'material'")?)?;
+            spheres.push(Sphere {
+                center: Point::new(c[0], c[1], c[2]),
+                radius: r,
+                material: mat,
+            });
+        }
+    }
+
+    if let Some(sun) = root.get("sun") {
+        let dir = sun.get("dir").ok_or("sun missing 'dir'")?.as_vec3()?;
+        let col = sun.get("color").ok_or("sun missing 'color'")?.as_vec3()?;
+        let dist = sun.get("distance").map_or(Ok(20_000.0), |v| v.as_f64())?;
+        let ang_deg = sun.get("radius_deg").map_or(Ok(0.55), |v| v.as_f64())?;
+        let d_unit = Vec3::new(dir[0], dir[1], dir[2]).unit();
+        let radius = dist * ang_deg.to_radians().tan();
+        spheres.push(Sphere {
+            center: d_unit * dist,
+            radius,
+            material: Material::Emissive {
+                color: Color::new(col[0], col[1], col[2]),
+            },
+        });
+    }
+
+    let mut tri_geoms = Vec::new();
+    let mut tri_attribs = Vec::new();
+    let mut textures: Vec<Texture> = Vec::new();
+    let mut texture_paths: Vec<String> = Vec::new();
+
+    if let Some(mesh_arr) = root.get("meshes") {
+        for item in mesh_arr.as_array()? {
+            let obj_rel = item.get("obj").ok_or("mesh missing 'obj'")?.as_str()?;
+            let obj_path = resolve_asset_path(base_dir, obj_rel);
+            let mut mesh = load_obj(&obj_path)?;
+
+            let translate = match item.get("translate") {
+                Some(v) => {
+                    let a = v.as_vec3()?;
+                    Vec3::new(a[0], a[1], a[2])
+                }
+                None => Vec3::default(),
+            };
+            let rotate_deg = match item.get("rotate_deg") {
+                Some(v) => {
+                    let a = v.as_vec3()?;
+                    Vec3::new(a[0], a[1], a[2])
+                }
+                None => Vec3::default(),
+            };
+            let scale = match item.get("scale") {
+                Some(JsonValue::Number(s)) => Vec3::new(*s, *s, *s),
+                Some(v) => {
+                    let a = v.as_vec3()?;
+                    Vec3::new(a[0], a[1], a[2])
+                }
+                None => Vec3::new(1.0, 1.0, 1.0),
+            };
+            if translate != Vec3::default()
+                || rotate_deg != Vec3::default()
+                || scale != Vec3::new(1.0, 1.0, 1.0)
+            {
+                transform_triangles(&mut mesh.triangles, translate, rotate_deg, scale);
+            }
+
+            let mat_override = match item.get("material") {
+                Some(m) => Some(parse_material_json(m)?),
+                None => None,
+            };
+
+            let tex_offset = if mat_override.is_none() {
+                let off = textures.len();
+                textures.extend(mesh.textures);
+                texture_paths.extend(mesh.texture_paths);
+                off
+            } else {
+                0
+            };
+
+            for ObjTriangle {
+                p0,
+                p1,
+                p2,
+                n0,
+                n1,
+                n2,
+                uv0,
+                uv1,
+                uv2,
+                material,
+                tex_id,
+            } in mesh.triangles
+            {
+                tri_geoms.push(TriGeom { p0, p1, p2 });
+                let (m, tid) = match mat_override {
+                    Some(ov) => (ov, NO_TEX),
+                    None => (
+                        material,
+                        tex_id.map_or(NO_TEX, |id| (id + tex_offset) as u32),
+                    ),
+                };
+                tri_attribs.push(TriAttrib {
+                    n0,
+                    n1,
+                    n2,
+                    uv0,
+                    uv1,
+                    uv2,
+                    material: m,
+                    tex_id: tid,
+                });
+            }
+        }
+    }
+
+    let scene = Scene::with_prims(
+        spheres,
+        tri_geoms,
+        tri_attribs,
+        textures,
+        texture_paths,
+        sky,
+        accel,
+    );
+    Ok(LoadedSceneFile {
+        scene,
+        camera,
+        env_path,
+        env_intensity,
+    })
+}
+
 /// Per-sample first-non-delta auxiliary features.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SampleAov {
@@ -1027,8 +2111,6 @@ pub struct SampleAov {
     pub depth: f64,
 }
 
-/// Render the image in parallel across CPU threads. Returns the pixel buffer
-/// (linear RGB) and total rays traced (primary, bounce, and shadow rays).
 pub fn render_cpu(
     scene: &Scene,
     cam: &Camera,
@@ -1080,9 +2162,6 @@ pub fn render_cpu(
     (pixels, total_rays.load(Ordering::Relaxed))
 }
 
-/// Render the image alongside first-hit AOVs (albedo, world-space normal, linear depth)
-/// and per-pixel luminance variance (Welford online for `samples >= 2`, 3x3 bilateral
-/// spatial variance fallback for `samples < 2`).
 pub fn render_cpu_with_aovs(
     scene: &Scene,
     cam: &Camera,
@@ -1202,7 +2281,6 @@ pub fn render_cpu_with_aovs(
     (aovs, total_rays.load(Ordering::Relaxed))
 }
 
-/// Schlick's approximation of how much light glass reflects at a given angle.
 #[allow(dead_code)]
 pub fn schlick(cos: f64, ratio: f64) -> f64 {
     let r0 = ((1.0 - ratio) / (1.0 + ratio)).powi(2);
@@ -1295,7 +2373,7 @@ mod tests {
         };
         let mut hit_count = 0;
         let _ = scene.trace_counted(&hit_ray, 5, &mut rng, &mut hit_count);
-        assert_eq!(hit_count, 2); // primary ray + 1 bounce into sky
+        assert_eq!(hit_count, 2);
 
         let mut zero_count = 0;
         let c = scene.trace_counted(&hit_ray, 0, &mut rng, &mut zero_count);
@@ -1330,7 +2408,6 @@ mod tests {
             );
         }
 
-        // Monte Carlo integral over the full sphere = 4*pi * E[pdf(uniform_dir)] ~ 1.0.
         let n = 200_000;
         let mut sum = 0.0;
         for _ in 0..n {
@@ -1341,6 +2418,160 @@ mod tests {
         assert!(
             (integral - 1.0).abs() < 0.03,
             "sphere cone pdf integral was {integral} (expected ~1.0)"
+        );
+    }
+
+    #[test]
+    fn triangle_light_pdf_integrates_to_one_over_sphere() {
+        let tri = TriGeom {
+            p0: Point::new(-1.0, 3.0, -1.0),
+            p1: Point::new(1.5, 3.0, -0.5),
+            p2: Point::new(0.2, 3.2, 1.4),
+        };
+        let (area, ng) = tri.area_and_normal();
+        let origin = Point::new(0.3, 0.0, 0.2);
+        let mut rng = Rng::new(12345);
+
+        // Every sampled direction must hit the triangle and have matching solid-angle PDF.
+        for _ in 0..5000 {
+            let (dir, pdf) = sample_tri_light(origin, &tri, &mut rng).unwrap();
+            let wr = WoopRay::new(&Ray { origin, dir });
+            let (t, b0, b1) = tri.hit_woop(&wr, 1e-6, f64::INFINITY).unwrap();
+            let hp = origin + dir * t;
+            let lookup_pdf = tri_light_pdf_on_hit(origin, hp, ng, area);
+            assert!(
+                (pdf - lookup_pdf).abs() < 1e-6 * pdf.max(1.0),
+                "tri light pdf mismatch: {pdf} vs {lookup_pdf} (b={b0},{b1})"
+            );
+        }
+
+        // Monte Carlo integral of solid-angle PDF over the sphere = 4*pi * E[pdf * 1_hit].
+        let n = 400_000;
+        let mut sum = 0.0;
+        for _ in 0..n {
+            let dir = rng.unit_vector();
+            let wr = WoopRay::new(&Ray { origin, dir });
+            if let Some((t, _, _)) = tri.hit_woop(&wr, 1e-6, f64::INFINITY) {
+                sum += tri_light_pdf_on_hit(origin, origin + dir * t, ng, area);
+            }
+        }
+        let integral = 4.0 * PI * sum / n as f64;
+        assert!(
+            (integral - 1.0).abs() < 0.03,
+            "triangle light pdf integral was {integral} (expected ~1.0)"
+        );
+    }
+
+    #[test]
+    fn watertight_closed_box_edges_and_vertices_never_leak() {
+        // Closed triangulated unit cube [-1, 1]^3 with shared vertices and diagonal edges.
+        let mat = Material::Lambertian {
+            albedo: Color::new(0.5, 0.5, 0.5),
+        };
+        let corners = [
+            Point::new(-1.0, -1.0, -1.0),
+            Point::new(1.0, -1.0, -1.0),
+            Point::new(1.0, 1.0, -1.0),
+            Point::new(-1.0, 1.0, -1.0),
+            Point::new(-1.0, -1.0, 1.0),
+            Point::new(1.0, -1.0, 1.0),
+            Point::new(1.0, 1.0, 1.0),
+            Point::new(-1.0, 1.0, 1.0),
+        ];
+        let faces = [
+            [0, 1, 2, 3], // back
+            [4, 7, 6, 5], // front
+            [0, 4, 5, 1], // bottom
+            [3, 2, 6, 7], // top
+            [0, 3, 7, 4], // left
+            [1, 5, 6, 2], // right
+        ];
+        let mut geoms = Vec::new();
+        let mut attribs = Vec::new();
+        for f in faces {
+            push_quad(
+                &mut geoms,
+                &mut attribs,
+                corners[f[0]],
+                corners[f[1]],
+                corners[f[2]],
+                corners[f[3]],
+                mat,
+            );
+        }
+        let scene = Scene::with_prims(
+            Vec::new(),
+            geoms,
+            attribs,
+            Vec::new(),
+            Vec::new(),
+            false,
+            AccelMode::Bvh4,
+        );
+
+        // Shoot rays from random interior and exterior origins directly at shared vertices,
+        // shared cube edges, and shared face-diagonal edges (with small ULP perturbations).
+        let mut rng = Rng::new(7777);
+        let mut targets = corners.to_vec();
+        for f in faces {
+            // Face diagonal midpoints and cube edge midpoints
+            targets.push((corners[f[0]] + corners[f[2]]) * 0.5);
+            targets.push((corners[f[0]] + corners[f[1]]) * 0.5);
+            targets.push((corners[f[1]] + corners[f[2]]) * 0.5);
+            targets.push((corners[f[0]] + corners[f[2]]) * 0.25 + corners[f[1]] * 0.5);
+        }
+
+        for _ in 0..200 {
+            let origin = Point::new(
+                rng.range(-0.8, 0.8),
+                rng.range(-0.8, 0.8),
+                rng.range(-0.8, 0.8),
+            );
+            for &tgt in &targets {
+                let base_dir = (tgt - origin).unit();
+                for eps in [-1e-15, 0.0, 1e-15, -1e-7, 1e-7] {
+                    let dir = (base_dir + Vec3::new(eps, -eps * 0.5, eps * 0.25)).unit();
+                    let ray = Ray { origin, dir };
+                    assert!(
+                        scene.hit(&ray, 1e-6, f64::INFINITY).is_some(),
+                        "ray from inside closed mesh leaked at target {tgt:?} (eps={eps})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shading_normal_grazing_bend_prevents_black_face() {
+        let geom = TriGeom {
+            p0: Point::new(0.0, 0.0, 0.0),
+            p1: Point::new(1.0, 0.0, 0.0),
+            p2: Point::new(0.0, 0.0, 1.0),
+        };
+        // Vertex normals tilted strongly away from +X so wo=(1,0.01,0) has dot(wo, ns) < 0
+        let n_tilted = Vec3::new(-0.8, 0.6, 0.0).unit();
+        let attrib = TriAttrib {
+            n0: n_tilted,
+            n1: n_tilted,
+            n2: n_tilted,
+            uv0: [0.0, 0.0],
+            uv1: [1.0, 0.0],
+            uv2: [0.0, 1.0],
+            material: Material::Lambertian {
+                albedo: Color::new(0.8, 0.8, 0.8),
+            },
+            tex_id: NO_TEX,
+        };
+        let ray = Ray {
+            origin: Point::new(1.0, 0.05, 0.2),
+            dir: Vec3::new(-1.0, -0.05, 0.0).unit(),
+        };
+        let hit = attrib.make_hit(&geom, &ray, 1.0, 0.3, 0.3, 0, &[]);
+        let wo = -ray.dir;
+        assert!(
+            wo.dot(hit.normal) >= 1e-4 - 1e-12,
+            "grazing shading normal should stay in wo hemisphere: dot={}",
+            wo.dot(hit.normal)
         );
     }
 
@@ -1418,6 +2649,30 @@ mod tests {
     }
 
     #[test]
+    fn cornell_mesh_naive_vs_mis_converge_to_same_mean() {
+        let (w, h) = (48usize, 48usize);
+        let cam = cornell_mesh_camera(w as f64 / h as f64);
+
+        let scene_mis = cornell_mesh_scene(AccelMode::Bvh4).with_integrator(Integrator::Mis);
+        let scene_naive = cornell_mesh_scene(AccelMode::Bvh4).with_integrator(Integrator::Naive);
+
+        let (px_mis, _) = render_cpu(&scene_mis, &cam, w, h, 128, 16, 8);
+        let (px_naive, _) = render_cpu(&scene_naive, &cam, w, h, 1024, 16, 8);
+
+        let mean = |px: &[Color]| {
+            px.iter().copied().fold(Color::default(), |a, b| a + b) / px.len() as f64
+        };
+        let m_mis = mean(&px_mis);
+        let m_naive = mean(&px_naive);
+        assert!(
+            (m_mis.x - m_naive.x).abs() < 0.03
+                && (m_mis.y - m_naive.y).abs() < 0.03
+                && (m_mis.z - m_naive.z).abs() < 0.03,
+            "cornell-mesh naive vs mis diverged: mis={m_mis:?} vs naive={m_naive:?}"
+        );
+    }
+
+    #[test]
     fn scene_export_json_contains_camera_and_materials() {
         let cam = cornell_camera(16.0 / 9.0);
         let scene = cornell_scene(AccelMode::Bvh4);
@@ -1443,12 +2698,6 @@ mod tests {
 
     #[test]
     fn subpixel_uv_covers_unit_square_without_off_by_one_shift() {
-        // Regression test: pixel sampling must divide by (w, h), not (w-1, h-1),
-        // so that u, v stay in [0, 1) and match standard box-filter pixel centers.
-        // Place a camera looking at -Z with an orthographic-like check on pixel (w-1, 0)
-        // vs a symmetric scene: left half white, right half black? Better: check a
-        // tiny 2x2 render of a centered white emissive sphere where symmetric pixels
-        // (0,0), (1,0), (0,1), (1,1) must all have identical expected radiance.
         let cam = Camera::new(
             Vec3::new(0.0, 0.0, 4.0),
             Vec3::new(0.0, 0.0, 0.0),
@@ -1468,8 +2717,6 @@ mod tests {
             AccelMode::Bvh4,
         );
         let (px, _) = render_cpu(&scene, &cam, 4, 4, 512, 2, 2);
-        // Top-left (0,0) and bottom-right (3,3) must match by symmetry!
-        // With the old (w-1) bug, pixel (3,0) mapped outside [0,1) and broke symmetry.
         let tl = px[0].x;
         let tr = px[3].x;
         let bl = px[3 * 4].x;
@@ -1482,7 +2729,6 @@ mod tests {
 
     #[test]
     fn aov_sanity_lambertian_sky_and_specular_chain() {
-        // 1. Lambertian sphere centered at origin, sky background enabled.
         let alb = Color::new(0.35, 0.65, 0.25);
         let cam = Camera::new(
             Vec3::new(0.0, 0.0, 4.0),
@@ -1501,26 +2747,15 @@ mod tests {
             AccelMode::Bvh4,
         );
         let (aovs, _) = render_cpu_with_aovs(&scene, &cam, 32, 18, 1, 8, 2);
-        // Center pixel (16, 9) hits the Lambertian sphere
         let center = 9 * 32 + 16;
-        assert!(
-            (aovs.albedo[center] - alb).length() < 1e-12,
-            "Lambertian albedo mismatch: {:?}",
-            aovs.albedo[center]
-        );
-        assert!(
-            (aovs.normal[center].length() - 1.0).abs() < 1e-12,
-            "hit normal not unit length: {:?}",
-            aovs.normal[center]
-        );
+        assert!((aovs.albedo[center] - alb).length() < 1e-12);
+        assert!((aovs.normal[center].length() - 1.0).abs() < 1e-12);
         assert!(aovs.depth[center] > 2.9 && aovs.depth[center] < 3.2);
 
-        // Corner pixel (0, 0) misses sphere -> sky (normal = 0, depth = 0, albedo = sky)
         assert_eq!(aovs.normal[0], Vec3::default());
         assert_eq!(aovs.depth[0], 0.0);
         assert!(aovs.albedo[0].x > 0.4 && aovs.albedo[0].z > 0.6);
 
-        // 2. Specular chain: delta glass sphere in front of a large Lambertian wall.
         let wall_alb = Color::new(0.2, 0.7, 0.4);
         let chain_scene = Scene::with_accel(
             vec![
@@ -1543,22 +2778,13 @@ mod tests {
         );
         let mut rng = Rng::new(7);
         let mut rays = 0u64;
-        // Ray straight through the center of the glass sphere refracts straight into the wall
         let ray = Ray {
             origin: Vec3::new(0.0, 0.0, 4.0),
             dir: Vec3::new(0.0, 0.0, -1.0),
         };
         let (_c, chain_aov) = chain_scene.trace_counted_with_aov(&ray, 10, &mut rng, &mut rays);
-        assert!(
-            (chain_aov.albedo - wall_alb).length() < 1e-6,
-            "glass chain should record behind-wall albedo {wall_alb:?}, got {:?}",
-            chain_aov.albedo
-        );
-        assert!(
-            (chain_aov.normal - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-6,
-            "glass chain should record wall normal, got {:?}",
-            chain_aov.normal
-        );
+        assert!((chain_aov.albedo - wall_alb).length() < 1e-6);
+        assert!((chain_aov.normal - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-6);
         assert!(chain_aov.depth > 6.5);
     }
 }

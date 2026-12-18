@@ -5,3 +5,10 @@
 !docs/*.png
 validation/out/
 __pycache__/
+assets/bunny/
+assets/dragon/
+assets/sponza/
+assets/*.zip
+assets/*.obj
+assets/*.mtl
+assets/*.ply

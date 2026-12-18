@@ -1,0 +1,24 @@
+{
+  "sky": false,
+  "env": "../assets/venice_sunset_1k.hdr",
+  "env_intensity": 1.1,
+  "camera": {
+    "from": [-0.35, 1.35, 3.1],
+    "at": [-0.15, 0.78, 0.05],
+    "vfov": 36.0,
+    "aperture": 0.0
+  },
+  "spheres": [
+    {
+      "center": [0.0, -999.979, 0.0],
+      "radius": 1000.0,
+      "material": { "type": "lambertian", "albedo": [0.35, 0.35, 0.38] }
+    }
+  ],
+  "meshes": [
+    {
+      "obj": "../assets/bunny/bunny.obj",
+      "material": { "type": "dielectric", "ior": 1.5, "roughness": 0.02 }
+    }
+  ]
+}

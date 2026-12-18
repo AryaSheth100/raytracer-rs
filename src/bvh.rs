@@ -1,20 +1,21 @@
 //! Bounding volume hierarchies (BVH2 and 4-wide SIMD BVH4) built with the
-//! surface area heuristic (SAH).
+//! surface area heuristic (SAH) over unified primitives (spheres + triangles).
 //!
-//! Testing a ray against every sphere costs O(n) per ray. A BVH wraps groups
-//! of nearby spheres in axis-aligned boxes, nested into a tree, so a ray that
-//! misses a box skips everything inside it. Typical cost drops to O(log n).
-//!
-//! Construction first builds a binary SAH BVH (`Bvh`) using 12-bucket binning
-//! per axis. `Bvh4` then collapses that binary tree into a 4-wide tree where
-//! each inner node stores its up to 4 child AABBs in structure-of-arrays (SoA)
-//! `f32` layout (`[f32; 4]` per coordinate), allowing all 4 child boxes to be
-//! tested simultaneously with SSE on `x86_64` (or a clean scalar fallback on
-//! other architectures including `wasm32`). Hit children are ordered
-//! front-to-back by entry distance `t` so closer hits prune farther subtrees.
+//! Construction builds a binary SAH BVH (`Bvh`) using 12-bucket binning per
+//! axis, parallelized with `std::thread::scope` for large meshes. `Bvh4`
+//! collapses that binary tree into a 4-wide tree where each inner node stores
+//! its up to 4 child AABBs in structure-of-arrays (SoA) `f32` layout, allowing
+//! all 4 child boxes to be tested simultaneously with SSE on `x86_64` (or a
+//! portable scalar fallback).
 
-use crate::scene::{Hit, Ray, Sphere};
+use crate::image::Texture;
+use crate::scene::{Hit, Ray, Sphere, TriAttrib, TriGeom, WoopRay};
 use crate::vec3::Vec3;
+
+/// High bit set on primitive references in `Bvh::order` / `Bvh4::order` / `Hit::prim_ref`
+/// to distinguish triangles (`idx | PRIM_TRI_BIT`) from spheres (`idx`).
+pub const PRIM_TRI_BIT: u32 = 0x8000_0000;
+pub const NO_PRIM: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Aabb {
@@ -28,6 +29,7 @@ impl Aabb {
         max: Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
     };
 
+    #[inline]
     pub fn of_sphere(s: &Sphere) -> Aabb {
         let r = Vec3::new(s.radius.abs(), s.radius.abs(), s.radius.abs());
         Aabb {
@@ -36,6 +38,23 @@ impl Aabb {
         }
     }
 
+    #[inline]
+    pub fn of_triangle(t: &TriGeom) -> Aabb {
+        Aabb {
+            min: Vec3::new(
+                t.p0.x.min(t.p1.x).min(t.p2.x),
+                t.p0.y.min(t.p1.y).min(t.p2.y),
+                t.p0.z.min(t.p1.z).min(t.p2.z),
+            ),
+            max: Vec3::new(
+                t.p0.x.max(t.p1.x).max(t.p2.x),
+                t.p0.y.max(t.p1.y).max(t.p2.y),
+                t.p0.z.max(t.p1.z).max(t.p2.z),
+            ),
+        }
+    }
+
+    #[inline]
     pub fn union(self, o: Aabb) -> Aabb {
         Aabb {
             min: Vec3::new(self.min.x.min(o.min.x), self.min.y.min(o.min.y), self.min.z.min(o.min.z)),
@@ -43,10 +62,12 @@ impl Aabb {
         }
     }
 
+    #[inline]
     pub fn grow(self, p: Vec3) -> Aabb {
         self.union(Aabb { min: p, max: p })
     }
 
+    #[inline]
     pub fn surface_area(&self) -> f64 {
         let d = self.max - self.min;
         if d.x < 0.0 {
@@ -84,6 +105,7 @@ impl Aabb {
     }
 }
 
+#[inline]
 fn axis(v: Vec3, a: usize) -> f64 {
     match a {
         0 => v.x,
@@ -103,29 +125,327 @@ type Node = BvhNode;
 
 pub struct Bvh {
     nodes: Vec<Node>,
-    order: Vec<usize>,
+    /// Encoded primitive references (`sphere_idx` or `tri_idx | PRIM_TRI_BIT`).
+    order: Vec<u32>,
 }
 
 const BINS: usize = 12;
 const MAX_LEAF: usize = 4;
 const MAX_DEPTH: usize = 64;
+const PAR_SUBTREE_MIN: usize = 16_384;
+const PAR_BIN_MIN: usize = 65_536;
+const PAR_MAX_DEPTH: usize = 5;
+type PartialBins = ([[Aabb; BINS]; 3], [[usize; BINS]; 3]);
+
+#[inline]
+fn prim_slot(prim_ref: u32, n_spheres: usize) -> usize {
+    if (prim_ref & PRIM_TRI_BIT) == 0 {
+        prim_ref as usize
+    } else {
+        n_spheres + (prim_ref & !PRIM_TRI_BIT) as usize
+    }
+}
+
+fn find_best_sah_split(
+    idx: &[u32],
+    boxes: &[Aabb],
+    centers: &[Vec3],
+    n_spheres: usize,
+    bounds: Aabb,
+    cbounds: Aabb,
+) -> (f64, usize, usize) {
+    let mut best = (f64::INFINITY, 0usize, 0usize);
+
+    if idx.len() >= PAR_BIN_MIN {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(16);
+        let chunk_len = idx.len().div_ceil(threads);
+        let partials: Vec<PartialBins> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for chunk in idx.chunks(chunk_len) {
+                handles.push(s.spawn(move || {
+                    let mut b_box = [[Aabb::EMPTY; BINS]; 3];
+                    let mut b_cnt = [[0usize; BINS]; 3];
+                    for &p in chunk {
+                        let slot = prim_slot(p, n_spheres);
+                        let pbox = boxes[slot];
+                        let pc = centers[slot];
+                        for a in 0..3 {
+                            let lo = axis(cbounds.min, a);
+                            let extent = axis(cbounds.max, a) - lo;
+                            if extent <= 1e-12 {
+                                continue;
+                            }
+                            let b = ((((axis(pc, a) - lo) / extent) * BINS as f64) as usize)
+                                .min(BINS - 1);
+                            b_box[a][b] = b_box[a][b].union(pbox);
+                            b_cnt[a][b] += 1;
+                        }
+                    }
+                    (b_box, b_cnt)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        for a in 0..3 {
+            let lo = axis(cbounds.min, a);
+            let extent = axis(cbounds.max, a) - lo;
+            if extent <= 1e-12 {
+                continue;
+            }
+            let mut bin_box = [Aabb::EMPTY; BINS];
+            let mut bin_cnt = [0usize; BINS];
+            for (pb, pc) in &partials {
+                for b in 0..BINS {
+                    bin_box[b] = bin_box[b].union(pb[a][b]);
+                    bin_cnt[b] += pc[a][b];
+                }
+            }
+            eval_bins(a, &bin_box, &bin_cnt, bounds, &mut best);
+        }
+        return best;
+    }
+
+    for a in 0..3 {
+        let lo = axis(cbounds.min, a);
+        let extent = axis(cbounds.max, a) - lo;
+        if extent <= 1e-12 {
+            continue;
+        }
+        let mut bin_box = [Aabb::EMPTY; BINS];
+        let mut bin_cnt = [0usize; BINS];
+        for &p in idx {
+            let slot = prim_slot(p, n_spheres);
+            let b = ((((axis(centers[slot], a) - lo) / extent) * BINS as f64) as usize)
+                .min(BINS - 1);
+            bin_box[b] = bin_box[b].union(boxes[slot]);
+            bin_cnt[b] += 1;
+        }
+        eval_bins(a, &bin_box, &bin_cnt, bounds, &mut best);
+    }
+    best
+}
+
+#[inline]
+fn eval_bins(
+    a: usize,
+    bin_box: &[Aabb; BINS],
+    bin_cnt: &[usize; BINS],
+    bounds: Aabb,
+    best: &mut (f64, usize, usize),
+) {
+    let mut left_area = [0.0; BINS - 1];
+    let mut left_cnt = [0usize; BINS - 1];
+    let (mut acc, mut n) = (Aabb::EMPTY, 0);
+    for k in 0..BINS - 1 {
+        acc = acc.union(bin_box[k]);
+        n += bin_cnt[k];
+        left_area[k] = acc.surface_area();
+        left_cnt[k] = n;
+    }
+    let (mut acc, mut n) = (Aabb::EMPTY, 0);
+    let inv_area = 1.0 / bounds.surface_area().max(1e-300);
+    for k in (1..BINS).rev() {
+        acc = acc.union(bin_box[k]);
+        n += bin_cnt[k];
+        let (ln, rn) = (left_cnt[k - 1], n);
+        if ln == 0 || rn == 0 {
+            continue;
+        }
+        let cost = 0.125 + (left_area[k - 1] * ln as f64 + acc.surface_area() * rn as f64) * inv_area;
+        if cost < best.0 {
+            *best = (cost, a, k);
+        }
+    }
+}
+
+fn shift_subtree(nodes: &mut [Node], offset: usize) {
+    for n in nodes.iter_mut() {
+        if let Node::Inner { left, right, .. } = n {
+            *left += offset;
+            *right += offset;
+        }
+    }
+}
+
+fn build_subtree(
+    boxes: &[Aabb],
+    centers: &[Vec3],
+    n_spheres: usize,
+    order_slice: &mut [u32],
+    global_start: usize,
+    depth: usize,
+    out: &mut Vec<Node>,
+) -> usize {
+    let count = order_slice.len();
+    let (bounds, cbounds) = order_slice.iter().fold((Aabb::EMPTY, Aabb::EMPTY), |(b, cb), &p| {
+        let slot = prim_slot(p, n_spheres);
+        (b.union(boxes[slot]), cb.grow(centers[slot]))
+    });
+
+    let me = out.len();
+    out.push(Node::Leaf {
+        bounds,
+        start: global_start,
+        count,
+    });
+    if count <= 1 || depth >= MAX_DEPTH {
+        return me;
+    }
+
+    let leaf_cost = count as f64;
+    let (cost, a, split) = find_best_sah_split(order_slice, boxes, centers, n_spheres, bounds, cbounds);
+    if !cost.is_finite() || (cost >= leaf_cost && count <= MAX_LEAF) {
+        return me;
+    }
+
+    let lo = axis(cbounds.min, a);
+    let extent = axis(cbounds.max, a) - lo;
+    let mut i = 0;
+    let mut j = count;
+    while i < j {
+        let slot = prim_slot(order_slice[i], n_spheres);
+        let b = ((((axis(centers[slot], a) - lo) / extent) * BINS as f64) as usize).min(BINS - 1);
+        if b < split {
+            i += 1;
+        } else {
+            j -= 1;
+            order_slice.swap(i, j);
+        }
+    }
+    let mid = i;
+    if mid == 0 || mid == count {
+        return me;
+    }
+
+    let (l_ord, r_ord) = order_slice.split_at_mut(mid);
+    let (left, right) = if count >= PAR_SUBTREE_MIN && depth < PAR_MAX_DEPTH {
+        let (mut l_nodes, mut r_nodes) = std::thread::scope(|s| {
+            let h = s.spawn(|| {
+                let mut ln = Vec::with_capacity(2 * l_ord.len());
+                build_subtree(boxes, centers, n_spheres, l_ord, global_start, depth + 1, &mut ln);
+                ln
+            });
+            let mut rn = Vec::with_capacity(2 * r_ord.len());
+            build_subtree(
+                boxes,
+                centers,
+                n_spheres,
+                r_ord,
+                global_start + mid,
+                depth + 1,
+                &mut rn,
+            );
+            (h.join().unwrap(), rn)
+        });
+        let l_base = out.len();
+        shift_subtree(&mut l_nodes, l_base);
+        out.extend(l_nodes);
+        let r_base = out.len();
+        shift_subtree(&mut r_nodes, r_base);
+        out.extend(r_nodes);
+        (l_base, r_base)
+    } else {
+        let l = build_subtree(boxes, centers, n_spheres, l_ord, global_start, depth + 1, out);
+        let r = build_subtree(
+            boxes,
+            centers,
+            n_spheres,
+            r_ord,
+            global_start + mid,
+            depth + 1,
+            out,
+        );
+        (l, r)
+    };
+
+    out[me] = Node::Inner {
+        bounds,
+        left,
+        right,
+        axis: a,
+    };
+    me
+}
 
 impl Bvh {
-    pub fn build(spheres: &[Sphere]) -> Bvh {
-        let boxes: Vec<Aabb> = spheres.iter().map(Aabb::of_sphere).collect();
-        let centers: Vec<Vec3> = spheres.iter().map(|s| s.center).collect();
-        let mut bvh = Bvh {
-            nodes: Vec::with_capacity(2 * spheres.len().max(1)),
-            order: (0..spheres.len()).collect(),
-        };
-        if !spheres.is_empty() {
-            bvh.build_node(&boxes, &centers, 0, spheres.len(), 0);
+    pub fn build(spheres: &[Sphere], tris: &[TriGeom]) -> Bvh {
+        let n_spheres = spheres.len();
+        let n_tris = tris.len();
+        let total = n_spheres + n_tris;
+        if total == 0 {
+            return Bvh {
+                nodes: Vec::new(),
+                order: Vec::new(),
+            };
         }
-        bvh
+
+        let mut boxes = vec![Aabb::EMPTY; total];
+        let mut centers = vec![Vec3::default(); total];
+        if total >= 32_768 {
+            let (s_boxes, t_boxes) = boxes.split_at_mut(n_spheres);
+            let (s_centers, t_centers) = centers.split_at_mut(n_spheres);
+            for ((b, c), s) in s_boxes.iter_mut().zip(s_centers.iter_mut()).zip(spheres) {
+                *b = Aabb::of_sphere(s);
+                *c = s.center;
+            }
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(16);
+            let chunk = n_tris.div_ceil(threads).max(1);
+            std::thread::scope(|sc| {
+                for (ci, ((tb, tc), tt)) in t_boxes
+                    .chunks_mut(chunk)
+                    .zip(t_centers.chunks_mut(chunk))
+                    .zip(tris.chunks(chunk))
+                    .enumerate()
+                {
+                    let _ = ci;
+                    sc.spawn(move || {
+                        for ((b, c), t) in tb.iter_mut().zip(tc.iter_mut()).zip(tt) {
+                            let bb = Aabb::of_triangle(t);
+                            *b = bb;
+                            *c = (bb.min + bb.max) * 0.5;
+                        }
+                    });
+                }
+            });
+        } else {
+            for (i, s) in spheres.iter().enumerate() {
+                boxes[i] = Aabb::of_sphere(s);
+                centers[i] = s.center;
+            }
+            for (i, t) in tris.iter().enumerate() {
+                let bb = Aabb::of_triangle(t);
+                boxes[n_spheres + i] = bb;
+                centers[n_spheres + i] = (bb.min + bb.max) * 0.5;
+            }
+        }
+
+        let mut order = Vec::with_capacity(total);
+        for i in 0..n_spheres {
+            order.push(i as u32);
+        }
+        for i in 0..n_tris {
+            order.push((i as u32) | PRIM_TRI_BIT);
+        }
+
+        let mut nodes = Vec::with_capacity(2 * total);
+        build_subtree(&boxes, &centers, n_spheres, &mut order, 0, 0, &mut nodes);
+        Bvh { nodes, order }
     }
 
     pub fn node_count(&self) -> usize {
         self.nodes.len()
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.nodes.len() * std::mem::size_of::<BvhNode>()
+            + self.order.len() * std::mem::size_of::<u32>()
     }
 
     #[allow(dead_code)]
@@ -134,7 +454,7 @@ impl Bvh {
     }
 
     #[allow(dead_code)]
-    pub fn order(&self) -> &[usize] {
+    pub fn order(&self) -> &[u32] {
         &self.order
     }
 
@@ -148,9 +468,9 @@ impl Bvh {
         if self.nodes.is_empty() { 0 } else { d(&self.nodes, 0) }
     }
 
-    /// Every primitive index appears in exactly one leaf.
+    /// Every primitive reference appears in exactly one leaf.
     #[cfg(test)]
-    pub fn leaf_indices(&self) -> Vec<usize> {
+    pub fn leaf_indices(&self) -> Vec<u32> {
         let mut out = Vec::new();
         for n in &self.nodes {
             if let Node::Leaf { start, count, .. } = *n {
@@ -160,102 +480,49 @@ impl Bvh {
         out
     }
 
-    fn build_node(
-        &mut self,
-        boxes: &[Aabb],
-        centers: &[Vec3],
-        start: usize,
-        end: usize,
-        depth: usize,
-    ) -> usize {
-        let idx = &mut self.order[start..end];
-        let bounds = idx.iter().fold(Aabb::EMPTY, |b, &i| b.union(boxes[i]));
-        let cbounds = idx.iter().fold(Aabb::EMPTY, |b, &i| b.grow(centers[i]));
-        let count = end - start;
-        let me = self.nodes.len();
-        self.nodes.push(Node::Leaf { bounds, start, count });
-        if count <= 1 || depth >= MAX_DEPTH {
-            return me;
-        }
-
-        // Binned SAH over all three axes.
-        let leaf_cost = count as f64;
-        let mut best = (f64::INFINITY, 0usize, 0usize); // (cost, axis, split bin)
-        for a in 0..3 {
-            let lo = axis(cbounds.min, a);
-            let extent = axis(cbounds.max, a) - lo;
-            if extent <= 1e-12 {
-                continue;
-            }
-            let mut bin_box = [Aabb::EMPTY; BINS];
-            let mut bin_cnt = [0usize; BINS];
-            for &i in idx.iter() {
-                let b = (((axis(centers[i], a) - lo) / extent) * BINS as f64) as usize;
-                let b = b.min(BINS - 1);
-                bin_box[b] = bin_box[b].union(boxes[i]);
-                bin_cnt[b] += 1;
-            }
-            // sweep: cost of splitting after bin k
-            let mut left_area = [0.0; BINS - 1];
-            let mut left_cnt = [0usize; BINS - 1];
-            let (mut acc, mut n) = (Aabb::EMPTY, 0);
-            for k in 0..BINS - 1 {
-                acc = acc.union(bin_box[k]);
-                n += bin_cnt[k];
-                left_area[k] = acc.surface_area();
-                left_cnt[k] = n;
-            }
-            let (mut acc, mut n) = (Aabb::EMPTY, 0);
-            for k in (1..BINS).rev() {
-                acc = acc.union(bin_box[k]);
-                n += bin_cnt[k];
-                let (ln, rn) = (left_cnt[k - 1], n);
-                if ln == 0 || rn == 0 {
-                    continue;
-                }
-                let cost = 0.125 + (left_area[k - 1] * ln as f64 + acc.surface_area() * rn as f64)
-                    / bounds.surface_area().max(1e-300);
-                if cost < best.0 {
-                    best = (cost, a, k);
-                }
-            }
-        }
-
-        let (cost, a, split) = best;
-        if !cost.is_finite() || (cost >= leaf_cost && count <= MAX_LEAF) {
-            return me; // splitting doesn't pay off (or all centroids coincide)
-        }
-        let lo = axis(cbounds.min, a);
-        let extent = axis(cbounds.max, a) - lo;
-        let idx = &mut self.order[start..end];
-        // partition in place: bins < split go left
-        let mut i = 0;
-        let mut j = idx.len();
-        while i < j {
-            let b = ((((axis(centers[idx[i]], a) - lo) / extent) * BINS as f64) as usize).min(BINS - 1);
-            if b < split {
-                i += 1;
-            } else {
-                j -= 1;
-                idx.swap(i, j);
-            }
-        }
-        let mid = start + i;
-        let left = self.build_node(boxes, centers, start, mid, depth + 1);
-        let right = self.build_node(boxes, centers, mid, end, depth + 1);
-        self.nodes[me] = Node::Inner { bounds, left, right, axis: a };
-        me
-    }
-
     /// Closest hit in (t_min, t_max), or None.
-    pub fn hit(&self, spheres: &[Sphere], ray: &Ray, t_min: f64, t_max: f64) -> Option<Hit> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn hit(
+        &self,
+        spheres: &[Sphere],
+        tris: &[TriGeom],
+        attribs: &[TriAttrib],
+        textures: &[Texture],
+        ray: &Ray,
+        t_min: f64,
+        t_max: f64,
+        ignore_prim: u32,
+    ) -> Option<Hit> {
         if self.nodes.is_empty() {
             return None;
         }
+        if tris.is_empty() {
+            self.hit_inner::<false>(spheres, tris, attribs, textures, ray, t_min, t_max, ignore_prim)
+        } else {
+            self.hit_inner::<true>(spheres, tris, attribs, textures, ray, t_min, t_max, ignore_prim)
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn hit_inner<const HAS_TRIS: bool>(
+        &self,
+        spheres: &[Sphere],
+        tris: &[TriGeom],
+        attribs: &[TriAttrib],
+        textures: &[Texture],
+        ray: &Ray,
+        t_min: f64,
+        t_max: f64,
+        ignore_prim: u32,
+    ) -> Option<Hit> {
         let inv = Vec3::new(1.0 / ray.dir.x, 1.0 / ray.dir.y, 1.0 / ray.dir.z);
         let neg = [ray.dir.x < 0.0, ray.dir.y < 0.0, ray.dir.z < 0.0];
+        let woop = if HAS_TRIS { Some(WoopRay::new(ray)) } else { None };
         let mut closest = t_max;
-        let mut best_idx = usize::MAX;
+        let mut best_prim = NO_PRIM;
+        let mut best_b0 = 0.0;
+        let mut best_b1 = 0.0;
         let mut stack = [0usize; 128];
         let mut sp = 1usize;
         while sp > 0 {
@@ -267,9 +534,23 @@ impl Bvh {
                         continue;
                     }
                     for &k in &self.order[start..start + count] {
-                        if let Some(t) = spheres[k].hit_t(ray, t_min, closest) {
-                            closest = t;
-                            best_idx = k;
+                        if HAS_TRIS && k == ignore_prim {
+                            continue;
+                        }
+                        if !HAS_TRIS || (k & PRIM_TRI_BIT) == 0 {
+                            if let Some(t) = spheres[k as usize].hit_t(ray, t_min, closest) {
+                                closest = t;
+                                best_prim = k;
+                            }
+                        } else {
+                            let ti = (k & !PRIM_TRI_BIT) as usize;
+                            let wr = woop.as_ref().unwrap();
+                            if let Some((t, b0, b1)) = tris[ti].hit_woop(wr, t_min, closest) {
+                                closest = t;
+                                best_prim = k;
+                                best_b0 = b0;
+                                best_b1 = b1;
+                            }
                         }
                     }
                 }
@@ -277,7 +558,6 @@ impl Bvh {
                     if !bounds.hit(ray.origin, inv, t_min, closest) {
                         continue;
                     }
-                    // push the far child first so the near child is popped next
                     let (near, far) = if neg[axis] { (right, left) } else { (left, right) };
                     stack[sp] = far;
                     stack[sp + 1] = near;
@@ -285,10 +565,13 @@ impl Bvh {
                 }
             }
         }
-        if best_idx == usize::MAX {
+        if best_prim == NO_PRIM {
             None
+        } else if !HAS_TRIS || (best_prim & PRIM_TRI_BIT) == 0 {
+            Some(spheres[best_prim as usize].make_hit(ray, closest, best_prim as usize))
         } else {
-            Some(spheres[best_idx].make_hit(ray, closest, best_idx))
+            let ti = (best_prim & !PRIM_TRI_BIT) as usize;
+            Some(attribs[ti].make_hit(&tris[ti], ray, closest, best_b0, best_b1, ti, textures))
         }
     }
 }
@@ -297,8 +580,7 @@ pub const EMPTY_CHILD: u32 = u32::MAX;
 pub const LEAF_BIT: u32 = 0x8000_0000;
 
 /// 4-wide BVH node storing child AABBs in structure-of-arrays (SoA) `f32` layout.
-/// Aligned to 64 bytes (128 bytes total = 2 cache lines) so nodes never straddle
-/// a third cache line.
+/// Aligned to 64 bytes (128 bytes total = 2 cache lines).
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug)]
 pub struct Bvh4Node {
@@ -308,10 +590,6 @@ pub struct Bvh4Node {
     pub max_x: [f32; 4],
     pub max_y: [f32; 4],
     pub max_z: [f32; 4],
-    /// Encoded child references:
-    /// - `EMPTY_CHILD` (`u32::MAX`): unused slot
-    /// - `val & LEAF_BIT != 0`: leaf index (`val & !LEAF_BIT`) in `Bvh4::leaves`
-    /// - otherwise: inner node index in `Bvh4::nodes`
     pub children: [u32; 4],
 }
 
@@ -364,8 +642,7 @@ fn f64_to_f32_ceil(v: f64) -> f32 {
 }
 
 /// Convert an `f64` AABB to conservative `f32` bounds with a small padding
-/// margin so `f32` ray-box tests (using `f32` origin and `1/dir`) never miss
-/// a sphere that the exact `f64` test would hit.
+/// margin so `f32` ray-box tests never miss an exact `f64` primitive hit.
 #[inline]
 pub fn aabb_to_f32_conservative(b: Aabb) -> ([f32; 3], [f32; 3]) {
     let lo = [
@@ -385,9 +662,6 @@ pub fn aabb_to_f32_conservative(b: Aabb) -> ([f32; 3], [f32; 3]) {
     )
 }
 
-/// Portable scalar 4-box slab test (also used for non-x86 targets such as `wasm32`).
-/// Returns `(hit_mask, t_hit)` where bit `k` of `hit_mask` is 1 iff box `k`
-/// intersects `[t_min, t_max]`, and `t_hit[k]` is the clamped entry `t`.
 #[cfg_attr(target_arch = "x86_64", allow(dead_code))]
 #[inline]
 pub fn intersect4_scalar(
@@ -398,8 +672,6 @@ pub fn intersect4_scalar(
     t_max: f32,
 ) -> (u32, [f32; 4]) {
     let mut tmin = [t_min; 4];
-    // Clamping +inf to f32::MAX prevents axis-parallel rays outside a slab
-    // (where t0 = t1 = +inf) from passing tmin <= tmax as +inf <= +inf.
     let mut tmax = [t_max.min(f32::MAX); 4];
 
     let axes = [
@@ -416,7 +688,6 @@ pub fn intersect4_scalar(
         for k in 0..4 {
             let t0 = (lo_a[k] - o) * inv;
             let t1 = (hi_a[k] - o) * inv;
-            // NaN (0 * inf when origin lies on a slab plane) must not clobber tmin/tmax.
             if t0 > tmin[k] {
                 tmin[k] = t0;
             }
@@ -435,7 +706,6 @@ pub fn intersect4_scalar(
     (mask, tmin)
 }
 
-/// SSE 4-box slab test on `x86_64`. Tests all 4 child boxes in parallel.
 #[cfg(target_arch = "x86_64")]
 #[inline]
 pub fn intersect4_simd(
@@ -446,8 +716,6 @@ pub fn intersect4_simd(
     t_max: f32,
 ) -> (u32, [f32; 4]) {
     use std::arch::x86_64::*;
-    // SAFETY: Baseline SSE/SSE2 is guaranteed on all x86_64 targets, and
-    // Bvh4Node has align(16) so every [f32; 4] field is 16-byte aligned.
     unsafe {
         let mut tmin = _mm_set1_ps(t_min);
         let mut tmax = _mm_set1_ps(t_max.min(f32::MAX));
@@ -465,8 +733,6 @@ pub fn intersect4_simd(
                 let hi = _mm_load_ps(hi_ptr);
                 let t0 = _mm_mul_ps(_mm_sub_ps(lo, ox), ix);
                 let t1 = _mm_mul_ps(_mm_sub_ps(hi, ox), ix);
-                // SSE maxps/minps return the second operand when the first is NaN,
-                // preserving tmin/tmax when (lo - o) * inv produces 0 * inf = NaN.
                 tmin = _mm_max_ps(t0, tmin);
                 tmax = _mm_min_ps(t1, tmax);
             }};
@@ -503,9 +769,12 @@ pub fn intersect4(
 }
 
 impl Bvh4 {
-    /// Build a 4-wide BVH by constructing a binary SAH BVH and collapsing inner nodes.
-    pub fn build(spheres: &[Sphere]) -> Bvh4 {
-        let bvh2 = Bvh::build(spheres);
+    pub fn build(spheres: &[Sphere], tris: &[TriGeom]) -> Bvh4 {
+        let bvh2 = Bvh::build(spheres, tris);
+        Self::from_bvh2(bvh2)
+    }
+
+    pub fn from_bvh2(bvh2: Bvh) -> Bvh4 {
         if bvh2.nodes.is_empty() {
             return Bvh4 {
                 nodes: Vec::new(),
@@ -514,7 +783,6 @@ impl Bvh4 {
                 root: EMPTY_CHILD,
             };
         }
-        let order: Vec<u32> = bvh2.order.iter().map(|&i| i as u32).collect();
         let mut nodes = Vec::with_capacity(bvh2.nodes.len() / 2 + 1);
         let mut leaves = Vec::with_capacity(bvh2.nodes.len() / 2 + 1);
         let root = match bvh2.nodes[0] {
@@ -530,7 +798,7 @@ impl Bvh4 {
         Bvh4 {
             nodes,
             leaves,
-            order,
+            order: bvh2.order,
             root,
         }
     }
@@ -547,8 +815,6 @@ impl Bvh4 {
         let mut slots = [left, right, 0, 0];
         let mut n_slots = 2usize;
 
-        // Expand the inner child with the largest surface area until we have 4
-        // children or only leaves remain.
         while n_slots < 4 {
             let mut best_pos = None;
             let mut best_area = -1.0f64;
@@ -606,6 +872,12 @@ impl Bvh4 {
         self.leaves.len()
     }
 
+    pub fn memory_bytes(&self) -> usize {
+        self.nodes.len() * std::mem::size_of::<Bvh4Node>()
+            + self.leaves.len() * std::mem::size_of::<Bvh4Leaf>()
+            + self.order.len() * std::mem::size_of::<u32>()
+    }
+
     pub fn depth(&self) -> usize {
         fn d(nodes: &[Bvh4Node], cref: u32) -> usize {
             if (cref & LEAF_BIT) != 0 {
@@ -628,23 +900,52 @@ impl Bvh4 {
     }
 
     #[cfg(test)]
-    pub fn leaf_indices(&self) -> Vec<usize> {
+    pub fn leaf_indices(&self) -> Vec<u32> {
         let mut out = Vec::new();
         for leaf in &self.leaves {
             let start = leaf.start as usize;
             let end = start + leaf.count as usize;
-            for &k in &self.order[start..end] {
-                out.push(k as usize);
-            }
+            out.extend_from_slice(&self.order[start..end]);
         }
         out
     }
 
     /// Closest hit in (t_min, t_max), or None.
-    pub fn hit(&self, spheres: &[Sphere], ray: &Ray, t_min: f64, t_max: f64) -> Option<Hit> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn hit(
+        &self,
+        spheres: &[Sphere],
+        tris: &[TriGeom],
+        attribs: &[TriAttrib],
+        textures: &[Texture],
+        ray: &Ray,
+        t_min: f64,
+        t_max: f64,
+        ignore_prim: u32,
+    ) -> Option<Hit> {
         if self.root == EMPTY_CHILD {
             return None;
         }
+        if tris.is_empty() {
+            self.hit_inner::<false>(spheres, tris, attribs, textures, ray, t_min, t_max, ignore_prim)
+        } else {
+            self.hit_inner::<true>(spheres, tris, attribs, textures, ray, t_min, t_max, ignore_prim)
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn hit_inner<const HAS_TRIS: bool>(
+        &self,
+        spheres: &[Sphere],
+        tris: &[TriGeom],
+        attribs: &[TriAttrib],
+        textures: &[Texture],
+        ray: &Ray,
+        t_min: f64,
+        t_max: f64,
+        ignore_prim: u32,
+    ) -> Option<Hit> {
         let origin_f32 = [ray.origin.x as f32, ray.origin.y as f32, ray.origin.z as f32];
         let inv_f32 = [
             (1.0 / ray.dir.x) as f32,
@@ -652,9 +953,12 @@ impl Bvh4 {
             (1.0 / ray.dir.z) as f32,
         ];
         let t_min_f32 = f64_to_f32_floor(t_min);
+        let woop = if HAS_TRIS { Some(WoopRay::new(ray)) } else { None };
         let mut closest = t_max;
         let mut closest_f32 = f64_to_f32_ceil(closest);
-        let mut best_idx = usize::MAX;
+        let mut best_prim = NO_PRIM;
+        let mut best_b0 = 0.0;
+        let mut best_b1 = 0.0;
 
         let mut stack = [(0u32, 0.0f32); 256];
         let mut sp = 1usize;
@@ -671,10 +975,25 @@ impl Bvh4 {
                 let start = leaf.start as usize;
                 let end = start + leaf.count as usize;
                 for &k in &self.order[start..end] {
-                    if let Some(t) = spheres[k as usize].hit_t(ray, t_min, closest) {
-                        closest = t;
-                        best_idx = k as usize;
-                        closest_f32 = f64_to_f32_ceil(closest);
+                    if HAS_TRIS && k == ignore_prim {
+                        continue;
+                    }
+                    if !HAS_TRIS || (k & PRIM_TRI_BIT) == 0 {
+                        if let Some(t) = spheres[k as usize].hit_t(ray, t_min, closest) {
+                            closest = t;
+                            best_prim = k;
+                            closest_f32 = f64_to_f32_ceil(closest);
+                        }
+                    } else {
+                        let ti = (k & !PRIM_TRI_BIT) as usize;
+                        let wr = woop.as_ref().unwrap();
+                        if let Some((t, b0, b1)) = tris[ti].hit_woop(wr, t_min, closest) {
+                            closest = t;
+                            best_prim = k;
+                            best_b0 = b0;
+                            best_b1 = b1;
+                            closest_f32 = f64_to_f32_ceil(closest);
+                        }
                     }
                 }
             } else {
@@ -704,7 +1023,6 @@ impl Bvh4 {
                         count += 1;
                     }
                 }
-                // Order far-to-near so the nearest child sits on top of the stack.
                 for i in 1..count {
                     let mut j = i;
                     while j > 0 && hits[j - 1].1 < hits[j].1 {
@@ -719,10 +1037,13 @@ impl Bvh4 {
             }
         }
 
-        if best_idx == usize::MAX {
+        if best_prim == NO_PRIM {
             None
+        } else if !HAS_TRIS || (best_prim & PRIM_TRI_BIT) == 0 {
+            Some(spheres[best_prim as usize].make_hit(ray, closest, best_prim as usize))
         } else {
-            Some(spheres[best_idx].make_hit(ray, closest, best_idx))
+            let ti = (best_prim & !PRIM_TRI_BIT) as usize;
+            Some(attribs[ti].make_hit(&tris[ti], ray, closest, best_b0, best_b1, ti, textures))
         }
     }
 }
@@ -744,26 +1065,39 @@ mod tests {
             .collect()
     }
 
+    fn random_triangles(n: usize, seed: u64) -> (Vec<TriGeom>, Vec<TriAttrib>) {
+        let mut rng = Rng::new(seed);
+        let mut geoms = Vec::with_capacity(n);
+        let mut attribs = Vec::with_capacity(n);
+        for _ in 0..n {
+            let c = Vec3::new(rng.range(-20.0, 20.0), rng.range(-20.0, 20.0), rng.range(-20.0, 20.0));
+            let e1 = Vec3::new(rng.range(-1.5, 1.5), rng.range(-1.5, 1.5), rng.range(-1.5, 1.5));
+            let e2 = Vec3::new(rng.range(-1.5, 1.5), rng.range(-1.5, 1.5), rng.range(-1.5, 1.5));
+            geoms.push(TriGeom { p0: c, p1: c + e1, p2: c + e2 });
+            attribs.push(TriAttrib::flat(Material::Lambertian { albedo: Vec3::new(0.5, 0.5, 0.5) }));
+        }
+        (geoms, attribs)
+    }
+
     #[test]
     fn aabb_slab_test() {
         let b = Aabb { min: Vec3::new(-1.0, -1.0, -1.0), max: Vec3::new(1.0, 1.0, 1.0) };
         let inv = |d: Vec3| Vec3::new(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
         let o = Vec3::new(0.0, 0.0, 5.0);
         assert!(b.hit(o, inv(Vec3::new(0.0, 0.0, -1.0)), 0.001, f64::INFINITY));
-        assert!(!b.hit(o, inv(Vec3::new(0.0, 0.0, 1.0)), 0.001, f64::INFINITY)); // pointing away
-        assert!(!b.hit(o, inv(Vec3::new(1.0, 0.0, -1.0)), 0.001, f64::INFINITY)); // passes beside
-        assert!(!b.hit(o, inv(Vec3::new(0.0, 0.0, -1.0)), 0.001, 3.0)); // too short
-        // ray lying exactly on a face plane (0 * inf = NaN) still hits
+        assert!(!b.hit(o, inv(Vec3::new(0.0, 0.0, 1.0)), 0.001, f64::INFINITY));
+        assert!(!b.hit(o, inv(Vec3::new(1.0, 0.0, -1.0)), 0.001, f64::INFINITY));
+        assert!(!b.hit(o, inv(Vec3::new(0.0, 0.0, -1.0)), 0.001, 3.0));
         assert!(b.hit(Vec3::new(1.0, 0.0, 5.0), inv(Vec3::new(0.0, 0.0, -1.0)), 0.001, f64::INFINITY));
     }
 
     #[test]
     fn every_sphere_in_exactly_one_leaf() {
         let s = random_spheres(5000, 7);
-        let bvh = Bvh::build(&s);
+        let bvh = Bvh::build(&s, &[]);
         let mut idx = bvh.leaf_indices();
         idx.sort_unstable();
-        assert_eq!(idx, (0..5000).collect::<Vec<_>>());
+        assert_eq!(idx, (0..5000u32).collect::<Vec<_>>());
         assert!(bvh.depth() < 40, "tree too deep: {}", bvh.depth());
     }
 
@@ -778,7 +1112,7 @@ mod tests {
                 dir: rng.unit_vector(),
             };
             let a = scene.hit(&ray, 0.001, f64::INFINITY).map(|h| h.t);
-            let b = scene.hit_brute_force(&ray, 0.001, f64::INFINITY).map(|h| h.t);
+            let b = scene.hit_brute_force(&ray, 0.001, f64::INFINITY, NO_PRIM).map(|h| h.t);
             assert_eq!(a, b);
         }
     }
@@ -794,10 +1128,9 @@ mod tests {
                 dir: rng.unit_vector(),
             };
             let a = scene.hit(&ray, 0.001, f64::INFINITY).map(|h| h.t);
-            let b = scene.hit_brute_force(&ray, 0.001, f64::INFINITY).map(|h| h.t);
+            let b = scene.hit_brute_force(&ray, 0.001, f64::INFINITY, NO_PRIM).map(|h| h.t);
             assert_eq!(a, b);
         }
-        // Also test axis-parallel rays against brute force.
         let dirs = [
             Vec3::new(1.0, 0.0, 0.0),
             Vec3::new(-1.0, 0.0, 0.0),
@@ -813,8 +1146,35 @@ mod tests {
                     dir,
                 };
                 let a = scene.hit(&ray, 0.001, f64::INFINITY).map(|h| h.t);
-                let b = scene.hit_brute_force(&ray, 0.001, f64::INFINITY).map(|h| h.t);
+                let b = scene.hit_brute_force(&ray, 0.001, f64::INFINITY, NO_PRIM).map(|h| h.t);
                 assert_eq!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn bvh_and_bvh4_with_mixed_spheres_and_triangles_match_brute_force() {
+        let spheres = random_spheres(500, 31);
+        let (geoms, attribs) = random_triangles(2500, 47);
+        for mode in [crate::scene::AccelMode::Bvh2, crate::scene::AccelMode::Bvh4] {
+            let scene = Scene::with_prims(
+                spheres.clone(),
+                geoms.clone(),
+                attribs.clone(),
+                Vec::new(),
+                Vec::new(),
+                true,
+                mode,
+            );
+            let mut rng = Rng::new(555);
+            for _ in 0..10_000 {
+                let ray = Ray {
+                    origin: Vec3::new(rng.range(-30.0, 30.0), rng.range(-30.0, 30.0), rng.range(-30.0, 30.0)),
+                    dir: rng.unit_vector(),
+                };
+                let a = scene.hit(&ray, 1e-6, f64::INFINITY).map(|h| (h.t, h.prim_ref));
+                let b = scene.hit_brute_force(&ray, 1e-6, f64::INFINITY, NO_PRIM).map(|h| (h.t, h.prim_ref));
+                assert_eq!(a, b, "mixed BVH ({mode:?}) mismatch vs brute force");
             }
         }
     }
@@ -822,24 +1182,24 @@ mod tests {
     #[test]
     fn bvh4_every_sphere_in_exactly_one_leaf() {
         let s = random_spheres(5000, 7);
-        let bvh4 = Bvh4::build(&s);
+        let bvh4 = Bvh4::build(&s, &[]);
         let mut idx = bvh4.leaf_indices();
         idx.sort_unstable();
-        assert_eq!(idx, (0..5000).collect::<Vec<_>>());
+        assert_eq!(idx, (0..5000u32).collect::<Vec<_>>());
         assert!(bvh4.depth() < 25, "BVH4 tree too deep: {}", bvh4.depth());
     }
 
     #[test]
     fn empty_and_single() {
-        assert!(Bvh::build(&[]).hit(&[], &Ray { origin: Vec3::default(), dir: Vec3::new(0.0, 0.0, 1.0) }, 0.0, 1.0).is_none());
-        assert!(Bvh4::build(&[]).hit(&[], &Ray { origin: Vec3::default(), dir: Vec3::new(0.0, 0.0, 1.0) }, 0.0, 1.0).is_none());
+        assert!(Bvh::build(&[], &[]).hit(&[], &[], &[], &[], &Ray { origin: Vec3::default(), dir: Vec3::new(0.0, 0.0, 1.0) }, 0.0, 1.0, NO_PRIM).is_none());
+        assert!(Bvh4::build(&[], &[]).hit(&[], &[], &[], &[], &Ray { origin: Vec3::default(), dir: Vec3::new(0.0, 0.0, 1.0) }, 0.0, 1.0, NO_PRIM).is_none());
         let one = random_spheres(1, 3);
-        assert_eq!(Bvh::build(&one).node_count(), 1);
-        let bvh4_one = Bvh4::build(&one);
+        assert_eq!(Bvh::build(&one, &[]).node_count(), 1);
+        let bvh4_one = Bvh4::build(&one, &[]);
         assert_eq!(bvh4_one.leaf_count(), 1);
         assert_eq!(bvh4_one.depth(), 1);
         let three = random_spheres(3, 5);
-        let bvh4_three = Bvh4::build(&three);
+        let bvh4_three = Bvh4::build(&three, &[]);
         assert_eq!(bvh4_three.leaf_indices().len(), 3);
     }
 
@@ -854,7 +1214,6 @@ mod tests {
     #[test]
     fn intersect4_scalar_basic_and_edge_cases() {
         let mut node = Bvh4Node::EMPTY;
-        // Box 0: [-1, 1]^3; Box 1: [2, 4] x [-1, 1]^2; Box 2: [-1, 1]^2 x [-10, -5]; Box 3: empty
         node.min_x = [-1.0, 2.0, -1.0, f32::INFINITY];
         node.min_y = [-1.0, -1.0, -1.0, f32::INFINITY];
         node.min_z = [-1.0, -1.0, -10.0, f32::INFINITY];
@@ -863,18 +1222,15 @@ mod tests {
         node.max_z = [1.0, 1.0, -5.0, f32::NEG_INFINITY];
         node.children = [0, 1, 2, EMPTY_CHILD];
 
-        // Ray along -Z through (0, 0, 5): hits box 0 at t=4 and box 2 at t=10
         let inv = [1.0 / 0.0_f32, 1.0 / 0.0_f32, -1.0];
         let (mask, t_hit) = intersect4_scalar(&node, [0.0, 0.0, 5.0], inv, 0.001, f32::INFINITY);
         assert_eq!(mask, 0b0101);
         assert_eq!(t_hit[0], 4.0);
         assert_eq!(t_hit[2], 10.0);
 
-        // Ray lying exactly on x = 1.0 face (0 * inf = NaN) still hits box 0 and box 2
         let (mask_face, _) = intersect4_scalar(&node, [1.0, 0.0, 5.0], inv, 0.001, f32::INFINITY);
         assert_eq!(mask_face, 0b0101);
 
-        // Ray outside box 0 on parallel axis (x = -5) misses even with t_max = +inf
         let (mask_miss, _) = intersect4_scalar(&node, [-5.0, 0.0, 5.0], inv, 0.001, f32::INFINITY);
         assert_eq!(mask_miss, 0);
     }
@@ -901,7 +1257,6 @@ mod tests {
             }
         };
 
-        // 1. 10,000 random nodes (including empty slots) and random rays.
         for case in 0..10_000 {
             let mut node = Bvh4Node::EMPTY;
             let active = (case % 4) + 1;
@@ -936,8 +1291,6 @@ mod tests {
             assert_same(&node, origin, inv, 0.001, t_max);
         }
 
-        // 2. Axis-parallel rays (+0.0 and -0.0 components), grazing faces (0 * inf = NaN),
-        //    degenerate zero-thickness boxes, and explicit NaN edge cases.
         let mut node = Bvh4Node::EMPTY;
         node.min_x = [-1.0, 0.0, -2.0, 1.0];
         node.min_y = [-1.0, 0.0, -2.0, 1.0];
@@ -955,10 +1308,10 @@ mod tests {
         ];
         let origins = [
             [0.0, 0.0, 5.0],
-            [1.0, 0.0, 5.0],   // lies on min_x/max_x face -> 0 * inf = NaN
-            [-1.0, -1.0, 5.0], // lies on corner edge -> multiple NaNs
-            [0.0, 0.0, -5.0],  // hits degenerate point box [0,0]^3
-            [-5.0, 0.0, 5.0],  // outside slab on parallel axis
+            [1.0, 0.0, 5.0],
+            [-1.0, -1.0, 5.0],
+            [0.0, 0.0, -5.0],
+            [-5.0, 0.0, 5.0],
             [f32::NAN, 0.0, 5.0],
             [0.0, f32::NAN, 0.0],
         ];
@@ -968,7 +1321,6 @@ mod tests {
                 assert_same(&node, origin, inv, 0.001, 10.0);
             }
         }
-        // NaN in inv_dir
         assert_same(&node, [0.0, 0.0, 5.0], [f32::NAN, 1.0, -1.0], 0.001, f32::INFINITY);
     }
 }

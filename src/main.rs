@@ -8,6 +8,9 @@ mod denoise;
 #[cfg(feature = "gpu")]
 mod gpu;
 mod hdr;
+mod image;
+mod json;
+mod obj;
 mod rng;
 mod scene;
 mod vec3;
@@ -15,9 +18,10 @@ mod vec3;
 use denoise::{denoise_cpu, AovBuffers, DenoiseConfig, DenoiseMode};
 use hdr::EnvMap;
 use scene::{
-    cornell_camera, cornell_diffuse_scene, cornell_scene, demo_camera, demo_scene,
-    diffuse_env_camera, diffuse_env_scene, field_camera, field_scene, materials_camera,
-    materials_scene, render_cpu, render_cpu_with_aovs, Accel, AccelMode, ExportConfig, Integrator,
+    cornell_camera, cornell_diffuse_scene, cornell_mesh_camera, cornell_mesh_scene,
+    cornell_scene, demo_camera, demo_scene, diffuse_env_camera, diffuse_env_scene, field_camera,
+    field_scene, load_scene_file, materials_camera, materials_scene, render_cpu,
+    render_cpu_with_aovs, Accel, AccelMode, ExportConfig, Integrator,
 };
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -37,6 +41,7 @@ struct Args {
     depth: u32,
     out: String,
     scene: String,
+    scene_file: Option<String>,
     spheres: usize,
     accel: AccelMode,
     threads: usize,
@@ -96,6 +101,7 @@ fn parse_args() -> Args {
     let mut depth = None;
     let mut out = None;
     let mut scene = None;
+    let mut scene_file = None;
     let mut spheres = None;
     let mut accel = AccelMode::Bvh4;
     let mut threads = default_threads;
@@ -159,6 +165,7 @@ fn parse_args() -> Args {
             "--depth" => depth = Some(val.parse().expect("depth must be a number")),
             "--out" => out = Some(val.clone()),
             "--scene" => scene = Some(val.clone()),
+            "--scene-file" => scene_file = Some(val.clone()),
             "--spheres" => spheres = Some(val.parse().expect("spheres must be a number")),
             "--accel" => accel = parse_accel(val),
             "--backend" => backend = parse_backend(val),
@@ -191,6 +198,7 @@ fn parse_args() -> Args {
         depth: depth.unwrap_or(30),
         out: out.unwrap_or_else(|| "render.ppm".into()),
         scene: scene.unwrap_or_else(|| if bench { "field".into() } else { "demo".into() }),
+        scene_file,
         spheres: spheres.unwrap_or(10_000),
         accel,
         threads,
@@ -526,76 +534,116 @@ fn main() -> std::io::Result<()> {
         }
     };
 
-    let env_map = args.env.as_ref().map(|p| {
-        let e = EnvMap::load_hdr(Path::new(p)).unwrap_or_else(|err| panic!("{err}"));
-        eprintln!(
-            "loaded HDR env {} ({}x{}, intensity={})",
-            p, e.width, e.height, args.env_intensity
-        );
-        Arc::new(e)
-    });
-
     let t_build = Instant::now();
     let aspect = w as f64 / h as f64;
-    let (mut scene, mut cam) = match args.scene.as_str() {
-        "demo" => (demo_scene(2026, scene_accel), demo_camera(aspect)),
-        "field" => (field_scene(args.spheres, 2026, scene_accel), field_camera(aspect)),
-        "cornell" => (cornell_scene(scene_accel), cornell_camera(aspect)),
-        "cornell-diffuse" => (cornell_diffuse_scene(scene_accel), cornell_camera(aspect)),
-        "materials" => (materials_scene(scene_accel), materials_camera(aspect)),
-        "diffuse-env" => (diffuse_env_scene(scene_accel), diffuse_env_camera(aspect)),
-        other => panic!(
-            "unknown scene {other} (use demo, field, cornell, cornell-diffuse, materials, or diffuse-env)"
-        ),
+    let (mut scene, mut cam, scene_env_path, scene_env_intensity, scene_label) =
+        if let Some(ref sf_path) = args.scene_file {
+            let loaded = load_scene_file(Path::new(sf_path), aspect, scene_accel)
+                .unwrap_or_else(|e| panic!("failed to load scene file {sf_path}: {e}"));
+            let label = Path::new(sf_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("scene")
+                .to_string();
+            (
+                loaded.scene,
+                loaded.camera,
+                loaded.env_path,
+                loaded.env_intensity,
+                label,
+            )
+        } else {
+            let (sc, cm) = match args.scene.as_str() {
+                "demo" => (demo_scene(2026, scene_accel), demo_camera(aspect)),
+                "field" => (field_scene(args.spheres, 2026, scene_accel), field_camera(aspect)),
+                "cornell" => (cornell_scene(scene_accel), cornell_camera(aspect)),
+                "cornell-diffuse" => (cornell_diffuse_scene(scene_accel), cornell_camera(aspect)),
+                "cornell-mesh" => (cornell_mesh_scene(scene_accel), cornell_mesh_camera(aspect)),
+                "materials" => (materials_scene(scene_accel), materials_camera(aspect)),
+                "diffuse-env" => (diffuse_env_scene(scene_accel), diffuse_env_camera(aspect)),
+                other => panic!(
+                    "unknown scene {other} (use demo, field, cornell, cornell-diffuse, cornell-mesh, materials, or diffuse-env)"
+                ),
+            };
+            (sc, cm, None, 1.0, args.scene.clone())
+        };
+
+    let effective_env_path = args.env.as_deref().or(scene_env_path.as_deref());
+    let env_map = effective_env_path.map(|p| {
+        let e = EnvMap::load_hdr(Path::new(p)).unwrap_or_else(|err| panic!("{err}"));
+        let intensity = if args.env.is_some() {
+            args.env_intensity
+        } else {
+            scene_env_intensity
+        };
+        eprintln!("loaded HDR env {} ({}x{}, intensity={})", p, e.width, e.height, intensity);
+        Arc::new(e)
+    });
+    let final_env_intensity = if args.env.is_some() {
+        args.env_intensity
+    } else {
+        scene_env_intensity
     };
+
     if args.no_dof {
         cam = cam.without_dof();
     }
-    scene = scene.with_env(env_map, args.env_intensity).with_integrator(args.integrator);
+    scene = scene
+        .with_env(env_map, final_env_intensity)
+        .with_integrator(args.integrator);
 
     if let Some(ref json_path) = args.export_scene {
-        let json = scene.to_json(
+        let json = scene.to_json_with_meshes(
             &cam,
             &ExportConfig {
-                name: &args.scene,
+                name: &scene_label,
                 width: w,
                 height: h,
                 samples: args.samples,
                 depth: args.depth,
-                env_path: args.env.as_deref(),
+                env_path: effective_env_path,
             },
-        );
+            Some(Path::new(json_path)),
+        )?;
         std::fs::write(json_path, json)?;
         eprintln!("exported scene JSON to {json_path}");
         return Ok(());
     }
+    let prim_summary = format!(
+        "{} spheres, {} triangles ({} textures)",
+        scene.spheres.len(),
+        scene.tri_geoms.len(),
+        scene.textures.len()
+    );
+    let bvh_dur = std::time::Duration::from_secs_f64(scene.bvh_build_secs);
     let accel_name = match scene.accel() {
         Accel::Bvh4(b) => {
+            let bvh_mb = b.memory_bytes() as f64 / (1024.0 * 1024.0);
             eprintln!(
-                "{} spheres, BVH4 with {} nodes ({} leaves), depth {} (scene + BVH4 built in {:.2?})",
-                scene.spheres.len(),
+                "{prim_summary}, BVH4 with {} nodes ({} leaves), depth {}, {:.2} MiB (BVH4 built in {:.2?}, total load+BVH {:.2?})",
                 b.node_count(),
                 b.leaf_count(),
                 b.depth(),
+                bvh_mb,
+                bvh_dur,
                 t_build.elapsed()
             );
             "bvh4"
         }
         Accel::Bvh2(b) => {
+            let bvh_mb = b.memory_bytes() as f64 / (1024.0 * 1024.0);
             eprintln!(
-                "{} spheres, BVH2 with {} nodes, depth {} (scene + BVH2 built in {:.2?})",
-                scene.spheres.len(),
+                "{prim_summary}, BVH2 with {} nodes, depth {}, {:.2} MiB (BVH2 built in {:.2?}, total load+BVH {:.2?})",
                 b.node_count(),
                 b.depth(),
+                bvh_mb,
+                bvh_dur,
                 t_build.elapsed()
             );
             "bvh2"
         }
         Accel::None => {
-            eprintln!(
-                "{} spheres, brute-force intersection (no BVH)",
-                scene.spheres.len()
-            );
+            eprintln!("{prim_summary}, brute-force intersection (no BVH)");
             "none"
         }
     };
@@ -705,7 +753,7 @@ fn main() -> std::io::Result<()> {
     if args.bench {
         println!(
             "bench scene={} accel={} threads={} res={}x{} spp={} time={:.4}s rays={} mrays_per_sec={:.2}",
-            args.scene, accel_name, threads_label, w, h, args.samples, secs, total_rays, mrays
+            scene_label, accel_name, threads_label, w, h, args.samples, secs, total_rays, mrays
         );
         return Ok(());
     }

@@ -9,21 +9,26 @@ A multithreaded **path tracer** in Rust with **zero dependencies**. It simulates
 ## Features
 
 - Iterative Monte Carlo path tracing with a proper **BSDF interface**, **next-event estimation (NEE)**, **multiple importance sampling (MIS)**, and **unbiased Russian roulette**
-- Materials: **matte** (Lambertian), **GGX rough conductor** (metal with Schlick Fresnel), **GGX rough dielectric** (Walter et al. 2007), and **emissive** sphere lights — all using **Heitz (2018) VNDF** sampling and Smith height-correlated $G_2$, degenerating to exact delta mirror/glass at roughness 0
+- **Spheres + triangle meshes** in a single unified SAH BVH (BVH2 / 4-wide SIMD BVH4 on CPU, flattened BVH2 on GPU), using **Woop, Benthin & Wald (2013)** watertight ray/triangle intersection, smooth barycentric normals with silhouette-bend and light-leak guards, and **Wächter & Binder (RTG Ch. 6)** self-intersection offsets
+- Zero-dependency **Wavefront `.obj` + `.mtl`** parser, **PNG (zlib/DEFLATE) + PPM + TGA** texture decoder with bilinear `REPEAT` sampling (packed into a hardware `Rgba8UnormSrgb` 2D atlas on GPU within WebGPU's 8-storage-buffer limit), and JSON `--scene-file` loader
+- Materials: **matte** (Lambertian), **GGX rough conductor** (metal with Schlick Fresnel), **GGX rough dielectric** (Walter et al. 2007), and **emissive** sphere & triangle area lights — all using **Heitz (2018) VNDF** sampling and Smith height-correlated $G_2$, degenerating to exact delta mirror/glass at roughness 0
 - Zero-dependency **Radiance `.hdr` (RGBE + RLE)** environment map loader with 2D piecewise-constant (marginal + conditional CDF) importance sampling participating in MIS (`assets/venice_sunset_1k.hdr` from Poly Haven, CC0)
 - Thin-lens camera with **depth of field** and anti-aliasing via random sub-pixel sampling
-- **4-wide SIMD bounding volume hierarchy (BVH4)** collapsed from a binary SAH tree, with SoA `f32` child boxes and `x86_64` SSE intrinsics (plus a portable scalar fallback): renders a 10,000-sphere scene **178× faster** than brute force
+- **4-wide SIMD bounding volume hierarchy (BVH4)** collapsed from a parallelized binary SAH tree (`std::thread::scope`), with SoA `f32` child boxes and `x86_64` SSE intrinsics (plus a portable scalar fallback): renders a 10,000-sphere scene **178× faster** than brute force
 - **Parallel rendering** across all CPU cores using scoped threads and an atomic work queue, plus an optional **`wgpu` GPU compute backend** (`--features gpu --backend gpu`) reaching **2.76 Grays/s** on an AMD RX 9070 XT
 - **Zero-dependency À-trous wavelet denoiser** (`--denoise atrous`) on both CPU (multithreaded) and GPU (`GpuDenoiser` WGSL compute, reusable on `GpuRenderer`'s accumulation buffer), guided by first-hit **AOVs** (`--aov-out prefix`: albedo, world-space normal, linear depth, and Welford per-pixel luminance variance) with albedo demodulation and optional firefly suppression (`--firefly-suppress`)
 - Hand-written vector math and PRNG (xorshift64\* on CPU, PCG hash on GPU)
-- 43 default unit tests (53 with `--features gpu`) covering intersection math, Snell's law, the RNG, GGX VNDF integration & reciprocity, white furnace energy conservation (`naive`/`nee`/`mis`), sphere cone & HDR CDF sampling, BVH2/BVH4/flattened GPU BVH against brute force, SIMD vs scalar box tests, PPM/PFM comparison, scene JSON export, sub-pixel UV symmetry, À-trous edge preservation/identity/zero-variance tests, AOV sanity + specular chain tests, and CPU-vs-GPU statistical & denoiser numerical equivalence across `demo`, `field`, `cornell`, `cornell-diffuse`, `materials`, and `diffuse-env`
+- 54 default unit tests (66 with `--features gpu`) covering intersection math, watertightness on shared edges/vertices, OBJ/MTL & PNG/PPM/TGA decoding, bilinear texture sampling, Snell's law, the RNG, GGX VNDF integration & reciprocity, white furnace energy conservation (`naive`/`nee`/`mis`), sphere cone, triangle area light & HDR CDF sampling, BVH2/BVH4/flattened GPU BVH (spheres + triangles) against brute force, SIMD vs scalar box tests, PPM/PFM comparison, scene JSON export, sub-pixel UV symmetry, À-trous edge preservation/identity/zero-variance tests, AOV sanity + specular chain tests, and CPU-vs-GPU statistical & denoiser numerical equivalence across `demo`, `field`, `cornell`, `cornell-diffuse`, `cornell-mesh`, `materials`, `diffuse-env`, and a textured mesh scene
 
 ## Usage
 
 ```bash
 cargo run --release -- --width 800 --samples 100 --out render.ppm
-cargo run --release -- --scene cornell --width 800 --samples 128 --out cornell.ppm
+cargo run --release -- --scene cornell-mesh --width 800 --samples 128 --out cornell_mesh.ppm
 cargo run --release --features gpu -- --backend gpu --scene cornell --width 1280 --samples 2048 --out cornell.ppm
+./scripts/fetch_assets.sh   # downloads Stanford Bunny, Stanford Dragon, and Crytek Sponza into assets/
+cargo run --release --features gpu -- --backend gpu --scene-file scenes/bunny.json --width 1280 --samples 1024 --out bunny.ppm
+cargo run --release --features gpu -- --backend gpu --scene-file scenes/sponza.json --width 1280 --samples 512 --denoise atrous --out sponza.ppm
 cargo run --release --features gpu -- --backend gpu --scene materials --env assets/venice_sunset_1k.hdr --width 1280 --samples 1024 --out materials.ppm
 cargo run --release --features gpu -- --backend gpu --scene cornell --width 1280 --samples 4 --denoise atrous --out cornell_denoised.ppm
 cargo run --release -- --scene cornell --width 640 --samples 16 --denoise atrous --aov-out out/cornell --out out/cornell.pfm
@@ -34,7 +39,7 @@ cargo test --release
 cargo test --release --features gpu
 ```
 
-Flags: `--width` (height is 16:9), `--samples` per pixel, `--depth` (max bounces), `--out` (`.ppm` for gamma-2 8-bit PPM, or `.pfm` for linear float32 Portable Float Map), `--scene demo|field|cornell|cornell-diffuse|materials|diffuse-env`, `--spheres N` (size of the `field` scene), `--integrator naive|nee|mis` (default `mis`), `--env path.hdr` (Radiance `.hdr` equirectangular environment map), `--env-intensity F` (default `1.0`), `--no-dof` (force pinhole camera), `--export-scene scene.json` (export scene/camera/materials as JSON and exit), `--accel bvh4|bvh2|none` (default `bvh4`), `--no-bvh` (alias for `--accel none`), `--threads N`, `--backend cpu|gpu` (default `cpu`; requires `--features gpu` for `gpu`), `--denoise none|atrous` (default `none`), `--aov-out prefix` (write `{prefix}_albedo.pfm`, `{prefix}_normal.pfm`, `{prefix}_depth.pfm`, `{prefix}_variance.pfm` in linear 3-channel PFM), `--firefly-suppress` (enable optional 3×3 neighbor outlier clamp at `mean_8 + 4·std_8 + 0.05` in demodulated space; or `--firefly-threshold K`), `--bench` (or `bench` subcommand — renders a fixed benchmark scene without writing an image and reports total primary + bounce rays and Mrays/s), `--compare a b` (compares two binary PPMs or two linear PFMs and prints RMSE and per-channel bias/difference). Output defaults to binary PPM (`.ppm`), or linear float32 PFM when `--out` ends with `.pfm`.
+Flags: `--width` (height is 16:9), `--samples` per pixel, `--depth` (max bounces), `--out` (`.ppm` for gamma-2 8-bit PPM, or `.pfm` for linear float32 Portable Float Map), `--scene demo|field|cornell|cornell-diffuse|cornell-mesh|materials|diffuse-env`, `--scene-file path.json` (load a JSON scene placing `.obj` meshes with transforms, material overrides, spheres, camera, HDRI, and optional `sun` light), `--spheres N` (size of the `field` scene), `--integrator naive|nee|mis` (default `mis`), `--env path.hdr` (Radiance `.hdr` equirectangular environment map), `--env-intensity F` (default `1.0`), `--no-dof` (force pinhole camera), `--export-scene scene.json` (export scene/camera/materials/OBJ meshes as JSON and exit), `--accel bvh4|bvh2|none` (default `bvh4`), `--no-bvh` (alias for `--accel none`), `--threads N`, `--backend cpu|gpu` (default `cpu`; requires `--features gpu` for `gpu`), `--denoise none|atrous` (default `none`), `--aov-out prefix` (write `{prefix}_albedo.pfm`, `{prefix}_normal.pfm`, `{prefix}_depth.pfm`, `{prefix}_variance.pfm` in linear 3-channel PFM), `--firefly-suppress` (enable optional 3×3 neighbor outlier clamp at `mean_8 + 4·std_8 + 0.05` in demodulated space; or `--firefly-threshold K`), `--bench` (or `bench` subcommand — renders a fixed benchmark scene without writing an image and reports total primary + bounce rays and Mrays/s), `--compare a b` (compares two binary PPMs or two linear PFMs and prints RMSE and per-channel bias/difference). Output defaults to binary PPM (`.ppm`), or linear float32 PFM when `--out` ends with `.pfm`.
 
 ## How it works
 
@@ -134,6 +139,44 @@ w(p_a, p_b) = p_a² / (p_a² + p_b²)
 
 *`--scene materials --env assets/venice_sunset_1k.hdr` rendered on GPU (AMD Radeon RX 9070 XT) at 1280×720 @ 1024 spp in **1.32 s** (2.96 billion rays, **2.24 Grays/s**). Back row: GGX rough metals (`roughness` 0.0 → 0.90); front row: GGX rough dielectrics (`roughness` 0.0 → 0.75).*
 
+### Triangle meshes (`obj.rs`, `image.rs`, `json.rs`, `bvh.rs`, `scene.rs`)
+
+Both CPU and GPU backends share a single unified acceleration structure over **spheres and triangles** (`PRIM_TRI_BIT` tags triangle references in `Bvh::order`, `Bvh4::order`, and `FlattenedBvh`).
+
+- **Watertight ray/triangle test (Woop, Benthin & Wald 2013).** Each ray precomputes its dominant axis `kz`, swaps `kx`/`ky` to preserve sign, and shears `(p0 - o, p1 - o, p2 - o)` into a 2D coordinate frame where shared edge functions `U, V, W` evaluate bit-identical (negated) values on adjacent triangles. A unit test shoots rays from interior origins directly at shared vertices, cube edges, and face diagonals of a closed mesh with ULP-scale perturbations and verifies zero leaks.
+- **Cache-friendly split layout & unified BVH.** Triangle positions (`TriGeom`: 72 B on CPU, `3 × vec4<f32>` = 48 B on GPU) are separated from shading attributes (`TriAttrib`: vertex normals, UVs, and material/texture ID, fetched only once for the winning closest hit). For large meshes (`>= 16,384` primitives), `Bvh::build` parallelizes top-level 12-bin SAH scanning and subtree construction via `std::thread::scope`. Both `Bvh4::hit` (via `HAS_TRIS` monomorphization) and `pathtracer.wgsl` (via compile-time `const HAS_TRIS`) keep sphere-only throughput within **2.4%–3.6%** of the sphere-only baseline (`640×360 @ 128 spp`: CPU `demo` `160.21 → 155.09` Mrays/s, `field` `141.41 → 137.99` Mrays/s; GPU `demo` `1186.56 → 1143.63` Mrays/s, `field` `1041.10 → 1013.10` Mrays/s).
+- **Smooth normals & self-intersection avoidance.** Per-vertex normals are barycentrically interpolated, aligned with the ray-facing geometric normal `ng`, bent toward `ng` when `dot(wo, ns) < 1e-4` (preventing dark silhouette faces), and guarded by `(dot(wi, ng) > 0) == (dot(wi, ns) > 0)` (preventing light leaks across the geometric plane). For triangles, bounce and shadow origins use **Wächter & Binder (Ray Tracing Gems Ch. 6)** scale-adaptive integer-ULP offsets along `±ng` plus `ignore_idx` and `t_min = 1e-6`, avoiding both self-intersections on huge scenes (`sponza` at `~2000` world units) and missing sub-millimeter triangles (`dragon` at `~0.5` world units), while spheres retain `t_min = 0.001` and `ignore_idx`.
+- **Zero-dependency OBJ/MTL & PNG/PPM/TGA loading.** `obj.rs` parses `v`, `vt`, `vn`, polygon fans, negative relative indices, groups, `mtllib`, and `usemtl`. MTL attributes map to our BSDFs as: `Ke > 0` → `Emissive`; `d < 0.99` or `illum ∈ {4, 6, 7, 9}` → `Dielectric` (`ior = Ni`, roughness from `Ns`); `illum ∈ {3, 5}` (or high `Ks` with dark `Kd` and no `map_Kd`) → `Metal`; otherwise `Lambertian` (`albedo = Kd` multiplied by `map_Kd`, defaulting `Kd` to `(1, 1, 1)` if `Kd = 0` with `map_Kd`). Phong shininess maps via $\text{roughness} = (2 / (N_s + 2))^{1/4}$.
+- **Image decoding & GPU texture atlas.** We chose **option (a)** — a hand-written zero-dependency **PNG (RFC 1950 zlib + RFC 1951 DEFLATE stored/fixed/dynamic Huffman + all 5 scanline filters + Adam7), PPM, and TGA** decoder (`src/image.rs`) — so real textured assets like Crytek Sponza load out of the box in the zero-dependency default build with no external tools or crates. Textures are bilinearly filtered with `REPEAT` wrapping (using an exact IEC 61966-2-1 sRGB-to-linear LUT on CPU, and a shelf-packed `Rgba8UnormSrgb` `texture_2d<f32>` atlas read via `textureLoad` on GPU). Packing materials, lights, texture rects, and environment CDFs into a single `scene_data` storage buffer alongside sampled `env_tex` and `tex_atlas` textures keeps the GPU pipeline within WebGPU's **8 storage buffers per stage** limit and under **128 MiB** per buffer even for `dragon` (871k triangles).
+- **Emissive triangle area lights.** Emissive triangles join emissive spheres in the power-proportional `AreaLight` CDF ($\Phi = \pi A \cdot \text{luma}(L_e)$). NEE samples uniformly over triangle area and converts to solid-angle PDF $p_\omega = d^2 / (A |\cos\theta_{\text{light}}|)$ for MIS with BSDF sampling.
+- **Scene files & real-world assets.** `--scene-file path.json` loads meshes with `translate`/`rotate_deg`/`scale`, optional material overrides, spheres, HDRI environments, and optional `sun` directional spheres. Run `./scripts/fetch_assets.sh` to download and extract the Stanford Bunny, Stanford Dragon, and Crytek Sponza into `assets/` (ignored by git).
+
+![Cornell Box Mesh GPU showcase](docs/cornell_mesh.jpg)
+
+*`--scene cornell-mesh` rendered on GPU (AMD Radeon RX 9070 XT) at 1280×720 @ 2048 spp (raw unbiased MIS, no denoiser) in **7.52 s** (6.41 billion rays, **852.1 Mrays/s**).*
+
+![Stanford Bunny Glass GPU showcase](docs/bunny.jpg)
+
+*`--scene-file scenes/bunny.json` (144,046 triangles, rough dielectric `ior = 1.5, roughness = 0.02` under `venice_sunset_1k.hdr`) rendered on GPU at 1280×720 @ 1024 spp (raw unbiased MIS) in **18.94 s** (3.23 billion rays, **170.4 Mrays/s**).*
+
+![Stanford Dragon Gold GPU showcase](docs/dragon.jpg)
+
+*`--scene-file scenes/dragon.json` (871,198 triangles, GGX gold metal `roughness = 0.16` under `venice_sunset_1k.hdr`) rendered on GPU at 1280×720 @ 512 spp (raw unbiased MIS) in **6.96 s** (1.43 billion rays, **204.9 Mrays/s**).*
+
+![Crytek Sponza GPU showcase](docs/sponza.jpg)
+
+*`--scene-file scenes/sponza.json` (262,266 triangles, 24 bilinearly filtered PNG textures, sunlit atrium + HDRI sky fill) rendered on GPU at 1280×720 @ 512 spp with `--denoise atrous` (5.47 ms denoiser pass) in **40.93 s** (3.65 billion rays, **89.1 Mrays/s**).*
+
+### Triangle mesh benchmarks (`1280×720`)
+
+Measured on **AMD Ryzen 9 5900XT (32 threads, `bvh4`)** and **AMD Radeon RX 9070 XT (Vulkan RADV, `bvh2`)**:
+
+| Scene | Triangles | CPU BVH4 build / mem | GPU BVH2 build / mem | CPU Mrays/s (32T) | GPU Mrays/s | Speed-up |
+|---|---:|---:|---:|---:|---:|---:|
+| `bunny` (`scenes/bunny.json`) | 144,046 | 72.9 ms / 10.37 MiB | 59.3 ms / 22.27 MiB | 50.42 (32 spp) | **165.28** (128 spp) | **3.28×** |
+| `dragon` (`scenes/dragon.json`) | 871,198 | 531.7 ms / 57.72 MiB | 447.2 ms / 130.70 MiB | 54.12 (32 spp) | **202.94** (128 spp) | **3.75×** |
+| `sponza` (`scenes/sponza.json`) | 262,266 (24 tex) | 204.2 ms / 15.42 MiB | 186.2 ms / 34.03 MiB | 23.43 (16 spp) | **88.87** (128 spp) | **3.79×** |
+
 ### Using every core
 Rows of the image are independent, so they can be rendered in parallel. `render_cpu()` spawns one thread per core with `std::thread::scope`. Each thread repeatedly claims the next unrendered row from an `AtomicUsize` counter, so faster threads naturally take more rows (dynamic load balancing). Each row gets its own RNG seeded by row number, so renders are reproducible.
 
@@ -229,6 +272,8 @@ Measured on **AMD Ryzen 9 5900XT (32 threads)** and **AMD Radeon RX 9070 XT (Vul
 | `diffuse-env` (HDRI) | 4096 | GPU | 0.00353 | 0.58% | 0.00017 | (-0.00026, +0.00009, +0.00040) |
 | `cornell-diffuse` | 2048 | CPU | 0.04061 | 5.23% | 0.00420 | (-0.00038, -0.00022, -0.00018) |
 | `cornell-diffuse` | 2048 | GPU | 0.04319 | 5.56% | 0.00414 | (-0.00026, -0.00022, -0.00016) |
+| `cornell-mesh` | 2048 | CPU | 0.00614 | 9.09% | 0.00027 | (+0.00006, +0.00005, +0.00002) |
+| `cornell-mesh` | 2048 | GPU | 0.00710 | 10.50% | 0.00027 | (+0.00000, -0.00000, +0.00000) |
 | `cornell` (metal + glass) | 2048 | CPU | 0.05504 | 6.98% | 0.00824 | (-0.00033, -0.00029, -0.00027) |
 | `cornell` (metal + glass) | 2048 | GPU | 0.05063 | 6.42% | 0.00829 | (-0.00001, -0.00015, -0.00011) |
 | `materials` (HDRI) | 4096 | CPU | 0.03469 | 11.45% | 0.00261 | (-0.00015, +0.00014, +0.00027) |
@@ -282,28 +327,34 @@ mkdir -p validation/out
 
 ```
 src/main.rs             # CLI, backend dispatch, PPM/PFM writers & --compare tool
-src/scene.rs            # camera, scenes (demo/field/cornell/cornell-diffuse/materials/diffuse-env), JSON export, NEE/MIS path tracer + AOVs
+src/scene.rs            # camera, built-in scenes (incl. cornell-mesh), --scene-file loader, OBJ export, NEE/MIS path tracer + AOVs
+src/obj.rs              # zero-dependency Wavefront .obj + .mtl parser & mesh transform helpers
+src/image.rs            # zero-dependency PNG (zlib/DEFLATE), PPM, and TGA decoder + bilinear texture sampling
+src/json.rs             # zero-dependency JSON parser for --scene-file
 src/denoise.rs          # zero-dependency multithreaded CPU À-trous wavelet denoiser & AOV buffers
 src/bsdf.rs             # BSDF interface, GGX microfacet (Heitz VNDF, Smith G2, Walter 2007)
 src/hdr.rs              # zero-dependency Radiance .hdr loader & 2D CDF env-map importance sampling
-src/bvh.rs              # AABB, SAH binary BVH2, collapsed SoA BVH4 + SSE/scalar 4-box test
+src/bvh.rs              # AABB, parallel binned SAH BVH2 over spheres+triangles, collapsed SoA BVH4 + SSE/scalar 4-box test
 src/vec3.rs             # vector math, reflect/refract
 src/rng.rs              # xorshift64* PRNG + sampling helpers
-src/gpu/mod.rs          # wgpu GpuRenderer, BVH/light/env-CDF upload, progressive dispatch & AOV readback
-src/gpu/pathtracer.wgsl # WGSL compute path tracer (BVH, GGX VNDF, NEE+MIS, env CDFs, AOV/variance, PCG, ray counter)
+src/gpu/mod.rs          # wgpu GpuRenderer, BVH/mesh/texture-atlas/light/env-CDF upload, progressive dispatch & AOV readback
+src/gpu/pathtracer.wgsl # WGSL compute path tracer (unified BVH, Woop triangles, RTG Ch.6 offset, GGX VNDF, NEE+MIS, atlas, AOVs)
 src/gpu/denoise.rs      # reusable wgpu GpuDenoiser callable directly on GpuRenderer's accumulation buffer
 src/gpu/denoise.wgsl    # WGSL compute À-trous denoiser (demodulate, 3x3 variance prefilter, 5-pass À-trous, remodulate)
-validation/mitsuba_scenes.py # Mitsuba 3 (scalar_rgb) scene builder from --export-scene JSON
+scenes/                 # JSON scene files (bunny.json, dragon.json, sponza.json)
+validation/mitsuba_scenes.py # Mitsuba 3 (scalar_rgb) scene builder from --export-scene JSON (spheres + OBJ meshes)
 validation/compare.py   # linear PFM RMSE / NRMSE / relMSE / SSIM / bias & false-color error heatmaps
 validation/convergence.py # naive/nee/mis log-log convergence sweep & docs/convergence.png
 validation/eval_denoise.py # 1/4/16/64 spp denoising eval, equal-quality speedup, 1280x720 timings & docs/denoise_comparison.jpg
-assets/                 # CC0 Poly Haven 1k HDRI (venice_sunset_1k.hdr)
+assets/                 # CC0 Poly Haven 1k HDRI (venice_sunset_1k.hdr); downloaded OBJ/PNG assets ignored by git
+scripts/fetch_assets.sh # downloads Stanford Bunny, Stanford Dragon, and Crytek Sponza into assets/
 scripts/bench_scaling.sh # thread-scaling benchmark (1..32 threads, markdown table)
 ```
 
 ## Ideas for next steps
 
-- Triangle meshes and loading `.obj` models
+- Instancing / two-level BVH (BLAS/TLAS) for instanced meshes and fast dynamic transforms
+- Normal maps (`map_bump`) and alpha cutout masks (`map_d`) for foliage and chains in Sponza
 - Optional `oidn` feature flag integrating Intel Open Image Denoise alongside the built-in À-trous denoiser
 - ReSTIR DI / spatial-temporal reservoir resampling for many-light scenes
 - Interactive live viewer (`winit` + `GpuRenderer` progressive accumulation + `GpuDenoiser`) and WebGPU/WebAssembly (`wasm32`) build
