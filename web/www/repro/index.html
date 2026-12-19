@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>WebGPU repro: stack BVH traversal hangs GPU on Chrome/D3D12 (AMD RDNA4)</title>
+  <style>
+    body { font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; max-width: 52rem; margin: 2rem auto; padding: 0 1rem; color: #1d1d1f; }
+    code, pre { font: 12px ui-monospace, Menlo, Consolas, monospace; }
+    pre { background: #f5f5f7; padding: 12px; border-radius: 8px; overflow: auto; }
+    button { font: inherit; padding: 8px 16px; margin: 0 8px 8px 0; border: 0; border-radius: 8px; background: #007aff; color: #fff; cursor: pointer; }
+    button.secondary { background: #e5e5ea; color: #1d1d1f; }
+    .warn { background: #fff4e5; border-radius: 8px; padding: 10px 14px; }
+    #log { white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h1>Stack-based BVH traversal hangs the GPU (Chrome, D3D12, AMD RDNA4)</h1>
+  <p>
+    Minimal, self-contained WebGPU compute repro extracted from
+    <a href="https://github.com/AryaSheth100/raytracer-rs">raytracer-rs</a>. One compute pass traces one
+    primary ray per pixel (1280×720) through a binary BVH over 10,000 random spheres. Each work item does
+    at most a few hundred loop iterations, about 1 ms of GPU work in total on an RX 9070.
+  </p>
+  <ul>
+    <li><b>stack</b> (the variant that hangs): near-child-first traversal with two function-scope arrays
+      (<code>array&lt;u32,32&gt;</code> node stack and <code>array&lt;f32,32&gt;</code> entry distances) and a
+      nested <code>while (sp &gt; 0u)</code> pop loop with <code>break</code> plus a <code>found</code> flag that breaks the outer <code>loop</code>.</li>
+    <li><b>flat</b> (control): the same traversal with one <code>u32</code> stack array and a single loop (no nested loop).</li>
+  </ul>
+  <p class="warn">
+    ⚠️ On the affected configuration the <b>stack</b> variant causes <code>DXGI_ERROR_DEVICE_HUNG</code>: the screen
+    may freeze for a few seconds while Windows resets the GPU driver, and Chrome may then disable WebGPU for this
+    site until it is restarted. Nothing runs until you click.
+  </p>
+  <button id="run-stack">Run “stack” variant</button>
+  <button id="run-flat" class="secondary">Run “flat” variant (control)</button>
+  <pre id="log">Ready.</pre>
+
+  <h2>Results (reporter's machine)</h2>
+  <ul>
+    <li>Chrome 159 / Windows 11 / AMD Radeon RX 9070 (RDNA4), Adrenalin 26.1.1, Dawn D3D12 backend: <b>stack hangs</b>
+      (<code>DXGI_ERROR_DEVICE_HUNG</code>).</li>
+    <li>Same GPU, Firefox (wgpu/naga, D3D12): works.</li>
+    <li>RX 9070 XT, Chrome on Linux (Dawn Vulkan backend): works.</li>
+  </ul>
+
+<script type="module">
+const W = 1280, H = 720, N_SPHERES = 10000, STACK = 32;
+const log = (s) => { document.getElementById("log").textContent += "\n" + s; };
+
+// ---- Scene: random spheres + a median-split binary BVH (children's boxes stored in the parent) ----
+function rng(seed) { let s = seed >>> 0; return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296); }
+function buildScene() {
+  const r = rng(1234);
+  const spheres = new Float32Array(N_SPHERES * 4);
+  for (let i = 0; i < N_SPHERES; i++) {
+    spheres.set([r() * 40 - 20, r() * 4, r() * 40 - 30, 0.15 + r() * 0.25], i * 4);
+  }
+  const LEAF = 0x80000000;
+  const nodes = []; // each: [lmin(3), lchild, lmax(3), rchild, rmin(3), 0, rmax(3), 0]
+  const box = (ids) => {
+    const mn = [1e30, 1e30, 1e30], mx = [-1e30, -1e30, -1e30];
+    for (const i of ids) for (let a = 0; a < 3; a++) {
+      const c = spheres[i * 4 + a], rad = spheres[i * 4 + 3];
+      mn[a] = Math.min(mn[a], c - rad); mx[a] = Math.max(mx[a], c + rad);
+    }
+    return [mn, mx];
+  };
+  // Returns a child reference: LEAF | sphere index for single spheres, else the node index.
+  const build = (ids) => {
+    if (ids.length === 1) return LEAF | ids[0];
+    const [mn, mx] = box(ids);
+    const axis = [0, 1, 2].reduce((b, a) => (mx[a] - mn[a] > mx[b] - mn[b] ? a : b), 0);
+    ids.sort((p, q) => spheres[p * 4 + axis] - spheres[q * 4 + axis]);
+    const mid = ids.length >> 1;
+    const me = nodes.length; nodes.push(null);
+    const L = ids.slice(0, mid), R = ids.slice(mid);
+    const [lmn, lmx] = box(L), [rmn, rmx] = box(R);
+    const lref = build(L), rref = build(R);
+    nodes[me] = [lmn, lref, lmx, rref, rmn, rmx];
+    return me;
+  };
+  build([...Array(N_SPHERES).keys()]);
+  const buf = new ArrayBuffer(nodes.length * 64);
+  const f = new Float32Array(buf), u = new Uint32Array(buf);
+  nodes.forEach(([lmn, lref, lmx, rref, rmn, rmx], i) => {
+    const o = i * 16;
+    f.set(lmn, o); u[o + 3] = lref; f.set(lmx, o + 4); u[o + 7] = rref;
+    f.set(rmn, o + 8); u[o + 11] = 0; f.set(rmx, o + 12); u[o + 15] = 0;
+  });
+  return { spheres, nodes: new Uint8Array(buf), nodeCount: nodes.length };
+}
+
+const COMMON = /* wgsl */ `
+struct Node { lmin: vec3<f32>, lchild: u32, lmax: vec3<f32>, rchild: u32, rmin: vec3<f32>, p0: u32, rmax: vec3<f32>, p1: u32 };
+@group(0) @binding(0) var<storage, read> nodes: array<Node>;
+@group(0) @binding(1) var<storage, read> spheres: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> out: array<u32>;
+const LEAF_BIT: u32 = 0x80000000u;
+const W: u32 = ${W}u;
+const H: u32 = ${H}u;
+
+fn hit_aabb(bmin: vec3<f32>, bmax: vec3<f32>, o: vec3<f32>, inv: vec3<f32>, tmin: f32, tmax: f32) -> f32 {
+  let t0 = (bmin - o) * inv;
+  let t1 = (bmax - o) * inv;
+  let ts = min(t0, t1);
+  let tb = max(t0, t1);
+  let te = max(max(ts.x, ts.y), max(ts.z, tmin));
+  let tx = min(min(tb.x, tb.y), min(tb.z, tmax));
+  return select(1e30, te, te <= tx);
+}
+
+fn hit_sphere(c: vec4<f32>, o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax: f32) -> f32 {
+  let oc = o - c.xyz;
+  let b = dot(oc, d);
+  let q = oc - b * d;
+  let disc = c.w * c.w - dot(q, q);
+  if (disc < 0.0) { return -1.0; }
+  let s = sqrt(disc);
+  var t = -b - s;
+  if (t <= tmin || t >= tmax) { t = -b + s; if (t <= tmin || t >= tmax) { return -1.0; } }
+  return t;
+}
+
+fn test_leaf(r: u32, o: vec3<f32>, d: vec3<f32>, tmin: f32, closest: ptr<function, f32>, best: ptr<function, u32>) {
+  let i = r & 0x7fffffffu;
+  let t = hit_sphere(spheres[i], o, d, tmin, *closest);
+  if (t > 0.0) { *closest = t; *best = i; }
+}
+`;
+
+// The variant that hangs: two private arrays + nested pop loop (same shape as raytracer-rs).
+const TRAVERSE_STACK = /* wgsl */ `
+fn traverse(o: vec3<f32>, d: vec3<f32>) -> u32 {
+  var closest: f32 = 1e20;
+  var best: u32 = 0xffffffffu;
+  let inv = 1.0 / d;
+  let tmin = 0.001;
+  var stack_node: array<u32, ${STACK}>;
+  var stack_t: array<f32, ${STACK}>;
+  var sp: u32 = 0u;
+  var cur: u32 = 0u;
+  loop {
+    let node = nodes[cur];
+    let t_l = hit_aabb(node.lmin, node.lmax, o, inv, tmin, closest);
+    let t_r = hit_aabb(node.rmin, node.rmax, o, inv, tmin, closest);
+    var hit_l = t_l <= closest;
+    var hit_r = t_r <= closest;
+    if (hit_l && (node.lchild & LEAF_BIT) != 0u) { test_leaf(node.lchild, o, d, tmin, &closest, &best); hit_l = false; }
+    if (hit_r && (node.rchild & LEAF_BIT) != 0u) { test_leaf(node.rchild, o, d, tmin, &closest, &best); hit_r = false; }
+    hit_l = hit_l && (t_l <= closest);
+    hit_r = hit_r && (t_r <= closest);
+    if (hit_l && hit_r) {
+      if (t_l <= t_r) {
+        if (sp < ${STACK}u) { stack_node[sp] = node.rchild; stack_t[sp] = t_r; sp = sp + 1u; }
+        cur = node.lchild;
+      } else {
+        if (sp < ${STACK}u) { stack_node[sp] = node.lchild; stack_t[sp] = t_l; sp = sp + 1u; }
+        cur = node.rchild;
+      }
+    } else if (hit_l) {
+      cur = node.lchild;
+    } else if (hit_r) {
+      cur = node.rchild;
+    } else {
+      var found = false;
+      while (sp > 0u) {
+        sp = sp - 1u;
+        if (stack_t[sp] <= closest) {
+          cur = stack_node[sp];
+          found = true;
+          break;
+        }
+      }
+      if (!found) { break; }
+    }
+  }
+  return best;
+}
+`;
+
+// Control: one u32 stack, one loop, no nested loop. Works on the same machine.
+const TRAVERSE_FLAT = /* wgsl */ `
+fn traverse(o: vec3<f32>, d: vec3<f32>) -> u32 {
+  var closest: f32 = 1e20;
+  var best: u32 = 0xffffffffu;
+  let inv = 1.0 / d;
+  let tmin = 0.001;
+  var stack_node: array<u32, ${STACK}>;
+  var sp: u32 = 0u;
+  var cur: u32 = 0u;
+  loop {
+    let node = nodes[cur];
+    let t_l = hit_aabb(node.lmin, node.lmax, o, inv, tmin, closest);
+    let t_r = hit_aabb(node.rmin, node.rmax, o, inv, tmin, closest);
+    var hit_l = t_l <= closest;
+    var hit_r = t_r <= closest;
+    if (hit_l && (node.lchild & LEAF_BIT) != 0u) { test_leaf(node.lchild, o, d, tmin, &closest, &best); hit_l = false; }
+    if (hit_r && (node.rchild & LEAF_BIT) != 0u) { test_leaf(node.rchild, o, d, tmin, &closest, &best); hit_r = false; }
+    hit_l = hit_l && (t_l <= closest);
+    hit_r = hit_r && (t_r <= closest);
+    if (hit_l && hit_r) {
+      let near_left = t_l <= t_r;
+      if (sp < ${STACK}u) { stack_node[sp] = select(node.lchild, node.rchild, near_left); sp = sp + 1u; }
+      cur = select(node.rchild, node.lchild, near_left);
+    } else if (hit_l) {
+      cur = node.lchild;
+    } else if (hit_r) {
+      cur = node.rchild;
+    } else {
+      if (sp == 0u) { break; }
+      sp = sp - 1u;
+      cur = stack_node[sp];
+    }
+  }
+  return best;
+}
+`;
+
+const MAIN = /* wgsl */ `
+@compute @workgroup_size(8, 4, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= W || gid.y >= H) { return; }
+  let u = (f32(gid.x) + 0.5) / f32(W) * 2.0 - 1.0;
+  let v = 1.0 - (f32(gid.y) + 0.5) / f32(H) * 2.0;
+  let o = vec3<f32>(0.0, 2.0, 12.0);
+  let d = normalize(vec3<f32>(u * 1.6, v * 0.9 - 0.15, -1.5));
+  out[gid.y * W + gid.x] = traverse(o, d);
+}
+`;
+
+async function run(variant) {
+  document.getElementById("log").textContent = `Running “${variant}”…`;
+  if (!navigator.gpu) { log("navigator.gpu missing (no WebGPU)."); return; }
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+  if (!adapter) { log("No adapter (WebGPU may be blocked after an earlier GPU reset: restart the browser)."); return; }
+  const info = adapter.info || {};
+  log(`Adapter: ${[info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(" | ")}`);
+  log(`User agent: ${navigator.userAgent}`);
+  const device = await adapter.requestDevice();
+  device.lost.then((l) => { if (l.reason !== "destroyed") log(`DEVICE LOST (${l.reason}): ${l.message}`); });
+  device.onuncapturederror = (e) => log(`Uncaptured error: ${e.error.message}`);
+
+  const { spheres, nodes, nodeCount } = buildScene();
+  log(`Scene: ${N_SPHERES} spheres, ${nodeCount} BVH nodes`);
+  const mk = (data, usage) => {
+    const b = device.createBuffer({ size: data.byteLength, usage, mappedAtCreation: true });
+    new Uint8Array(b.getMappedRange()).set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+    b.unmap();
+    return b;
+  };
+  const nodeBuf = mk(nodes, GPUBufferUsage.STORAGE);
+  const sphereBuf = mk(spheres, GPUBufferUsage.STORAGE);
+  const outBuf = device.createBuffer({ size: W * H * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+  const readBuf = device.createBuffer({ size: W * H * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+
+  const code = COMMON + (variant === "stack" ? TRAVERSE_STACK : TRAVERSE_FLAT) + MAIN;
+  const module = device.createShaderModule({ code });
+  const msgs = (await module.getCompilationInfo()).messages;
+  for (const m of msgs) log(`WGSL ${m.type}: ${m.message}`);
+  const pipeline = await device.createComputePipelineAsync({ layout: "auto", compute: { module, entryPoint: "main" } });
+  const bg = device.createBindGroup({
+    layout: pipeline.getBindGroupLayout(0),
+    entries: [nodeBuf, sphereBuf, outBuf].map((buffer, binding) => ({ binding, resource: { buffer } })),
+  });
+
+  const t0 = performance.now();
+  const enc = device.createCommandEncoder();
+  const pass = enc.beginComputePass();
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0, bg);
+  pass.dispatchWorkgroups(Math.ceil(W / 8), Math.ceil(H / 4));
+  pass.end();
+  enc.copyBufferToBuffer(outBuf, 0, readBuf, 0, W * H * 4);
+  device.queue.submit([enc.finish()]);
+  await device.queue.onSubmittedWorkDone();
+  const t1 = performance.now();
+  await readBuf.mapAsync(GPUMapMode.READ);
+  const ids = new Uint32Array(readBuf.getMappedRange());
+  let hits = 0, sum = 0;
+  for (const id of ids) if (id !== 0xffffffff) { hits++; sum = (sum + id) >>> 0; }
+  log(`Completed in ${(t1 - t0).toFixed(1)} ms. Pixels hitting a sphere: ${hits}, checksum ${sum}.`);
+  log(variant === "stack" ? "No hang on this configuration." : "Control variant finished.");
+  device.destroy();
+}
+
+document.getElementById("run-stack").addEventListener("click", () => run("stack").catch((e) => log(`Error: ${e}`)));
+document.getElementById("run-flat").addEventListener("click", () => run("flat").catch((e) => log(`Error: ${e}`)));
+</script>
+</body>
+</html>

@@ -42,6 +42,6 @@ Constraints that apply to every item:
 ## Phase C: write-up and outreach (Claude)
 - [ ] C1. **Technical write-up** (`docs/WRITEUP.md`, blog style) incl. the Chrome D3D12 hang
       investigation, and a **demo video** (`docs/demo.mp4` / animated WebP) for the README.
-- [ ] C2. **Chromium bug report package**: minimal standalone WebGPU repro page
+- [x] C2. **Chromium bug report package**: minimal standalone WebGPU repro page
       (`web/www/repro/`), report text with GPU/driver/OS, expected vs actual, diagnostics
       results; instructions for filing at crbug.com (filing needs the user's account).
