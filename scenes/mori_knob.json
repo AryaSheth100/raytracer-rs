@@ -1,0 +1,48 @@
+{
+  "sky": false,
+  "env": "../assets/studio_small_09_1k.hdr",
+  "env_intensity": 1.25,
+  "exposure_ev": 0.0,
+  "camera": {
+    "from": [0.0, 1.35, 3.65],
+    "at": [0.0, 0.48, 0.0],
+    "vfov": 33.0,
+    "aperture": 0.0
+  },
+  "spheres": [
+    {
+      "center": [0.0, -1000.0, 0.0],
+      "radius": 1000.0,
+      "material": { "type": "lambertian", "albedo": [0.28, 0.29, 0.32] }
+    }
+  ],
+  "meshes": [
+    {
+      "obj": "../assets/mori_knob/testObj.obj",
+      "translate": [-1.25, 0.497, 0.0],
+      "skip_materials": ["BackGroundMat", "Material", "LTELogo"],
+      "material_overrides": {
+        "OuterMat": { "type": "metal", "albedo": [0.92, 0.72, 0.38], "roughness": 0.14 },
+        "InnerMat": { "type": "lambertian", "albedo": [0.18, 0.19, 0.21] }
+      }
+    },
+    {
+      "obj": "../assets/mori_knob/testObj.obj",
+      "translate": [0.0, 0.497, 0.0],
+      "skip_materials": ["BackGroundMat", "Material", "LTELogo"],
+      "material_overrides": {
+        "OuterMat": { "type": "dielectric", "ior": 1.5, "roughness": 0.08 },
+        "InnerMat": { "type": "lambertian", "albedo": [0.85, 0.35, 0.22] }
+      }
+    },
+    {
+      "obj": "../assets/mori_knob/testObj.obj",
+      "translate": [1.25, 0.497, 0.0],
+      "skip_materials": ["BackGroundMat", "Material", "LTELogo"],
+      "material_overrides": {
+        "OuterMat": { "type": "lambertian", "albedo": [0.22, 0.48, 0.74] },
+        "InnerMat": { "type": "metal", "albedo": [0.88, 0.88, 0.90], "roughness": 0.10 }
+      }
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "sky": false,
+  "env": "../assets/studio_small_09_1k.hdr",
+  "env_intensity": 1.2,
+  "exposure_ev": 0.0,
+  "camera": {
+    "from": [3.5, 1.35, 3.8],
+    "at": [0.0, 0.50, 0.0],
+    "vfov": 35.0,
+    "aperture": 0.0
+  },
+  "spheres": [
+    {
+      "center": [0.0, -1000.0, 0.0],
+      "radius": 1000.0,
+      "material": { "type": "lambertian", "albedo": [0.22, 0.23, 0.25] }
+    }
+  ],
+  "meshes": [
+    {
+      "obj": "../assets/sportsCar/sportsCar.obj",
+      "translate": [0.0, 0.004, 0.0],
+      "material_overrides": {
+        "BodyMat": { "type": "metal", "albedo": [0.10, 0.30, 0.78], "roughness": 0.10 },
+        "RedMat": { "type": "metal", "albedo": [0.82, 0.08, 0.06], "roughness": 0.12 }
+      }
+    }
+  ]
+}

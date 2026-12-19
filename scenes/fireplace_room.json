@@ -1,0 +1,17 @@
+{
+  "sky": true,
+  "env": "../assets/venice_sunset_1k.hdr",
+  "env_intensity": 1.0,
+  "exposure_ev": 0.0,
+  "camera": {
+    "from": [4.3, 1.35, -1.9],
+    "at": [1.5, 0.90, -1.4],
+    "vfov": 48.0,
+    "aperture": 0.0
+  },
+  "meshes": [
+    {
+      "obj": "../assets/fireplace_room/fireplace_room.obj"
+    }
+  ]
+}

@@ -2056,6 +2056,7 @@ pub struct LoadedSceneFile {
     pub camera: Camera,
     pub env_path: Option<String>,
     pub env_intensity: f64,
+    pub exposure_ev: Option<f64>,
 }
 
 pub struct LoadedSceneData {
@@ -2064,9 +2065,10 @@ pub struct LoadedSceneData {
     pub env: Option<Arc<EnvMap>>,
     pub env_path: Option<String>,
     pub env_intensity: f64,
+    pub exposure_ev: Option<f64>,
 }
 
-fn parse_material_json(v: &JsonValue) -> Result<Material, String> {
+pub(crate) fn parse_material_json(v: &JsonValue) -> Result<Material, String> {
     let mtype = v
         .get("type")
         .ok_or("material missing 'type'")?
@@ -2172,6 +2174,7 @@ pub fn load_scene_file(
         camera: loaded.camera,
         env_path,
         env_intensity: loaded.env_intensity,
+        exposure_ev: loaded.exposure_ev,
     })
 }
 
@@ -2205,6 +2208,10 @@ fn load_scene_from_bytes_inner(
     let env_intensity = root
         .get("env_intensity")
         .map_or(Ok(1.0), |v| v.as_f64())?;
+    let exposure_ev = match root.get("exposure_ev") {
+        Some(JsonValue::Null) | None => None,
+        Some(v) => Some(v.as_f64()?),
+    };
     let env_path = match root.get("env") {
         Some(JsonValue::Null) | None => None,
         Some(v) => Some(v.as_str()?.to_string()),
@@ -2321,6 +2328,20 @@ fn load_scene_from_bytes_inner(
                 None => None,
             };
 
+            let mut skip_mats = std::collections::HashSet::new();
+            if let Some(arr) = item.get("skip_materials") {
+                for s in arr.as_array()? {
+                    skip_mats.insert(s.as_str()?.to_string());
+                }
+            }
+            let mut per_mat_overrides: std::collections::HashMap<String, Material> =
+                std::collections::HashMap::new();
+            if let Some(obj) = item.get("material_overrides") {
+                for (k, v) in obj.as_object()? {
+                    per_mat_overrides.insert(k.clone(), parse_material_json(v)?);
+                }
+            }
+
             let tex_offset = if mat_override.is_none() {
                 let off = textures.len();
                 textures.extend(mesh.textures);
@@ -2330,6 +2351,7 @@ fn load_scene_from_bytes_inner(
                 0
             };
 
+            let mat_names = mesh.material_names;
             for ObjTriangle {
                 p0,
                 p1,
@@ -2341,18 +2363,31 @@ fn load_scene_from_bytes_inner(
                 uv1,
                 uv2,
                 material,
+                mat_id,
                 tex_id,
                 has_alpha,
             } in mesh.triangles
             {
+                let mat_name = mat_id.and_then(|id| mat_names.get(id)).map(String::as_str);
+                if let Some(name) = mat_name {
+                    if skip_mats.contains(name) {
+                        continue;
+                    }
+                }
                 tri_geoms.push(TriGeom { p0, p1, p2 });
                 let (m, tid, ha) = match mat_override {
                     Some(ov) => (ov, NO_TEX, false),
-                    None => (
-                        material,
-                        tex_id.map_or(NO_TEX, |id| (id + tex_offset) as u32),
-                        has_alpha,
-                    ),
+                    None => {
+                        if let Some(ov) = mat_name.and_then(|n| per_mat_overrides.get(n).copied()) {
+                            (ov, NO_TEX, false)
+                        } else {
+                            (
+                                material,
+                                tex_id.map_or(NO_TEX, |id| (id + tex_offset) as u32),
+                                has_alpha,
+                            )
+                        }
+                    }
                 };
                 tri_attribs.push(TriAttrib {
                     n0,
@@ -2387,6 +2422,7 @@ fn load_scene_from_bytes_inner(
         env,
         env_path,
         env_intensity,
+        exposure_ev,
     })
 }
 

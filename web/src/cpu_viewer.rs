@@ -48,30 +48,35 @@ pub struct CpuCoordinator {
 #[wasm_bindgen]
 impl CpuCoordinator {
     #[wasm_bindgen(constructor)]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         scene_id: &str,
         width: u32,
         height: u32,
         hdr_bytes: Option<Vec<u8>>,
         bunny_bytes: Option<Vec<u8>>,
+        rtscene_bytes: Option<Vec<u8>>,
+        env_override: Option<String>,
     ) -> Result<CpuCoordinator, JsValue> {
         let w = width.max(1);
         let h = height.max(1);
         let aspect = w as f64 / h as f64;
-        let (_scene, cam, _label) = build_scene(
+        let built = build_scene(
             scene_id,
             aspect,
             AccelMode::Bvh4,
             hdr_bytes.as_deref(),
             bunny_bytes.as_deref(),
+            rtscene_bytes.as_deref(),
+            env_override.as_deref(),
         )
         .map_err(|e| JsValue::from_str(&e))?;
 
         let logic = ViewerLogic::new(
-            CameraController::from_camera(&cam),
+            CameraController::from_camera(&built.camera),
             Integrator::Mis,
             false,
-            0.0,
+            built.default_exposure_ev,
             TonemapMode::Aces,
             FramePacer::new(Some(1), 1),
         );
@@ -104,18 +109,26 @@ impl CpuCoordinator {
         scene_id: &str,
         hdr_bytes: Option<Vec<u8>>,
         bunny_bytes: Option<Vec<u8>>,
+        rtscene_bytes: Option<Vec<u8>>,
+        env_override: Option<String>,
+        keep_exposure: Option<bool>,
     ) -> Result<(), JsValue> {
         let aspect = self.width as f64 / self.height as f64;
-        let (_scene, cam, _label) = build_scene(
+        let built = build_scene(
             scene_id,
             aspect,
             AccelMode::Bvh4,
             hdr_bytes.as_deref(),
             bunny_bytes.as_deref(),
+            rtscene_bytes.as_deref(),
+            env_override.as_deref(),
         )
         .map_err(|e| JsValue::from_str(&e))?;
 
-        self.logic.camera = CameraController::from_camera(&cam);
+        self.logic.camera = CameraController::from_camera(&built.camera);
+        if !keep_exposure.unwrap_or(false) {
+            self.logic.exposure_ev = built.default_exposure_ev;
+        }
         self.logic.input.clear();
         self.clear_accum();
         Ok(())
@@ -508,16 +521,20 @@ impl CpuWorker {
         aspect: f64,
         hdr_bytes: Option<Vec<u8>>,
         bunny_bytes: Option<Vec<u8>>,
+        rtscene_bytes: Option<Vec<u8>>,
+        env_override: Option<String>,
     ) -> Result<(), JsValue> {
-        let (scene, _cam, _label) = build_scene(
+        let built = build_scene(
             scene_id,
             aspect,
             AccelMode::Bvh4,
             hdr_bytes.as_deref(),
             bunny_bytes.as_deref(),
+            rtscene_bytes.as_deref(),
+            env_override.as_deref(),
         )
         .map_err(|e| JsValue::from_str(&e))?;
-        self.scene = Some(scene);
+        self.scene = Some(built.scene);
         Ok(())
     }
 

@@ -1,0 +1,23 @@
+{
+  "sky": true,
+  "env": "../assets/kloofendal_48d_partly_cloudy_puresky_1k.hdr",
+  "env_intensity": 1.1,
+  "exposure_ev": -0.35,
+  "camera": {
+    "from": [1.8, 2.1, 6.2],
+    "at": [-0.8, 1.1, -1.5],
+    "vfov": 46.0,
+    "aperture": 0.0
+  },
+  "sun": {
+    "dir": [0.75, 0.52, 0.40],
+    "color": [8500.0, 7600.0, 6200.0],
+    "distance": 10000.0,
+    "radius_deg": 1.1
+  },
+  "meshes": [
+    {
+      "obj": "../assets/breakfast_room/breakfast_room.obj"
+    }
+  ]
+}

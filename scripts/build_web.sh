@@ -76,6 +76,11 @@ echo "[assets] converting bunny.obj -> bunny.rtmesh"
 python3 "${ROOT_DIR}/scripts/obj_to_rtmesh.py" "${BUNNY_OBJ}" "${ASSETS_OUT}/bunny.rtmesh"
 cp "${ROOT_DIR}/assets/venice_sunset_1k.hdr" "${ASSETS_OUT}/venice_sunset_1k.hdr"
 
+echo "[scenes] building .rtscene web bundles"
+python3 "${ROOT_DIR}/scripts/build_web_scenes.py" \
+  --out-dir "${DIST_DIR}/scenes" \
+  --assets-out "${ASSETS_OUT}"
+
 echo ""
 echo "=== Web build size report (web/dist/) ==="
 python3 - "${DIST_DIR}" <<'PY'

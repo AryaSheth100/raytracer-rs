@@ -18,9 +18,11 @@ pub struct ObjTriangle {
     pub uv1: [f64; 2],
     pub uv2: [f64; 2],
     pub material: Material,
-    /// Index into `ObjSceneData::textures`, if `map_Kd` or `map_d` is bound.
+    /// Index into `ObjMesh::material_names` for the `usemtl` name, if any.
+    pub mat_id: Option<usize>,
+    /// Index into `ObjMesh::textures`, if `map_Kd` or `map_d` is bound.
     pub tex_id: Option<usize>,
-    /// Whether this triangle uses an opacity cutout mask (`map_d`).
+    /// Whether this triangle uses an opacity cutout mask (`map_d` or alpha texture).
     pub has_alpha: bool,
 }
 
@@ -28,6 +30,7 @@ pub struct ObjMesh {
     pub triangles: Vec<ObjTriangle>,
     pub textures: Vec<Texture>,
     pub texture_paths: Vec<String>,
+    pub material_names: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -35,6 +38,7 @@ struct MtlEntry {
     kd: Color,
     ks: Color,
     ke: Color,
+    tf: Color,
     ns: f64,
     ni: f64,
     d: f64,
@@ -49,6 +53,7 @@ impl Default for MtlEntry {
             kd: Color::new(0.7, 0.7, 0.7),
             ks: Color::default(),
             ke: Color::default(),
+            tf: Color::new(1.0, 1.0, 1.0),
             ns: 10.0,
             ni: 1.5,
             d: 1.0,
@@ -75,8 +80,20 @@ fn mtl_to_material(m: &MtlEntry) -> (Material, Option<String>, Option<String>) {
     if m.ke.x > 0.0 || m.ke.y > 0.0 || m.ke.z > 0.0 {
         return (Material::Emissive { color: m.ke }, None, None);
     }
-    if m.d < 0.99 || matches!(m.illum, 4 | 6 | 7 | 9) {
-        let ior = if m.ni > 0.0 { m.ni } else { 1.5 };
+    // Blender's OBJ exporter often writes `illum 4` with `Ni 1.0, Tf 1 1 1, d 1.0` on
+    // opaque surfaces. Treat `illum 4/6/7/9` as dielectric only when actual transmission
+    // or refraction is present (`d < 0.99`, `Ni > 1.001`, or dark `Kd` with `Tf < 1`).
+    let tf_transmissive = (m.tf.x < 0.99 || m.tf.y < 0.99 || m.tf.z < 0.99)
+        && luma(m.kd) < 0.05
+        && m.map_kd.is_none();
+    let is_dielectric = m.d < 0.99
+        || (matches!(m.illum, 4 | 6 | 7 | 9) && (m.ni > 1.001 || tf_transmissive));
+    if is_dielectric {
+        let ior = if m.ni > 1.001 || (m.ni > 0.0 && !tf_transmissive) {
+            m.ni
+        } else {
+            1.5
+        };
         let roughness = if matches!(m.illum, 4 | 6) {
             0.0
         } else {
@@ -85,7 +102,10 @@ fn mtl_to_material(m: &MtlEntry) -> (Material, Option<String>, Option<String>) {
         return (Material::Dielectric { ior, roughness }, None, None);
     }
     let ks_max = m.ks.x.max(m.ks.y).max(m.ks.z);
-    if matches!(m.illum, 3 | 5) || (ks_max > 0.5 && luma(m.kd) < 0.1 && m.map_kd.is_none()) {
+    if m.map_kd.is_none()
+        && (matches!(m.illum, 3 | 5)
+            || (ks_max >= 0.4 && luma(m.kd) < 0.25 && ks_max > luma(m.kd) * 2.0))
+    {
         let albedo = if luma(m.ks) > 0.0 { m.ks } else { m.kd };
         return (
             Material::Metal {
@@ -195,6 +215,7 @@ fn parse_mtl_str(
             "Kd" => cur.kd = parse_rgb_tokens(&mut parts)?,
             "Ks" => cur.ks = parse_rgb_tokens(&mut parts)?,
             "Ke" => cur.ke = parse_rgb_tokens(&mut parts)?,
+            "Tf" => cur.tf = parse_rgb_tokens(&mut parts)?,
             "Ns" => {
                 if let Some(v) = parts.next() {
                     cur.ns = v.parse().map_err(|e| format!("invalid Ns: {e}"))?;
@@ -421,6 +442,7 @@ fn parse_rtmesh_bytes(bytes: &[u8]) -> Result<ObjMesh, String> {
             uv1: [0.0, 0.0],
             uv2: [0.0, 0.0],
             material: default_mat,
+            mat_id: None,
             tex_id: None,
             has_alpha: false,
         });
@@ -430,6 +452,7 @@ fn parse_rtmesh_bytes(bytes: &[u8]) -> Result<ObjMesh, String> {
         triangles,
         textures: Vec::new(),
         texture_paths: Vec::new(),
+        material_names: Vec::new(),
     })
 }
 
@@ -447,6 +470,8 @@ fn parse_obj_bytes(
     let mut triangles: Vec<ObjTriangle> = Vec::new();
 
     let mut materials: HashMap<String, ParsedMtl> = HashMap::new();
+    let mut material_names: Vec<String> = Vec::new();
+    let mut mat_name_ids: HashMap<String, usize> = HashMap::new();
     let mut textures: Vec<Texture> = Vec::new();
     let mut texture_paths: Vec<String> = Vec::new();
     let mut tex_cache: HashMap<(Option<PathBuf>, Option<PathBuf>), (usize, bool)> = HashMap::new();
@@ -455,6 +480,7 @@ fn parse_obj_bytes(
         albedo: Color::new(0.7, 0.7, 0.7),
     };
     let mut active_mat = default_mat;
+    let mut active_mat_id: Option<usize> = None;
     let mut active_tex: Option<usize> = None;
     let mut active_has_alpha = false;
     let mut face_buf: Vec<FaceVert> = Vec::with_capacity(8);
@@ -564,6 +590,7 @@ fn parse_obj_bytes(
                         uv1,
                         uv2,
                         material: active_mat,
+                        mat_id: active_mat_id,
                         tex_id: active_tex,
                         has_alpha: active_has_alpha,
                     });
@@ -581,6 +608,15 @@ fn parse_obj_bytes(
             }
             "usemtl" => {
                 let name = line["usemtl".len()..].trim();
+                let mid = if let Some(&id) = mat_name_ids.get(name) {
+                    id
+                } else {
+                    let id = material_names.len();
+                    material_names.push(name.to_string());
+                    mat_name_ids.insert(name.to_string(), id);
+                    id
+                };
+                active_mat_id = Some(mid);
                 if let Some(pm) = materials.get(name) {
                     active_mat = pm.material;
                     let kd_bytes = match pm.map_kd.as_ref() {
@@ -612,7 +648,9 @@ fn parse_obj_bytes(
                                 }
                                 (Some((kd_p, kd_b)), None) => {
                                     let t = Texture::parse(&kd_b, &kd_p)?;
-                                    (t, kd_p.to_string_lossy().into_owned(), false)
+                                    let has_embedded_alpha =
+                                        t.rgba_srgb.as_chunks::<4>().0.iter().any(|px| px[3] < 255);
+                                    (t, kd_p.to_string_lossy().into_owned(), has_embedded_alpha)
                                 }
                                 (None, Some((d_p, d_b))) => {
                                     let mask = Texture::parse(&d_b, &d_p)?;
@@ -647,6 +685,7 @@ fn parse_obj_bytes(
         triangles,
         textures,
         texture_paths,
+        material_names,
     })
 }
 
@@ -851,5 +890,42 @@ mod tests {
 
         // Corrupt length is rejected cleanly
         assert!(parse_rtmesh_bytes(&buf[..buf.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn mtl_handles_blender_illum4_opaque_vs_transmissive_tf() {
+        let mtl = "\
+            newmtl blender_opaque\n\
+            illum 4\n\
+            Kd 0.8 0.8 0.8\n\
+            Ni 1.00\n\
+            Tf 1.0 1.0 1.0\n\
+            newmtl blender_chrome\n\
+            illum 4\n\
+            Kd 0.0 0.0 0.0\n\
+            Ks 0.8 0.8 0.8\n\
+            Ns 100.0\n\
+            Ni 1.00\n\
+            Tf 1.0 1.0 1.0\n\
+            newmtl real_glass\n\
+            illum 4\n\
+            Kd 0.0 0.0 0.0\n\
+            Ks 0.1 0.1 0.1\n\
+            Ni 1.00\n\
+            Tf 0.4 0.4 0.4\n";
+        let mut mats = HashMap::new();
+        parse_mtl_str(mtl, Path::new("."), &mut mats).unwrap();
+        assert!(matches!(
+            mats["blender_opaque"].material,
+            Material::Lambertian { .. }
+        ));
+        assert!(matches!(
+            mats["blender_chrome"].material,
+            Material::Metal { .. }
+        ));
+        assert!(matches!(
+            mats["real_glass"].material,
+            Material::Dielectric { ior, .. } if (ior - 1.5).abs() < 1e-6
+        ));
     }
 }

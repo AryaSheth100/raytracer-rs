@@ -20,7 +20,10 @@ const els = {
   adapterInfo: document.getElementById("adapter-info"),
   loadingOverlay: document.getElementById("loading-overlay"),
   loadingText: document.getElementById("loading-text"),
+  progressWrap: document.getElementById("progress-wrap"),
+  progressBar: document.getElementById("progress-bar"),
   sceneSelect: document.getElementById("scene-select"),
+  envSelect: document.getElementById("env-select"),
   integratorSelect: document.getElementById("integrator-select"),
   denoiseToggle: document.getElementById("denoise-toggle"),
   exposureSlider: document.getElementById("exposure-slider"),
@@ -125,36 +128,144 @@ function showGpuLostOverlay(message) {
   els.loadingText.replaceWith(box);
 }
 
-async function fetchAssetBytes(url) {
+const BUILTIN_NO_BUNDLE = new Set(["demo", "cornell", "cornell-mesh", "materials", "bunny"]);
+const FALLBACK_DEFAULT_ENV = {
+  materials: "venice_sunset_1k.hdr",
+  bunny: "venice_sunset_1k.hdr",
+  breakfast_room: "kloofendal_48d_partly_cloudy_puresky_1k.hdr",
+  fireplace_room: "venice_sunset_1k.hdr",
+  living_room: "kloofendal_48d_partly_cloudy_puresky_1k.hdr",
+  lost_empire: "kloofendal_48d_partly_cloudy_puresky_1k.hdr",
+  sportsCar: "studio_small_09_1k.hdr",
+  mori_knob: "studio_small_09_1k.hdr",
+  dragon: "venice_sunset_1k.hdr",
+};
+const manifestMap = new Map();
+
+function formatTris(tris) {
+  if (tris >= 1_000_000) return `${(tris / 1_000_000).toFixed(2)}M tris`;
+  if (tris >= 1000) return `${Math.round(tris / 1000)}k tris`;
+  return `${tris} tris`;
+}
+
+function formatBytesMb(bytes) {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function loadManifest() {
+  try {
+    const resp = await fetch("./scenes/manifest.json");
+    if (!resp.ok) return;
+    const list = await resp.json();
+    for (const item of list) {
+      manifestMap.set(item.id, item);
+      const opt = els.sceneSelect.querySelector(`option[value="${item.id}"]`);
+      if (opt) {
+        opt.textContent = `${item.title} — ${formatTris(item.tris)}, ${formatBytesMb(item.bundle_bytes)}`;
+      }
+    }
+  } catch (err) {
+    console.warn("Could not load scene manifest:", err);
+  }
+}
+
+async function fetchAssetBytes(url, label = "Downloading", expectedBytes = 0) {
   if (assetCache.has(url)) {
     return assetCache.get(url);
   }
+  setLoading(true, `${label}…`, 0);
   const resp = await fetch(url);
   if (!resp.ok) {
     throw new Error(`Failed to fetch ${url}: HTTP ${resp.status}`);
   }
-  const buf = new Uint8Array(await resp.arrayBuffer());
+  const headerLen = Number(resp.headers.get("content-length") || 0);
+  const total = headerLen > 0 ? headerLen : expectedBytes;
+
+  let buf;
+  if (resp.body && typeof resp.body.getReader === "function") {
+    const reader = resp.body.getReader();
+    const chunks = [];
+    let received = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      received += value.byteLength;
+      if (total > 0) {
+        const pct = Math.min(100, Math.round((received / total) * 100));
+        setLoading(
+          true,
+          `${label}… ${formatBytesMb(received)} / ${formatBytesMb(total)} (${pct}%)`,
+          pct
+        );
+      } else {
+        setLoading(true, `${label}… ${formatBytesMb(received)}`, null);
+      }
+    }
+    buf = new Uint8Array(received);
+    let offset = 0;
+    for (const c of chunks) {
+      buf.set(c, offset);
+      offset += c.byteLength;
+    }
+  } else {
+    buf = new Uint8Array(await resp.arrayBuffer());
+  }
   assetCache.set(url, buf);
   return buf;
 }
 
-async function loadSceneAssets(sceneId) {
+async function loadSceneAssets(sceneId, envChoice = "default") {
   let hdrBytes = undefined;
   let bunnyBytes = undefined;
-  if (sceneId === "materials" || sceneId === "bunny") {
-    setLoading(true, "Fetching HDR environment map…");
-    hdrBytes = await fetchAssetBytes("./assets/venice_sunset_1k.hdr");
+  let rtsceneBytes = undefined;
+  let envOverride = "default";
+
+  if (!BUILTIN_NO_BUNDLE.has(sceneId)) {
+    const meta = manifestMap.get(sceneId);
+    const label = meta ? `Downloading ${meta.title}` : `Downloading ${sceneId}`;
+    rtsceneBytes = await fetchAssetBytes(
+      `./scenes/${sceneId}.rtscene`,
+      label,
+      meta?.bundle_bytes || 0
+    );
   }
   if (sceneId === "bunny") {
-    setLoading(true, "Fetching Stanford Bunny mesh…");
-    bunnyBytes = await fetchAssetBytes("./assets/bunny.rtmesh");
+    bunnyBytes = await fetchAssetBytes(
+      "./assets/bunny.rtmesh",
+      "Downloading Stanford Bunny mesh",
+      3_400_000
+    );
   }
-  return { hdrBytes, bunnyBytes };
+
+  if (envChoice === "sky") {
+    envOverride = "sky";
+  } else if (envChoice && envChoice !== "default") {
+    envOverride = "hdr";
+    hdrBytes = await fetchAssetBytes(`./assets/${envChoice}`, `Downloading ${envChoice}`, 1_600_000);
+  } else {
+    const defaultHdr = manifestMap.get(sceneId)?.default_env ?? FALLBACK_DEFAULT_ENV[sceneId] ?? null;
+    if (defaultHdr) {
+      hdrBytes = await fetchAssetBytes(
+        `./assets/${defaultHdr}`,
+        `Downloading ${defaultHdr}`,
+        1_600_000
+      );
+    }
+  }
+  return { hdrBytes, bunnyBytes, rtsceneBytes, envOverride };
 }
 
-function setLoading(show, text = "Loading…") {
+function setLoading(show, text = "Loading…", progressPct = null) {
   els.loadingText.textContent = text;
   els.loadingOverlay.classList.toggle("hidden", !show);
+  if (els.progressWrap && els.progressBar) {
+    const showBar = show && typeof progressPct === "number" && !Number.isNaN(progressPct);
+    els.progressWrap.classList.toggle("hidden", !showBar);
+    if (showBar) {
+      els.progressBar.style.width = `${Math.max(0, Math.min(100, progressPct))}%`;
+    }
+  }
 }
 
 // --- Resolution ---------------------------------------------------------------------
@@ -242,8 +353,12 @@ async function main() {
     ? params.get("scene")
     : "demo";
   els.sceneSelect.value = initialScene;
+  const initialEnv = els.envSelect.querySelector(`option[value="${params.get("env")}"]`)
+    ? params.get("env")
+    : "default";
+  els.envSelect.value = initialEnv;
 
-  await init(WASM_URL);
+  await Promise.all([init(WASM_URL), loadManifest()]);
   init_panic_hook();
   const traversalName = params.get("traversal") in TRAVERSAL_MODES ? params.get("traversal") : "threaded";
   set_gpu_traversal(TRAVERSAL_MODES[traversalName]);
@@ -280,13 +395,14 @@ async function main() {
   let sceneSwitching = false;
   let pendingPngSave = false;
   let activeSceneId = initialScene;
+  let activeEnvChoice = initialEnv;
   let fallbackReason = forceCpu
     ? "forced via ?backend=cpu"
     : gpuPaused
       ? "WebGPU paused after a GPU reset on this device"
       : "WebGPU unavailable";
 
-  const initialAssets = await loadSceneAssets(initialScene);
+  const initialAssets = await loadSceneAssets(initialScene, initialEnv);
 
   let gpuAdapterLabel = "";
   if (!forceCpu && !gpuPaused && navigator.gpu) {
@@ -311,7 +427,9 @@ async function main() {
           w,
           h,
           initialAssets.hdrBytes,
-          initialAssets.bunnyBytes
+          initialAssets.bunnyBytes,
+          initialAssets.rtsceneBytes,
+          initialAssets.envOverride
         );
         backendMode = "webgpu";
         if (safeMode) gpuViewer.set_max_spp_per_frame(1);
@@ -364,7 +482,9 @@ async function main() {
       w,
       h,
       initialAssets.hdrBytes,
-      initialAssets.bunnyBytes
+      initialAssets.bunnyBytes,
+      initialAssets.rtsceneBytes,
+      initialAssets.envOverride
     );
 
     workers = await Promise.all(
@@ -405,9 +525,11 @@ async function main() {
             worker.addEventListener("message", onMsg);
             const hdrCopy = assets.hdrBytes ? assets.hdrBytes.slice().buffer : null;
             const bunnyCopy = assets.bunnyBytes ? assets.bunnyBytes.slice().buffer : null;
+            const rtsceneCopy = assets.rtsceneBytes ? assets.rtsceneBytes.slice().buffer : null;
             const transfers = [];
             if (hdrCopy) transfers.push(hdrCopy);
             if (bunnyCopy) transfers.push(bunnyCopy);
+            if (rtsceneCopy) transfers.push(rtsceneCopy);
             worker.postMessage(
               {
                 type: "set_scene",
@@ -416,6 +538,8 @@ async function main() {
                 aspect,
                 hdrBytes: hdrCopy,
                 bunnyBytes: bunnyCopy,
+                rtsceneBytes: rtsceneCopy,
+                envOverride: assets.envOverride,
               },
               transfers
             );
@@ -683,23 +807,38 @@ async function main() {
     }
   });
 
-  els.sceneSelect.addEventListener("change", async () => {
-    const nextScene = els.sceneSelect.value;
+  async function switchSceneOrEnv(nextScene, nextEnv, keepExposure) {
     sceneSwitching = true;
     try {
-      const assets = await loadSceneAssets(nextScene);
-      setLoading(true, `Building ${nextScene} BVH…`);
+      const assets = await loadSceneAssets(nextScene, nextEnv);
+      setLoading(true, `Decoding & building ${nextScene} BVH…`, null);
       if (backendMode === "webgpu") {
-        gpuViewer.switch_scene(nextScene, assets.hdrBytes, assets.bunnyBytes);
+        gpuViewer.switch_scene(
+          nextScene,
+          assets.hdrBytes,
+          assets.bunnyBytes,
+          assets.rtsceneBytes,
+          assets.envOverride,
+          keepExposure
+        );
       } else {
-        cpuCoord.switch_scene(nextScene, assets.hdrBytes, assets.bunnyBytes);
+        cpuCoord.switch_scene(
+          nextScene,
+          assets.hdrBytes,
+          assets.bunnyBytes,
+          assets.rtsceneBytes,
+          assets.envOverride,
+          keepExposure
+        );
         await main._cpuHooks.broadcastSceneToWorkers(nextScene, assets);
       }
       activeSceneId = nextScene;
+      activeEnvChoice = nextEnv;
     } catch (err) {
       console.error("Failed to switch scene:", err);
       alert(`Failed to load scene ${nextScene}: ${err}`);
       els.sceneSelect.value = activeSceneId;
+      els.envSelect.value = activeEnvChoice;
     } finally {
       sceneSwitching = false;
       setLoading(false);
@@ -707,6 +846,14 @@ async function main() {
         main._cpuHooks.dispatchCpuPass();
       }
     }
+  }
+
+  els.sceneSelect.addEventListener("change", () => {
+    switchSceneOrEnv(els.sceneSelect.value, els.envSelect.value, false);
+  });
+
+  els.envSelect.addEventListener("change", () => {
+    switchSceneOrEnv(activeSceneId, els.envSelect.value, true);
   });
 
   let lastTs = performance.now();

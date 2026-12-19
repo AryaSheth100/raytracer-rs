@@ -56,20 +56,12 @@ pub fn luminance(c: Color) -> f64 {
 
 #[inline]
 fn demod_channel(c: f64, a: f64) -> f64 {
-    if a > ALBEDO_EPS {
-        c / a
-    } else {
-        c
-    }
+    c / a.max(ALBEDO_EPS)
 }
 
 #[inline]
 fn remod_channel(c: f64, a: f64) -> f64 {
-    if a > ALBEDO_EPS {
-        c * a
-    } else {
-        c
-    }
+    c * a.max(ALBEDO_EPS)
 }
 
 #[inline]
@@ -623,6 +615,30 @@ mod tests {
                 (p.x - 0.5).abs() < 0.05,
                 "noise was not smoothed toward 0.5 at pixel {i}: {:?}",
                 p
+            );
+        }
+    }
+
+    #[test]
+    fn atrous_saturated_dark_channel_does_not_bleed_purple() {
+        let (w, h) = (16, 16);
+        let mut aovs = flat_aovs(
+            w,
+            h,
+            Color::new(0.4, 0.1, 0.0004),
+            Color::new(0.4, 0.1, 0.0004),
+            Vec3::new(0.0, 1.0, 0.0),
+            3.0,
+            0.05,
+        );
+        // Neighboring pixel with slightly higher blue albedo (> ALBEDO_EPS)
+        aovs.albedo[8 * w + 8] = Color::new(0.4, 0.1, 0.002);
+        aovs.color[8 * w + 8] = Color::new(0.4, 0.1, 0.002);
+        let out = denoise_cpu(&aovs, &DenoiseConfig::default(), 2);
+        for (i, &p) in out.iter().enumerate() {
+            assert!(
+                p.z < 0.01,
+                "blue channel spiked on saturated surface at pixel {i}: {p:?}"
             );
         }
     }

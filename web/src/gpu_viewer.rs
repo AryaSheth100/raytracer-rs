@@ -29,6 +29,7 @@ pub struct WebGpuViewer {
 
 #[wasm_bindgen]
 impl WebGpuViewer {
+    #[allow(clippy::too_many_arguments)]
     pub async fn create(
         canvas: web_sys::HtmlCanvasElement,
         scene_id: &str,
@@ -36,6 +37,8 @@ impl WebGpuViewer {
         height: u32,
         hdr_bytes: Option<Vec<u8>>,
         bunny_bytes: Option<Vec<u8>>,
+        rtscene_bytes: Option<Vec<u8>>,
+        env_override: Option<String>,
     ) -> Result<WebGpuViewer, JsValue> {
         let w = width.max(1);
         let h = height.max(1);
@@ -156,17 +159,20 @@ impl WebGpuViewer {
         surface.configure(&device, &surface_config);
 
         let aspect = w as f64 / h as f64;
-        let (scene, cam, label) = build_scene(
+        let built = build_scene(
             scene_id,
             aspect,
             AccelMode::Bvh2,
             hdr_bytes.as_deref(),
             bunny_bytes.as_deref(),
+            rtscene_bytes.as_deref(),
+            env_override.as_deref(),
         )
         .map_err(|e| JsValue::from_str(&e))?;
 
         let config = ViewerConfig {
-            scene_name: label,
+            scene_name: built.label,
+            exposure_ev: built.default_exposure_ev,
             max_spp_per_frame: WEB_MAX_SPP_PER_FRAME,
             ..Default::default()
         };
@@ -176,8 +182,8 @@ impl WebGpuViewer {
             queue.clone(),
             adapter_name.clone(),
             format,
-            &scene,
-            &cam,
+            &built.scene,
+            &built.camera,
             w,
             h,
             config,
@@ -253,22 +259,33 @@ impl WebGpuViewer {
         scene_id: &str,
         hdr_bytes: Option<Vec<u8>>,
         bunny_bytes: Option<Vec<u8>>,
+        rtscene_bytes: Option<Vec<u8>>,
+        env_override: Option<String>,
+        keep_exposure: Option<bool>,
     ) -> Result<(), JsValue> {
         let aspect = self.width as f64 / self.height as f64;
-        let (scene, cam, label) = build_scene(
+        let built = build_scene(
             scene_id,
             aspect,
             AccelMode::Bvh2,
             hdr_bytes.as_deref(),
             bunny_bytes.as_deref(),
+            rtscene_bytes.as_deref(),
+            env_override.as_deref(),
         )
         .map_err(|e| JsValue::from_str(&e))?;
 
+        let exposure_ev = if keep_exposure.unwrap_or(false) {
+            self.app.exposure_ev()
+        } else {
+            built.default_exposure_ev
+        };
+
         let config = ViewerConfig {
-            scene_name: label,
+            scene_name: built.label,
             integrator: self.app.integrator(),
             denoiser: self.app.denoiser_enabled(),
-            exposure_ev: self.app.exposure_ev(),
+            exposure_ev,
             max_spp_per_frame: self.max_spp_per_frame,
             ..Default::default()
         };
@@ -278,8 +295,8 @@ impl WebGpuViewer {
             self.queue.clone(),
             self.adapter_name.clone(),
             self.surface_config.format,
-            &scene,
-            &cam,
+            &built.scene,
+            &built.camera,
             self.width,
             self.height,
             config,

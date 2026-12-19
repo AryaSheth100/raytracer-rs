@@ -31,6 +31,9 @@
         <div id="loading-overlay" class="loading-overlay hidden">
           <div class="spinner"></div>
           <span id="loading-text">Loading scene…</span>
+          <div id="progress-wrap" class="progress-wrap hidden">
+            <div id="progress-bar" class="progress-bar"></div>
+          </div>
         </div>
         <div class="hud-stats">
           <div class="stat-pill"><span class="stat-label">SPP</span><strong id="stat-spp">0</strong></div>
@@ -45,11 +48,30 @@
         <div class="control-group">
           <label for="scene-select">Scene</label>
           <select id="scene-select">
-            <option value="demo">Demo Spheres</option>
-            <option value="cornell">Cornell Box (Spheres)</option>
-            <option value="cornell-mesh">Cornell Box (Mesh)</option>
-            <option value="materials">GGX Materials (HDRI)</option>
-            <option value="bunny">Stanford Bunny (Glass + HDRI)</option>
+            <option value="demo">Demo Spheres (built-in)</option>
+            <option value="cornell">Cornell Box (Spheres, built-in)</option>
+            <option value="cornell-mesh">Cornell Box (Mesh, built-in)</option>
+            <option value="materials">GGX Materials (HDRI, 1.4 MB)</option>
+            <option value="bunny">Stanford Bunny — 144k tris, 4.7 MB</option>
+            <option value="breakfast_room">Breakfast Room — 270k tris, 5.4 MB</option>
+            <option value="fireplace_room">Fireplace Room — 143k tris, 5.4 MB</option>
+            <option value="living_room">Living Room — 581k tris, 13.2 MB</option>
+            <option value="lost_empire">Lost Empire — 243k tris, 1.7 MB</option>
+            <option value="sportsCar">Sports Car — 300k tris, 2.8 MB</option>
+            <option value="mori_knob">Mori Knob Trio — 25k tris, 0.2 MB</option>
+            <option value="dragon">Stanford Dragon — 252k tris, 3.7 MB</option>
+          </select>
+        </div>
+
+        <div class="control-group">
+          <label for="env-select">Environment</label>
+          <select id="env-select">
+            <option value="default" selected>Scene Default</option>
+            <option value="venice_sunset_1k.hdr">Venice Sunset (1.4 MB)</option>
+            <option value="studio_small_09_1k.hdr">Studio Small 09 (1.5 MB)</option>
+            <option value="autumn_forest_04_1k.hdr">Autumn Forest 04 (1.9 MB)</option>
+            <option value="kloofendal_48d_partly_cloudy_puresky_1k.hdr">Kloofendal Pure Sky (1.4 MB)</option>
+            <option value="sky">Procedural Sky (Analytic)</option>
           </select>
         </div>
 
@@ -119,6 +141,20 @@
             <li><span>P / R</span><strong>Save PNG / Reset</strong></li>
           </ul>
         </div>
+
+        <details class="credits-details" id="credits-details">
+          <summary>Scene Credits &amp; Licenses</summary>
+          <div id="credits-list" class="credits-list">
+            <p><strong>Breakfast Room</strong> — Wig42, Morgan McGuire &amp; Benedikt Bitterli (CC BY 3.0, <a href="https://casual-effects.com/data/" target="_blank" rel="noopener noreferrer">McGuire Archive</a>)</p>
+            <p><strong>Fireplace Room</strong> — Wig42, Benedikt Bitterli, Nicholas Hull &amp; Morgan McGuire (CC BY 3.0, <a href="https://casual-effects.com/data/" target="_blank" rel="noopener noreferrer">McGuire Archive</a>)</p>
+            <p><strong>Living Room</strong> — Jay-Artist, Benedikt Bitterli, Nicholas Hull &amp; Morgan McGuire (CC BY 3.0, <a href="https://casual-effects.com/data/" target="_blank" rel="noopener noreferrer">McGuire Archive</a>)</p>
+            <p><strong>Lost Empire</strong> — Morgan McGuire (CC BY 3.0, <a href="https://casual-effects.com/data/" target="_blank" rel="noopener noreferrer">McGuire Archive</a>)</p>
+            <p><strong>Sports Car</strong> — Yasutoshi Mori &amp; Jamie Lesser (CC BY 4.0, <a href="https://casual-effects.com/data/" target="_blank" rel="noopener noreferrer">McGuire Archive</a>)</p>
+            <p><strong>Mori Knob Trio</strong> — Yasutoshi Mori, Kenny Jones &amp; Morgan McGuire (CC BY 3.0, <a href="https://casual-effects.com/data/" target="_blank" rel="noopener noreferrer">McGuire Archive</a>)</p>
+            <p><strong>Stanford Bunny &amp; Dragon</strong> — Stanford Computer Graphics Lab (<a href="https://graphics.stanford.edu/data/3Dscanrep/" target="_blank" rel="noopener noreferrer">Stanford Scan</a>)</p>
+            <p><strong>HDRI Environments</strong> — Venice Sunset, Studio Small 09, Autumn Forest 04, Kloofendal Pure Sky (<a href="https://polyhaven.com/hdris" target="_blank" rel="noopener noreferrer">Poly Haven, CC0</a>)</p>
+          </div>
+        </details>
       </aside>
     </main>
   </div>

@@ -1,0 +1,17 @@
+{
+  "sky": true,
+  "env": "../assets/kloofendal_48d_partly_cloudy_puresky_1k.hdr",
+  "env_intensity": 1.35,
+  "exposure_ev": 0.25,
+  "camera": {
+    "from": [2.2, 1.35, 6.0],
+    "at": [0.1, 0.85, 1.8],
+    "vfov": 48.0,
+    "aperture": 0.0
+  },
+  "meshes": [
+    {
+      "obj": "../assets/living_room/living_room.obj"
+    }
+  ]
+}

@@ -18,7 +18,9 @@ self.onmessage = async (event) => {
         msg.sceneId,
         msg.aspect,
         msg.hdrBytes ? new Uint8Array(msg.hdrBytes) : undefined,
-        msg.bunnyBytes ? new Uint8Array(msg.bunnyBytes) : undefined
+        msg.bunnyBytes ? new Uint8Array(msg.bunnyBytes) : undefined,
+        msg.rtsceneBytes ? new Uint8Array(msg.rtsceneBytes) : undefined,
+        msg.envOverride ?? undefined
       );
       self.postMessage({ type: "scene_ready", requestId: msg.requestId });
       return;

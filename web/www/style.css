@@ -372,3 +372,59 @@ body {
   color: #8b949e;
   word-break: break-word;
 }
+
+.progress-wrap {
+  width: min(300px, 75%);
+  height: 7px;
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.progress-wrap.hidden {
+  display: none;
+}
+
+.progress-bar {
+  height: 100%;
+  width: 0%;
+  background: var(--accent);
+  transition: width 0.08s linear;
+}
+
+.credits-details {
+  border-top: 1px solid var(--panel-border);
+  padding-top: 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.credits-details summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text);
+  user-select: none;
+}
+
+.credits-list {
+  margin-top: 6px;
+  max-height: 165px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  line-height: 1.35;
+}
+
+.credits-list p {
+  margin: 0;
+}
+
+.credits-list a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.credits-list a:hover {
+  text-decoration: underline;
+}

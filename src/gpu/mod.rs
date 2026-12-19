@@ -3014,4 +3014,70 @@ mod tests {
         );
         assert_cpu_gpu_match("alpha-cutout-mesh", &scene, &cam, (128, 72), 256, 12, 0.02);
     }
+
+    #[test]
+    fn web_rtscene_bundles_fit_default_webgpu_limits() {
+        let dir = std::path::Path::new("web/dist/scenes");
+        if !dir.is_dir() {
+            return;
+        }
+        let default_max_binding: u64 = 128 * 1024 * 1024;
+        let default_max_tex_dim: u32 = 8192;
+        let mut checked = 0usize;
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "rtscene"))
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let bytes = std::fs::read(&path).unwrap();
+            let loaded = crate::rtscene::load_rtscene_from_bytes(
+                &bytes,
+                16.0 / 9.0,
+                AccelMode::Bvh2,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("failed to load {}: {e}", path.display()));
+            let flat = flatten_scene_bvh(&loaded.scene);
+            let threaded = build_threaded(&flat.nodes, flat.root);
+            let nodes_bytes =
+                (flat.nodes.len() + pack_threaded(&threaded).len()) as u64 * 64;
+            let bvh_idx_bytes = flat.bvh_indices.len() as u64 * 4;
+            let spheres_bytes = flat.spheres.len() as u64 * 48;
+            let tri_geoms_bytes = flat.tri_geoms.len() as u64 * 36;
+            let tri_attribs_bytes = flat.tri_attribs.len() as u64 * 64;
+            let atlas = pack_texture_atlas(&loaded.scene.textures, default_max_tex_dim)
+                .unwrap_or_else(|e| panic!("{} atlas exceeded 8192: {e}", path.display()));
+            let max_buf = [
+                ("bvh_nodes", nodes_bytes),
+                ("bvh_indices", bvh_idx_bytes),
+                ("spheres", spheres_bytes),
+                ("tri_geoms", tri_geoms_bytes),
+                ("tri_attribs", tri_attribs_bytes),
+            ]
+            .into_iter()
+            .max_by_key(|&(_, sz)| sz)
+            .unwrap();
+            eprintln!(
+                "[gpu-limits] {:28} tris={:7} largest={} ({:.2} MiB) atlas={}x{}",
+                path.file_name().unwrap().to_string_lossy(),
+                loaded.scene.tri_geoms.len(),
+                max_buf.0,
+                max_buf.1 as f64 / (1024.0 * 1024.0),
+                atlas.width,
+                atlas.height
+            );
+            assert!(
+                max_buf.1 <= default_max_binding,
+                "{}: buffer {} ({} B) exceeds default 128 MiB WebGPU limit",
+                path.display(),
+                max_buf.0,
+                max_buf.1
+            );
+            checked += 1;
+        }
+        assert!(checked >= 6, "expected >= 6 .rtscene bundles in web/dist/scenes");
+    }
 }

@@ -412,7 +412,7 @@ fn read_dynamic_tables(br: &mut BitReader<'_>) -> Result<(HuffTable, HuffTable),
     Ok((lit, dist))
 }
 
-fn inflate_zlib(zlib: &[u8]) -> Result<Vec<u8>, String> {
+pub fn inflate_zlib(zlib: &[u8]) -> Result<Vec<u8>, String> {
     if zlib.len() < 6 {
         return Err("zlib stream too short".into());
     }

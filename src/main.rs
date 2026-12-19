@@ -368,23 +368,58 @@ fn load_configured_scene(
     env_intensity_override: f64,
     no_dof: bool,
     integrator: Integrator,
-) -> (Scene, Camera, Option<String>, String) {
-    let (mut scene, mut cam, scene_env_path, scene_env_intensity, scene_label) =
+) -> (Scene, Camera, Option<String>, String, Option<f64>) {
+    let (mut scene, mut cam, scene_env_path, scene_env_intensity, scene_label, scene_exposure) =
         if let Some(sf_path) = scene_file {
-            let loaded = load_scene_file(Path::new(sf_path), aspect, scene_accel)
-                .unwrap_or_else(|e| panic!("failed to load scene file {sf_path}: {e}"));
             let label = Path::new(sf_path)
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("scene")
                 .to_string();
-            (
-                loaded.scene,
-                loaded.camera,
-                loaded.env_path,
-                loaded.env_intensity,
-                label,
-            )
+            if sf_path.ends_with(".rtscene") {
+                let bytes = std::fs::read(sf_path)
+                    .unwrap_or_else(|e| panic!("failed to read rtscene {sf_path}: {e}"));
+                let loaded = raytracer_rs::rtscene::load_rtscene_from_bytes(
+                    &bytes,
+                    aspect,
+                    scene_accel,
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("failed to parse rtscene {sf_path}: {e}"));
+                let env_p = loaded.default_env.map(|name| {
+                    let cand1 = Path::new("assets").join(&name);
+                    if cand1.exists() {
+                        cand1.to_string_lossy().into_owned()
+                    } else {
+                        Path::new(sf_path)
+                            .parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .join("../assets")
+                            .join(&name)
+                            .to_string_lossy()
+                            .into_owned()
+                    }
+                });
+                (
+                    loaded.scene,
+                    loaded.camera,
+                    env_p,
+                    loaded.env_intensity,
+                    label,
+                    Some(loaded.exposure_ev),
+                )
+            } else {
+                let loaded = load_scene_file(Path::new(sf_path), aspect, scene_accel)
+                    .unwrap_or_else(|e| panic!("failed to load scene file {sf_path}: {e}"));
+                (
+                    loaded.scene,
+                    loaded.camera,
+                    loaded.env_path,
+                    loaded.env_intensity,
+                    label,
+                    loaded.exposure_ev,
+                )
+            }
         } else {
             let (sc, cm) = match scene_name {
                 "demo" => (demo_scene(2026, scene_accel), demo_camera(aspect)),
@@ -398,7 +433,7 @@ fn load_configured_scene(
                     "unknown scene {other} (use demo, field, cornell, cornell-diffuse, cornell-mesh, materials, or diffuse-env)"
                 ),
             };
-            (sc, cm, None, 1.0, scene_name.to_string())
+            (sc, cm, None, 1.0, scene_name.to_string(), None)
         };
 
     let effective_env_path = env_override.map(str::to_string).or(scene_env_path);
@@ -425,7 +460,7 @@ fn load_configured_scene(
         .with_env(env_map, final_env_intensity)
         .with_integrator(integrator);
 
-    (scene, cam, effective_env_path, scene_label)
+    (scene, cam, effective_env_path, scene_label, scene_exposure)
 }
 
 fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
@@ -441,7 +476,7 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
     let mut env_intensity = 1.0f64;
     let mut no_dof = false;
     let mut denoise = false;
-    let mut exposure_ev = 0.0f32;
+    let mut exposure_ev: Option<f32> = None;
     #[cfg(feature = "gpu")]
     let mut tonemap = TonemapMode::Aces;
     #[cfg(not(feature = "gpu"))]
@@ -496,7 +531,7 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
                     other => panic!("unknown denoise mode {other} (use atrous/on or none/off)"),
                 };
             }
-            "--exposure" => exposure_ev = val.parse().expect("exposure must be a number"),
+            "--exposure" => exposure_ev = Some(val.parse().expect("exposure must be a number")),
             "--tonemap" => {
                 #[cfg(feature = "gpu")]
                 {
@@ -556,7 +591,7 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
 
     #[cfg(feature = "gpu")]
     {
-        let (scene, cam, _env_path, scene_label) = load_configured_scene(
+        let (scene, cam, _env_path, scene_label, scene_exposure) = load_configured_scene(
             &scene_name,
             scene_file.as_deref(),
             spheres,
@@ -571,7 +606,7 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
             scene_name: scene_label,
             integrator,
             denoiser: denoise,
-            exposure_ev,
+            exposure_ev: exposure_ev.unwrap_or_else(|| scene_exposure.unwrap_or(0.0) as f32),
             tonemap_mode: tonemap,
             max_depth: depth,
             fixed_spp,
@@ -641,7 +676,7 @@ fn main() -> std::io::Result<()> {
 
     let t_build = Instant::now();
     let aspect = w as f64 / h as f64;
-    let (scene, cam, effective_env_path, scene_label) = load_configured_scene(
+    let (scene, cam, effective_env_path, scene_label, _) = load_configured_scene(
         &args.scene,
         args.scene_file.as_deref(),
         args.spheres,

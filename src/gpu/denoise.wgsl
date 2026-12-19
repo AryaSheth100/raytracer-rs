@@ -32,11 +32,11 @@ fn luma(c: vec3<f32>) -> f32 {
 }
 
 fn demod_ch(c: f32, a: f32) -> f32 {
-    return select(c, c / a, a > ALBEDO_EPS);
+    return c / max(a, ALBEDO_EPS);
 }
 
 fn remod_ch(c: f32, a: f32) -> f32 {
-    return select(c, c * a, a > ALBEDO_EPS);
+    return c * max(a, ALBEDO_EPS);
 }
 
 fn demod_color(c: vec3<f32>, a: vec3<f32>) -> vec3<f32> {

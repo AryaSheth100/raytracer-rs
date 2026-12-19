@@ -34,6 +34,42 @@ A multithreaded **path tracer** in Rust with a **zero-dependency CPU core**, an 
 
 *4-spp noisy vs. À-trous denoised vs. 16,384-spp reference across `cornell`, `materials` (HDRI), and `demo`, with 2× zoomed crops on the right.*
 
+## Scenes
+
+Real-world scenes from [Morgan McGuire's Computer Graphics Archive](https://casual-effects.com/data/) and [Poly Haven](https://polyhaven.com/hdris) work both **natively** (`./scripts/fetch_assets.sh` + `--scene-file scenes/<name>.json`) and **in the browser** (lazy-loaded `.rtscene` bundles built by [`scripts/build_web_scenes.py`](scripts/build_web_scenes.py), with selectable HDRI environments).
+
+| | | |
+|:---:|:---:|:---:|
+| ![Breakfast Room](docs/scene_breakfast_room.jpg)<br/>**Breakfast Room** (`scenes/breakfast_room.json`) | ![Fireplace Room](docs/scene_fireplace_room.jpg)<br/>**Fireplace Room** (`scenes/fireplace_room.json`) | ![Living Room](docs/scene_living_room.jpg)<br/>**Living Room** (`scenes/living_room.json`) |
+| ![Lost Empire](docs/scene_lost_empire.jpg)<br/>**Lost Empire** (`scenes/lost_empire.json`) | ![Sports Car](docs/scene_sportsCar.jpg)<br/>**Sports Car** (`scenes/sportsCar.json`) | ![Mori Knob Trio](docs/scene_mori_knob.jpg)<br/>**Mori Knob Trio** (`scenes/mori_knob.json`) |
+
+*Each image rendered on GPU (`AMD Radeon RX 9070 XT`, Vulkan RADV) at `1280×720 @ 512 spp` with `--denoise atrous` (`--scene-file scenes/<name>.json`).*
+
+| Scene | Triangles (Web) | `.rtscene` Bundle | Largest GPU Buffer | Web Load / FPS / Mrays/s (`948×533` Chrome WebGPU) | License |
+|---|---:|---:|---:|---|---|
+| **Breakfast Room** | 269,764 | 5.40 MiB | 19.08 MiB (`bvh_nodes`) | 708 ms / 60.0 fps / **347.04 Mrays/s** | CC BY 3.0 |
+| **Fireplace Room** | 142,983 | 5.44 MiB | 11.15 MiB (`bvh_nodes`) | 406 ms / 60.1 fps / **251.99 Mrays/s** | CC BY 3.0 |
+| **Living Room** | 580,591 | 13.24 MiB | 38.95 MiB (`bvh_nodes`) | 1522 ms / 60.0 fps / **285.19 Mrays/s** | CC BY 3.0 |
+| **Lost Empire** | 242,870 | 1.72 MiB | 14.82 MiB (`tri_attribs`) | 459 ms / 60.0 fps / **136.35 Mrays/s** | CC BY 3.0 |
+| **Sports Car** | 300,366 | 2.84 MiB | 21.13 MiB (`bvh_nodes`) | 629 ms / 60.0 fps / **92.33 Mrays/s** | CC BY 4.0 |
+| **Mori Knob Trio** | 25,284 | 0.19 MiB | 2.04 MiB (`bvh_nodes`) | 71 ms / 60.1 fps / **304.88 Mrays/s** | CC BY 3.0 |
+| **Stanford Dragon** | 251,538 *(871k native)* | 3.71 MiB | 24.28 MiB (`bvh_nodes`) | 599 ms / 60.0 fps / **316.14 Mrays/s** | Stanford Scan |
+| **Stanford Bunny** | 144,046 | 3.30 MiB (`RTM1`) | — | 386 ms / 60.0 fps / **174.50 Mrays/s** | Stanford Scan |
+
+All `.rtscene` bundles stay well under WebGPU's default `128 MiB` `maxStorageBufferBindingSize` and `8192×8192` `maxTextureDimension2D` limits (`2048×3751` largest packed atlas on `living_room`).
+
+### Scene & HDRI Credits
+
+- **Breakfast Room**: © Wig42 (Blender), materials/geometry corrected by Morgan McGuire, first used by Benedikt Bitterli — [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), [McGuire Archive](https://casual-effects.com/data/)
+- **Fireplace Room**: © Wig42, converted by Benedikt Bitterli & Nicholas Hull, corrected by Morgan McGuire — [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), [McGuire Archive](https://casual-effects.com/data/)
+- **Living Room**: © 2012 Jay-Artist ("The White Room Cycles"), converted by Benedikt Bitterli & Nicholas Hull, corrected by Morgan McGuire — [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), [McGuire Archive](https://casual-effects.com/data/)
+- **Lost Empire**: © 2011 Morgan McGuire (exported via Mineways) — [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), [McGuire Archive](https://casual-effects.com/data/)
+- **Sports Car**: © 2015 Yasutoshi Mori, converted to OBJ by Jamie Lesser — [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), [McGuire Archive](https://casual-effects.com/data/)
+- **Mori Knob**: © Yasutoshi Mori, converted by Kenny Jones & Morgan McGuire — [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), [McGuire Archive](https://casual-effects.com/data/)
+- **Stanford Bunny & Stanford Dragon**: © 1996 Stanford University Computer Graphics Laboratory — [Stanford 3D Scanning Repository](https://graphics.stanford.edu/data/3Dscanrep/)
+- **Crytek Sponza**: Frank Meinl (Crytek), converted by Morgan McGuire — [McGuire Archive](https://casual-effects.com/data/)
+- **HDRI Environments** (`venice_sunset_1k.hdr`, `studio_small_09_1k.hdr`, `autumn_forest_04_1k.hdr`, `kloofendal_48d_partly_cloudy_puresky_1k.hdr`): [Poly Haven](https://polyhaven.com/hdris) — [CC0 1.0 Public Domain](https://creativecommons.org/publicdomain/zero/1.0/)
+
 ## Features
 
 - Iterative Monte Carlo path tracing with a proper **BSDF interface**, **next-event estimation (NEE)**, **multiple importance sampling (MIS)**, **early-exit any-hit shadow rays**, and **unbiased Russian roulette**
@@ -55,7 +91,7 @@ A multithreaded **path tracer** in Rust with a **zero-dependency CPU core**, an 
 cargo run --release -- --width 800 --samples 100 --out render.ppm
 cargo run --release --features gpu -- --backend gpu --scene cornell-mesh --width 1024 --height 1024 --samples 2048 --out cornell_mesh.ppm
 cargo run --release --features gpu -- --backend gpu --scene cornell --width 1280 --samples 2048 --out cornell.ppm
-./scripts/fetch_assets.sh   # downloads Stanford Bunny, Stanford Dragon, and Crytek Sponza into assets/
+./scripts/fetch_assets.sh   # downloads all showcase scenes + Poly Haven HDRIs into assets/
 cargo run --release --features gpu -- --backend gpu --scene-file scenes/bunny.json --width 1280 --samples 1024 --out bunny.ppm
 cargo run --release --features gpu -- --backend gpu --scene-file scenes/sponza.json --width 1280 --samples 512 --denoise atrous --out sponza.ppm
 cargo run --release --features gpu -- --backend gpu --scene materials --env assets/venice_sunset_1k.hdr --width 1280 --samples 1024 --out materials.ppm
@@ -334,11 +370,13 @@ The [`web/`](web/) workspace crate compiles the exact same `ViewerApp`, `GpuRend
 
 - **WebGPU path (`WebGpuViewer`)**: renders directly onto an HTML `<canvas>` using `wgpu`'s `BROWSER_WEBGPU` backend, sharing `ViewerApp`'s progressive accumulation, `GpuDenoiser`, `DisplayPipeline`, `CameraController`, and `FramePacer` (with touch drag-look added alongside mouse drag, `WASD`/`QE`, scroll speed, `O`, `F`, `1`/`2`/`3`, `+`/`-`, `[`/`]`, `P` PNG export, and `R` reset).
 - **Automatic multi-worker CPU fallback (`CpuCoordinator` + `CpuWorker`)**: when `navigator.gpu` / a WebGPU adapter is unavailable (e.g. Firefox stable, older Safari, or forced via `?backend=cpu`), the page automatically spawns `N = navigator.hardwareConcurrency` Web Workers, each instantiating the cached `.wasm` module and tracing interleaved rows (`j = id, id + N, ...`) with `ViewerLogic` and `denoise_cpu` on the coordinator. Results transfer back via zero-copy `ArrayBuffer` transfers—requiring **no `SharedArrayBuffer`** and no `COOP`/`COEP` headers, so it works out of the box on GitHub Pages. A top banner clearly displays which backend is active.
-- **Compact web scenes & payload sizes**: ships `demo`, `cornell`, `cornell-mesh`, `materials` (fetching `venice_sunset_1k.hdr`), and the 144k-triangle glass Stanford Bunny (`scripts/obj_to_rtmesh.py` converts `assets/bunny/bunny.obj` into the compact binary `RTM1` format parsed by `src/obj.rs`). Measured `web/dist/` sizes from `./scripts/build_web.sh` (`[profile.wasm-release]` with `opt-level = "s"` and `lto = true`):
-  - `pkg/raytracer_web_bg.wasm`: **698.7 KiB** raw (**228.7 KiB** gzipped)
+- **Lazy-loaded `.rtscene` (`RTS1`) bundles & HDRI switching**: the initial `demo` load fetches zero extra assets (`776.4 KiB` raw / `249.1 KiB` gzipped `raytracer_web_bg.wasm`). Picking any real-world scene streams its compact `.rtscene` bundle (`src/rtscene.rs`, built by `scripts/build_web_scenes.py`) with a live download progress bar: a 16-byte `RTS1` header + zlib-compressed payload (decoded via `src/image.rs::inflate_zlib` with zero new crates) containing scene JSON (camera, sun, spheres, MTL-derived materials), ≤1024 px PNG textures (with `map_d` opacity masks and `NEAREST` downscaling for `lost_empire`), and SoA `f32` vertex/triangle buffers (`dragon` decimated from 871k to 252k triangles via grid clustering). An **Environment** dropdown switches between 4 lazy-fetched Poly Haven CC0 1k HDRIs (`venice_sunset_1k.hdr`, `studio_small_09_1k.hdr`, `autumn_forest_04_1k.hdr`, `kloofendal_48d_partly_cloudy_puresky_1k.hdr`) and analytic sky, and a collapsible **Scene Credits & Licenses** section lists attributions.
+- **Measured `web/dist/` sizes** (`./scripts/build_web.sh` with `[profile.wasm-release]`):
+  - `pkg/raytracer_web_bg.wasm`: **776.4 KiB** raw (**249.1 KiB** gzipped)
+  - `scenes/*.rtscene` (7 bundles): **0.19 MiB** (`mori_knob`) to **13.24 MiB** (`living_room`)
   - `assets/bunny.rtmesh` (72,027 vertices, 144,046 triangles): **3.30 MiB** raw (**1.69 MiB** gzipped)
-  - `assets/venice_sunset_1k.hdr`: **1.37 MiB** raw (**1.07 MiB** gzipped)
-  - Total static bundle (`web/dist/`): **5.46 MiB** raw (**3.01 MiB** gzipped)
+  - 4× 1k Poly Haven `.hdr` maps: **1.37–1.87 MiB** raw each
+  - Total static bundle (`web/dist/`): **42.90 MiB** raw (**37.81 MiB** gzipped; lazy-loaded on demand)
 - **Resolution up to 4K**: a *Resolution* picker offers *Fit window*, which renders at the viewport size in device pixels (sharp on HiDPI, with a 25–200% render-scale slider, capped at 3840 wide), or fixed presets from 640×360 to 3840×2160, plus a *Fullscreen* button. Presets are checked against the device's real limits: the accumulation buffer needs 48 bytes per pixel, so `maxStorageBufferBindingSize / 48` pixels. Presets that don't fit are greyed out, and the CPU fallback is capped at 1080p. The choice is remembered (`?res=1920x1080` also works). In headless Chrome on the RX 9070 XT, the glass bunny accumulates at 60 fps up to 4K.
 - **GPU watchdog safety (Windows TDR)**: Windows resets the GPU driver if one piece of GPU work runs for more than ~2 s, and browsers then block WebGPU for the site until restarted. The viewer avoids this and recovers if it happens anyway:
   - Every sample is its **own short dispatch** (per-dispatch `sample_offset` is copied into the uniform buffer between passes), so no single dispatch grows with samples-per-frame.
@@ -483,6 +521,7 @@ mkdir -p validation/out
 src/lib.rs              # Library root exposing CPU core, GPU backend, and viewer core for CLI & wasm32
 src/main.rs             # CLI (render, `view` subcommand, --width/--height/--aspect, --bench, --compare), backend dispatch
 src/scene.rs            # camera, built-in scenes, byte-based & file JSON scene loaders, OBJ export, NEE/MIS + AOVs
+src/rtscene.rs          # zero-dependency compact binary .rtscene (RTS1) bundle loader (zlib payload + PNGs + SoA meshes)
 src/obj.rs              # zero-dependency Wavefront .obj + .mtl parser (incl. map_d opacity masks) & RTM1 binary mesh loader
 src/image.rs            # zero-dependency PNG/PPM/TGA decoders, PPM/PFM writers/parsers, ACES+sRGB tonemapper, bilinear sampling
 src/json.rs             # zero-dependency JSON parser for --scene-file and viewer camera scripts
@@ -498,15 +537,16 @@ src/gpu/denoise.rs      # reusable wgpu GpuDenoiser callable directly on GpuRend
 src/gpu/denoise.wgsl    # WGSL compute À-trous denoiser (demodulate, 3x3 variance prefilter, 5-pass À-trous, remodulate)
 src/viewer/             # interactive viewer: camera controller, frame pacer, display.rs/wgsl tonemap pass, ViewerApp, headless & winit hosts
 web/                    # wasm-bindgen + WebGPU browser demo (WebGpuViewer + multi-worker CPU fallback + HTML/CSS/JS UI)
-scenes/                 # JSON scene files (bunny.json, dragon.json, sponza.json)
+scenes/                 # JSON scene files (breakfast_room, fireplace_room, living_room, lost_empire, sportsCar, mori_knob, bunny, dragon, sponza)
 validation/mitsuba_scenes.py # Mitsuba 3 (scalar_rgb) scene builder from --export-scene JSON (spheres + OBJ meshes)
 validation/compare.py   # linear PFM RMSE / NRMSE / relMSE / SSIM / bias & false-color error heatmaps
 validation/convergence.py # naive/nee/mis log-log convergence sweep & docs/convergence.png
 validation/eval_denoise.py # 1/4/16/64 spp denoising eval, equal-quality speedup, 1280x720 timings & docs/denoise_comparison.jpg
-assets/                 # CC0 Poly Haven 1k HDRI (venice_sunset_1k.hdr); downloaded OBJ/PNG assets ignored by git
-scripts/fetch_assets.sh # downloads Stanford Bunny, Stanford Dragon, and Crytek Sponza into assets/
+assets/                 # CC0 Poly Haven 1k HDRI (venice_sunset_1k.hdr); downloaded OBJ/PNG/HDR assets ignored by git
+scripts/fetch_assets.sh # downloads all showcase scenes + Poly Haven HDRIs into assets/ and converts JPG textures for native loading
 scripts/obj_to_rtmesh.py # converts Wavefront .obj to compact binary RTM1 mesh for the web bundle
-scripts/build_web.sh    # builds raytracer-web wasm + bindings + web/dist/ static bundle and reports sizes
+scripts/build_web_scenes.py # downloads missing assets with retries and packs compact .rtscene (RTS1) web bundles + manifest.json
+scripts/build_web.sh    # builds raytracer-web wasm + bindings + .rtscene bundles into web/dist/ and reports sizes
 scripts/bench_scaling.sh # thread-scaling benchmark (1..32 threads, markdown table)
 ```
 

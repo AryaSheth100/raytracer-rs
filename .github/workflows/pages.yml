@@ -64,6 +64,26 @@ jobs:
         if: steps.cache-wbg.outputs.cache-hit != 'true'
         run: cargo install --locked wasm-bindgen-cli --version "${{ steps.wbg.outputs.version }}"
 
+      - name: Ensure Python Pillow is available
+        run: python3 -c "import PIL" 2>/dev/null || pip3 install --user pillow
+
+      - name: Cache downloaded scene assets
+        uses: actions/cache@v4
+        with:
+          path: |
+            assets/bunny
+            assets/dragon
+            assets/breakfast_room
+            assets/fireplace_room
+            assets/living_room
+            assets/lost_empire
+            assets/sportsCar
+            assets/mori_knob
+            assets/studio_small_09_1k.hdr
+            assets/autumn_forest_04_1k.hdr
+            assets/kloofendal_48d_partly_cloudy_puresky_1k.hdr
+          key: web-scene-assets-${{ hashFiles('scripts/build_web_scenes.py', 'scenes/*.json') }}
+
       - name: Build static web demo
         run: ./scripts/build_web.sh
 
