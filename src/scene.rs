@@ -362,11 +362,13 @@ pub fn bump_shading_normal(
     if b.dot(b_raw) < 0.0 {
         b = -b;
     }
+    // Strength is stored in 1/16 steps on the GPU (7 bits); quantize identically here.
+    let strength = (bump.strength * 16.0).round().clamp(0.0, 127.0) / 16.0;
     let n = match bump.kind {
         BumpKind::Normal => {
             let c = tex.sample_raw_bilinear(uv[0], uv[1]);
-            let x = (c[0] * 2.0 - 1.0) * bump.strength;
-            let y = (c[1] * 2.0 - 1.0) * bump.strength;
+            let x = (c[0] * 2.0 - 1.0) * strength;
+            let y = (c[1] * 2.0 - 1.0) * strength;
             let z = c[2] * 2.0 - 1.0;
             t * x + b * y + ns * z
         }
@@ -378,7 +380,7 @@ pub fn bump_shading_normal(
             let du = 1.0 / tex.width.max(1) as f64;
             let dv = 1.0 / tex.height.max(1) as f64;
             let h0 = h(uv[0], uv[1]);
-            let k = bump.strength * BUMP_HEIGHT_SCALE;
+            let k = strength * BUMP_HEIGHT_SCALE;
             ns - (t * (h(uv[0] + du, uv[1]) - h0) + b * (h(uv[0], uv[1] + dv) - h0)) * k
         }
     };
@@ -3583,6 +3585,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn bump_test_tri() -> (TriGeom, TriAttrib) {
+        let n = Vec3::new(0.0, 1.0, 0.0);
+        let g = TriGeom { p0: Point::new(0.0, 0.0, 0.0), p1: Point::new(1.0, 0.0, 0.0), p2: Point::new(0.0, 0.0, -1.0) };
+        let mut a = TriAttrib::flat(Material::Lambertian { albedo: Color::new(1.0, 1.0, 1.0) });
+        a.n0 = n;
+        a.n1 = n;
+        a.n2 = n;
+        // u along +x, v along -z: tangent = +x, bitangent = -z.
+        a.uv0 = [0.0, 0.0];
+        a.uv1 = [1.0, 0.0];
+        a.uv2 = [0.0, 1.0];
+        (g, a)
+    }
+
+    fn solid(rgb: [u8; 3]) -> Texture {
+        Texture::from_rgba_srgb(2, 2, [rgb[0], rgb[1], rgb[2], 255].repeat(4))
+    }
+
+    #[test]
+    fn normal_map_flat_is_identity_and_tilt_follows_tangent() {
+        let (g, a) = bump_test_tri();
+        let ns = Vec3::new(0.0, 1.0, 0.0);
+        let nm = |tex: &Texture| {
+            bump_shading_normal(ns, &g, &a, [0.3, 0.3], &BumpMap { tex: 0, kind: BumpKind::Normal, strength: 1.0 }, tex)
+        };
+        // (128,128,255) is the "no change" normal (up to 8-bit rounding).
+        assert!((nm(&solid([128, 128, 255])) - ns).length() < 0.01);
+        // +X in tangent space tilts toward the tangent (+x world).
+        let tilted = nm(&solid([255, 128, 128]));
+        assert!(tilted.x > 0.9 && tilted.y.abs() < 0.1, "{tilted:?}");
+        // +Y tilts toward the bitangent (increasing v = -z world here).
+        let tilted_y = nm(&solid([128, 255, 128]));
+        assert!(tilted_y.z < -0.9, "{tilted_y:?}");
+    }
+
+    #[test]
+    fn height_map_constant_is_identity_and_ramp_tilts_against_slope() {
+        let (g, a) = bump_test_tri();
+        let ns = Vec3::new(0.0, 1.0, 0.0);
+        let hm = |tex: &Texture| {
+            bump_shading_normal(ns, &g, &a, [0.25, 0.25], &BumpMap { tex: 0, kind: BumpKind::Height, strength: 1.0 }, tex)
+        };
+        assert!((hm(&solid([90, 90, 90])) - ns).length() < 1e-9);
+        // Height increasing with u (texture x): the normal tilts toward -u (= -x world).
+        let ramp = Texture::from_rgba_srgb(4, 1, vec![0, 0, 0, 255, 80, 80, 80, 255, 160, 160, 160, 255, 240, 240, 240, 255]);
+        let n = hm(&ramp);
+        assert!(n.x < -0.1 && n.y > 0.0, "{n:?}");
     }
 
     #[test]

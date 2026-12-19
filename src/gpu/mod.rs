@@ -290,13 +290,31 @@ fn mat_dedup_key(m: Material, tex_id: u32) -> [u64; 5] {
 struct MaterialTable {
     data: Vec<[f32; 4]>,
     map: HashMap<[u64; 5], u32>,
+    /// Packed bump word per base texture id (see `encode_bump`).
+    bumps: Vec<u32>,
+}
+
+/// No bump/normal map in a material record's 4th word.
+pub const NO_BUMP: u32 = 0xFFFF_FFFF;
+
+/// Pack a bump map into one u32 (the material record's free 4th word):
+/// bit 31 = tangent-space normal map (else height map), bits 24..30 = strength * 16
+/// (0..7.94), bits 0..23 = bump texture id.
+fn encode_bump(b: &crate::image::BumpMap) -> u32 {
+    let kind = if b.kind == crate::image::BumpKind::Normal { 1u32 << 31 } else { 0 };
+    let q = (b.strength * 16.0).round().clamp(0.0, 127.0) as u32;
+    kind | (q << 24) | (b.tex as u32 & 0x00FF_FFFF)
 }
 
 impl MaterialTable {
-    fn new() -> Self {
+    fn new(texture_bumps: &[Option<crate::image::BumpMap>]) -> Self {
         Self {
             data: Vec::new(),
             map: HashMap::new(),
+            bumps: texture_bumps
+                .iter()
+                .map(|b| b.as_ref().map_or(NO_BUMP, encode_bump))
+                .collect(),
         }
     }
 
@@ -313,7 +331,9 @@ impl MaterialTable {
                 id
             } else {
                 let id = (self.data.len() / 2) as u32;
-                let enc = encode_material(a.material, a.tex_id, 0.0);
+                let mut enc = encode_material(a.material, a.tex_id, 0.0);
+                let bump = self.bumps.get(a.tex_id as usize).copied().unwrap_or(NO_BUMP);
+                enc[1][3] = f32::from_bits(bump);
                 self.data.push(enc[0]);
                 self.data.push(enc[1]);
                 self.map.insert(key, id);
@@ -422,7 +442,7 @@ fn flatten_scene_bvh(scene: &Scene) -> FlattenedBvh {
     let mut spheres: Vec<GpuSphere> = Vec::with_capacity(scene.spheres.len());
     let mut tri_geoms: Vec<GpuTriGeom> = Vec::with_capacity(scene.tri_geoms.len());
     let mut tri_attribs: Vec<GpuTriAttrib> = Vec::with_capacity(scene.tri_geoms.len());
-    let mut mat_table = MaterialTable::new();
+    let mut mat_table = MaterialTable::new(&scene.texture_bumps);
     let mut prim_order: Vec<u32> = Vec::with_capacity(bvh.order().len());
     let tri_light_prob = build_tri_light_probs(scene);
 
@@ -523,7 +543,7 @@ fn prepare_hwrt_scene(scene: &Scene) -> HwrtSceneData {
     let mut orig_to_gpu_tri = vec![0u32; n_tris];
     let mut tri_geoms = Vec::with_capacity(n_tris);
     let mut tri_attribs = Vec::with_capacity(n_tris);
-    let mut mat_table = MaterialTable::new();
+    let mut mat_table = MaterialTable::new(&scene.texture_bumps);
     let tri_light_prob = build_tri_light_probs(scene);
 
     for ti in opaque_ids
@@ -3796,6 +3816,112 @@ mod tests {
         let cam = cornell_mesh_camera(w as f64 / h as f64);
         let scene = cornell_mesh_scene(AccelMode::Bvh4);
         assert_cpu_gpu_match("cornell-mesh", &scene, &cam, (w, h), 512, 30, 0.02);
+    }
+
+    /// Checker-textured quad lit by sky + sphere light, with an optional bump/normal map
+    /// (texture index 1) attached to the base texture.
+    fn bumped_quad_scene(bump: Option<(Texture, crate::image::BumpKind, f64)>) -> (Scene, Camera) {
+        let mut rgba = Vec::with_capacity(16 * 16 * 4);
+        for y in 0..16 {
+            for x in 0..16 {
+                let c = if (x / 4 + y / 4) % 2 == 0 { [220, 200, 180, 255] } else { [160, 180, 220, 255] };
+                rgba.extend_from_slice(&c);
+            }
+        }
+        let base = Texture::from_rgba_srgb(16, 16, rgba);
+        let mat = Material::Lambertian { albedo: Color::new(1.0, 1.0, 1.0) };
+        let n = Vec3::new(0.0, 1.0, 0.0);
+        let geoms = vec![
+            TriGeom { p0: Point::new(-2.0, 0.0, 2.0), p1: Point::new(2.0, 0.0, 2.0), p2: Point::new(2.0, 0.0, -2.0) },
+            TriGeom { p0: Point::new(-2.0, 0.0, 2.0), p1: Point::new(2.0, 0.0, -2.0), p2: Point::new(-2.0, 0.0, -2.0) },
+        ];
+        let attr = |uv0: [f64; 2], uv1: [f64; 2], uv2: [f64; 2]| TriAttrib {
+            n0: n, n1: n, n2: n, uv0, uv1, uv2, material: mat, tex_id: 0, has_alpha: false,
+        };
+        let attribs = vec![attr([0.0, 0.0], [2.0, 0.0], [2.0, 2.0]), attr([0.0, 0.0], [2.0, 2.0], [0.0, 2.0])];
+        let spheres = vec![Sphere {
+            center: Point::new(1.5, 1.2, 0.0),
+            radius: 0.3,
+            material: Material::Emissive { color: Color::new(20.0, 18.0, 15.0) },
+        }];
+        let mut textures = vec![base];
+        let mut bumps = vec![None];
+        if let Some((t, kind, strength)) = bump {
+            textures.push(t);
+            bumps[0] = Some(crate::image::BumpMap { tex: 1, kind, strength });
+            bumps.push(None);
+        }
+        let scene = Scene::with_prims(spheres, geoms, attribs, textures, vec![], true, AccelMode::Bvh4)
+            .with_texture_bumps(bumps);
+        let cam = Camera::new(Point::new(0.0, 2.2, 3.8), Point::new(0.0, 0.0, 0.0), 40.0, 16.0 / 9.0, 0.0);
+        (scene, cam)
+    }
+
+    /// Tangent-space normal map of sinusoidal ridges (OpenGL convention, 8-bit encoded).
+    fn ridge_normal_map() -> Texture {
+        let (w, h) = (32usize, 32usize);
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for _y in 0..h {
+            for x in 0..w {
+                let a = (x as f64 / w as f64 * std::f64::consts::TAU * 2.0).sin() * 0.6;
+                let n = Vec3::new(a, 0.0, 1.0).unit();
+                let enc = |v: f64| ((v * 0.5 + 0.5) * 255.0).round() as u8;
+                rgba.extend_from_slice(&[enc(n.x), enc(n.y), enc(n.z), 255]);
+            }
+        }
+        Texture::from_rgba_srgb(w, h, rgba)
+    }
+
+    /// Grayscale height map of concentric rings.
+    fn ring_height_map() -> Texture {
+        let (w, h) = (32usize, 32usize);
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let (dx, dy) = (x as f64 - 15.5, y as f64 - 15.5);
+                let v = (((dx * dx + dy * dy).sqrt() * 0.8).sin() * 0.5 + 0.5) * 255.0;
+                let g = v.round() as u8;
+                rgba.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        Texture::from_rgba_srgb(w, h, rgba)
+    }
+
+    #[test]
+    fn gpu_normal_mapped_quad_matches_cpu_statistically() {
+        let (scene, cam) = bumped_quad_scene(Some((ridge_normal_map(), crate::image::BumpKind::Normal, 1.0)));
+        assert_cpu_gpu_match("normal-mapped-quad", &scene, &cam, (128, 72), 256, 12, 0.02);
+    }
+
+    #[test]
+    fn gpu_height_mapped_quad_matches_cpu_statistically() {
+        let (scene, cam) = bumped_quad_scene(Some((ring_height_map(), crate::image::BumpKind::Height, 2.0)));
+        assert_cpu_gpu_match("height-mapped-quad", &scene, &cam, (128, 72), 256, 12, 0.02);
+    }
+
+    /// The bump must actually change the GPU image (guards against the material word or
+    /// the shader path silently being ignored).
+    #[test]
+    fn gpu_bump_map_changes_shading() {
+        let render = |bump| -> Option<Vec<Color>> {
+            let (scene, cam) = bumped_quad_scene(bump);
+            let mut gpu = GpuRenderer::new(&scene, &cam, 128, 72).ok()?;
+            gpu.set_depth(12);
+            gpu.render_samples(128);
+            Some(gpu.read_image())
+        };
+        let Some(plain) = render(None) else {
+            eprintln!("skipping gpu_bump_map_changes_shading: no GPU adapter");
+            return;
+        };
+        let bumped = render(Some((ridge_normal_map(), crate::image::BumpKind::Normal, 1.0))).unwrap();
+        let mad: f64 = plain
+            .iter()
+            .zip(&bumped)
+            .map(|(a, b)| ((a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs()) / 3.0)
+            .sum::<f64>()
+            / plain.len() as f64;
+        assert!(mad > 0.01, "normal map had no visible effect on the GPU (mean abs diff {mad})");
     }
 
     #[test]

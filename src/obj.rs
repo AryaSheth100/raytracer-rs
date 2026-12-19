@@ -861,6 +861,7 @@ mod tests {
             Kd 0.6 0.2 0.1\n\
             Ks 0.05 0.05 0.05\n\
             map_Kd textures\\brick.png\n\
+            map_bump -bm 0.5 textures/brick_bump.png\n\
             newmtl leaf\n\
             Kd 1.0 1.0 1.0\n\
             map_Kd textures\\leaf.png\n\
@@ -885,9 +886,13 @@ mod tests {
                 material: Material::Lambertian { albedo },
                 map_kd: Some(p),
                 map_d: None,
+                bump: Some((bp, kind, strength)),
             } => {
                 assert!((albedo.x - 0.6).abs() < 1e-12);
                 assert!(p.ends_with("assets/sponza/textures/brick.png"));
+                assert!(bp.ends_with("assets/sponza/textures/brick_bump.png"));
+                assert_eq!(*kind, BumpKind::Height);
+                assert!((strength - 0.5).abs() < 1e-12, "-bm parsed");
             }
             other => panic!("unexpected matte mapping: {other:?}"),
         }

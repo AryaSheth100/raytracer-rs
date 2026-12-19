@@ -111,6 +111,9 @@ struct MatInfo {
     mat_type: u32,
     tex_id: u32,
     param2: f32,
+    // Packed bump/normal map (NO_BUMP if none): bit 31 normal map, bits 24..30 strength*16,
+    // bits 0..23 bump texture id. See `encode_bump` in mod.rs.
+    bump: u32,
 };
 
 struct Light {
@@ -147,7 +150,7 @@ fn read_material(mat_id: u32) -> MatInfo {
     let base = mat_id * 2u;
     let a = scene_data[base];
     let b = scene_data[base + 1u];
-    return MatInfo(a, bitcast<u32>(b.x), bitcast<u32>(b.y), b.z);
+    return MatInfo(a, bitcast<u32>(b.x), bitcast<u32>(b.y), b.z, bitcast<u32>(b.w));
 }
 
 fn read_light(idx: u32) -> Light {
@@ -187,6 +190,101 @@ fn sample_tex_atlas(tex_id: u32, uv: vec2<f32>) -> vec4<f32> {
     let c11 = textureLoad(tex_atlas, vec2<i32>(rx + ix1, ry + iy1), 0);
 
     return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
+
+// --- Bump / normal mapping (mirrors scene.rs: bump_shading_normal) ---
+const NO_BUMP: u32 = 0xffffffffu;
+const BUMP_HEIGHT_SCALE: f32 = 4.0;
+
+fn srgb_encode1(x: f32) -> f32 {
+    let c = clamp(x, 0.0, 1.0);
+    return select(1.055 * pow(c, 1.0 / 2.4) - 0.055, 12.92 * c, c <= 0.0031308);
+}
+
+// The atlas is Rgba8UnormSrgb, so loads come back sRGB-decoded. Normal and height maps are
+// raw data: re-encode each texel BEFORE bilinear blending (exactly what the CPU does on the
+// raw bytes), so CPU and GPU agree.
+fn sample_tex_atlas_raw(tex_id: u32, uv: vec2<f32>) -> vec4<f32> {
+    let rect_f = scene_data[params.tex_rects_offset + tex_id];
+    let rx = i32(bitcast<u32>(rect_f.x));
+    let ry = i32(bitcast<u32>(rect_f.y));
+    let rw = i32(bitcast<u32>(rect_f.z));
+    let rh = i32(bitcast<u32>(rect_f.w));
+    let fx = fract(uv.x) * f32(rw) - 0.5;
+    let fy = fract(1.0 - uv.y) * f32(rh) - 0.5;
+    let x0 = i32(floor(fx));
+    let y0 = i32(floor(fy));
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+    let ix0 = ((x0 % rw) + rw) % rw;
+    let ix1 = (ix0 + 1) % rw;
+    let iy0 = ((y0 % rh) + rh) % rh;
+    let iy1 = (iy0 + 1) % rh;
+    let c00 = textureLoad(tex_atlas, vec2<i32>(rx + ix0, ry + iy0), 0);
+    let c10 = textureLoad(tex_atlas, vec2<i32>(rx + ix1, ry + iy0), 0);
+    let c01 = textureLoad(tex_atlas, vec2<i32>(rx + ix0, ry + iy1), 0);
+    let c11 = textureLoad(tex_atlas, vec2<i32>(rx + ix1, ry + iy1), 0);
+    let r00 = vec4<f32>(srgb_encode1(c00.x), srgb_encode1(c00.y), srgb_encode1(c00.z), c00.w);
+    let r10 = vec4<f32>(srgb_encode1(c10.x), srgb_encode1(c10.y), srgb_encode1(c10.z), c10.w);
+    let r01 = vec4<f32>(srgb_encode1(c01.x), srgb_encode1(c01.y), srgb_encode1(c01.z), c01.w);
+    let r11 = vec4<f32>(srgb_encode1(c11.x), srgb_encode1(c11.y), srgb_encode1(c11.z), c11.w);
+    return mix(mix(r00, r10, tx), mix(r01, r11, tx), ty);
+}
+
+fn bump_luma(c: vec4<f32>) -> f32 {
+    return 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
+}
+
+// Perturb shading normal `ns` (already facing the ray) with a height or tangent-space normal
+// map; tangent frame from the triangle's position and UV derivatives.
+fn bump_shading_normal(
+    ns: vec3<f32>,
+    p0: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>,
+    uv0: vec2<f32>, uv1: vec2<f32>, uv2: vec2<f32>,
+    uv: vec2<f32>,
+    bump: u32,
+) -> vec3<f32> {
+    let dp1 = p1 - p0;
+    let dp2 = p2 - p0;
+    let d1 = uv1 - uv0;
+    let d2 = uv2 - uv0;
+    let det = d1.x * d2.y - d1.y * d2.x;
+    if (abs(det) < 1e-20) {
+        return ns;
+    }
+    let r = 1.0 / det;
+    let t_raw = (dp1 * d2.y - dp2 * d1.y) * r;
+    let b_raw = (dp2 * d1.x - dp1 * d2.x) * r;
+    let t_orth = t_raw - ns * dot(ns, t_raw);
+    let tl2 = dot(t_orth, t_orth);
+    if (!(tl2 > 1e-30)) {
+        return ns;
+    }
+    let t = t_orth / sqrt(tl2);
+    var b = cross(ns, t);
+    if (dot(b, b_raw) < 0.0) {
+        b = -b;
+    }
+    let tex = bump & 0x00ffffffu;
+    let strength = f32((bump >> 24u) & 0x7fu) / 16.0;
+    var n: vec3<f32>;
+    if ((bump & 0x80000000u) != 0u) {
+        let c = sample_tex_atlas_raw(tex, uv);
+        n = t * ((c.x * 2.0 - 1.0) * strength) + b * ((c.y * 2.0 - 1.0) * strength) + ns * (c.z * 2.0 - 1.0);
+    } else {
+        let rect_f = scene_data[params.tex_rects_offset + tex];
+        let rw = max(f32(bitcast<u32>(rect_f.z)), 1.0);
+        let rh = max(f32(bitcast<u32>(rect_f.w)), 1.0);
+        let h0 = bump_luma(sample_tex_atlas_raw(tex, uv));
+        let hu = bump_luma(sample_tex_atlas_raw(tex, uv + vec2<f32>(1.0 / rw, 0.0)));
+        let hv = bump_luma(sample_tex_atlas_raw(tex, uv + vec2<f32>(0.0, 1.0 / rh)));
+        n = ns - (t * (hu - h0) + b * (hv - h0)) * (strength * BUMP_HEIGHT_SCALE);
+    }
+    let l2 = dot(n, n);
+    if (!(l2 > 1e-24) || l2 > 1e30) {
+        return ns;
+    }
+    return n / sqrt(l2);
 }
 
 fn alpha_pass(ti: u32, b0: f32, b1: f32) -> bool {
@@ -1180,6 +1278,15 @@ fn decode_hit_surface(hit: Hit, cur_origin: vec3<f32>, cur_dir: vec3<f32>) -> Hi
         if (dot(ns, ng) < 0.0) {
             ns = -ns;
         }
+        let mat_id = bitcast<u32>(ta.uv12_mat.w);
+        let minfo = read_material(mat_id);
+        let uv0 = vec2<f32>(ta.n0_u0.w, ta.n1_v0.w);
+        let uv1 = vec2<f32>(ta.n2_u1.w, ta.uv12_mat.x);
+        let uv2 = vec2<f32>(ta.uv12_mat.y, ta.uv12_mat.z);
+        let uv = uv0 * b0 + uv1 * b1 + uv2 * b2;
+        if (minfo.bump != NO_BUMP) {
+            ns = bump_shading_normal(ns, p0, p1, p2, uv0, uv1, uv2, uv, minfo.bump);
+        }
         let wo_dir = -cur_dir;
         let dot_wo_ns = dot(wo_dir, ns);
         if (dot_wo_ns < 1e-4) {
@@ -1195,14 +1302,8 @@ fn decode_hit_surface(hit: Hit, cur_origin: vec3<f32>, cur_dir: vec3<f32>) -> Hi
         }
         normal = ns;
 
-        let mat_id = bitcast<u32>(ta.uv12_mat.w);
-        let minfo = read_material(mat_id);
         var alb_param = minfo.albedo_param;
         if (minfo.tex_id != NO_TEX) {
-            let uv0 = vec2<f32>(ta.n0_u0.w, ta.n1_v0.w);
-            let uv1 = vec2<f32>(ta.n2_u1.w, ta.uv12_mat.x);
-            let uv2 = vec2<f32>(ta.uv12_mat.y, ta.uv12_mat.z);
-            let uv = uv0 * b0 + uv1 * b1 + uv2 * b2;
             let tc = sample_tex_atlas(minfo.tex_id, uv).xyz;
             alb_param = vec4<f32>(alb_param.xyz * tc, alb_param.w);
         }
