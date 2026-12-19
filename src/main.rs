@@ -152,6 +152,20 @@ fn set_gpu_traversal(val: &str) {
     }
 }
 
+/// Fog flags (`--fog tau`, `--fog-g g`, `--fog-albedo a`), shared by the render and `view`
+/// commands and applied when the scene is loaded.
+static FOG_ARGS: std::sync::Mutex<(f64, f64, f64)> = std::sync::Mutex::new((0.0, 0.3, 0.9));
+
+fn set_fog_arg(flag: &str, val: &str) {
+    let v: f64 = val.parse().unwrap_or_else(|_| panic!("{flag} needs a number"));
+    let mut f = FOG_ARGS.lock().unwrap();
+    match flag {
+        "--fog" => f.0 = v.max(0.0),
+        "--fog-g" => f.1 = v.clamp(-0.95, 0.95),
+        _ => f.2 = v.clamp(0.0, 1.0),
+    }
+}
+
 fn parse_args() -> Args {
     let default_threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -243,6 +257,7 @@ fn parse_args() -> Args {
             "--export-scene" => export_scene = Some(val.clone()),
             "--denoise" => denoise = parse_denoise(val),
             "--restir" => restir = parse_on_off("--restir", val),
+            "--fog" | "--fog-g" | "--fog-albedo" => set_fog_arg(argv[i].as_str(), val),
             "--aov-out" => aov_out = Some(val.clone()),
             "--firefly-threshold" => {
                 let k: f64 = val.parse().expect("firefly-threshold must be a number");
@@ -500,6 +515,12 @@ fn load_configured_scene(
         .with_env(env_map, final_env_intensity)
         .with_integrator(integrator);
 
+    let (tau, g, albedo) = *FOG_ARGS.lock().unwrap();
+    let scene = if tau > 0.0 {
+        scene.with_fog_optical_depth(tau, raytracer_rs::vec3::Color::new(albedo, albedo, albedo), g)
+    } else {
+        scene
+    };
     (scene, cam, effective_env_path, scene_label, scene_exposure)
 }
 
@@ -587,6 +608,7 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
                 };
             }
             "--restir" => restir = parse_on_off("--restir", val),
+            "--fog" | "--fog-g" | "--fog-albedo" => set_fog_arg(argv[i].as_str(), val),
             "--exposure" => exposure_ev = Some(val.parse().expect("exposure must be a number")),
             "--tonemap" => {
                 #[cfg(feature = "gpu")]

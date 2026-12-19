@@ -67,6 +67,10 @@ struct Uniforms {
     restir_ray_count: u32,
     _restir_pad0: u32,
     _restir_pad1: u32,
+    fog_params: vec4<f32>,
+    fog_albedo: vec4<f32>,
+    fog_min: vec4<f32>,
+    fog_max: vec4<f32>,
 };
 
 struct Sphere {
@@ -1325,6 +1329,121 @@ fn restir_handles_surface(sp: SurfaceMat) -> bool {
     return false;
 }
 
+// --- Participating medium (homogeneous fog box; mirrors scene.rs Fog / medium_nee) ---
+// HAS_FOG (injected from Rust) compiles the medium code out entirely when fog is off.
+fn fog_enabled() -> bool {
+    return HAS_FOG && params.fog_params.z > 0.5;
+}
+
+// Overlap (a, b) of ray segment [t0, t1] with the fog box; empty when a >= b.
+fn fog_overlap(o: vec3<f32>, d: vec3<f32>, t0: f32, t1: f32) -> vec2<f32> {
+    // Own safe reciprocal: this file is also used with the hardware-RT traversal, which
+    // does not include traversal_sw.wgsl (where safe_inv_dir lives).
+    let eps = 1e-30;
+    let inv = vec3<f32>(
+        select(1.0 / d.x, select(1e30, -1e30, d.x < 0.0), abs(d.x) < eps),
+        select(1.0 / d.y, select(1e30, -1e30, d.y < 0.0), abs(d.y) < eps),
+        select(1.0 / d.z, select(1e30, -1e30, d.z < 0.0), abs(d.z) < eps),
+    );
+    let ta = (params.fog_min.xyz - o) * inv;
+    let tb = (params.fog_max.xyz - o) * inv;
+    let lo = min(ta, tb);
+    let hi = max(ta, tb);
+    let a = max(max(max(lo.x, lo.y), lo.z), t0);
+    let b = min(min(min(hi.x, hi.y), hi.z), t1);
+    return vec2<f32>(a, b);
+}
+
+fn fog_transmittance(o: vec3<f32>, d: vec3<f32>, t0: f32, t1: f32) -> f32 {
+    if (!fog_enabled()) {
+        return 1.0;
+    }
+    let ab = fog_overlap(o, d, t0, t1);
+    if (!(ab.x < ab.y)) {
+        return 1.0;
+    }
+    return exp(-params.fog_params.x * (ab.y - ab.x));
+}
+
+fn hg_phase(cos_t: f32, g: f32) -> f32 {
+    let denom = max(1.0 + g * g - 2.0 * g * cos_t, 1e-12);
+    return (1.0 - g * g) / (4.0 * PI * denom * sqrt(denom));
+}
+
+// Exact inverse-CDF Henyey-Greenstein sampling around `dir`: (wi, pdf).
+fn hg_sample(dir: vec3<f32>, g: f32, rng: ptr<function, u32>) -> vec4<f32> {
+    let u1 = rand_f32(rng);
+    let u2 = rand_f32(rng);
+    var cos_t = 1.0 - 2.0 * u1;
+    if (abs(g) >= 1e-3) {
+        let s = (1.0 - g * g) / (1.0 - g + 2.0 * g * u1);
+        cos_t = clamp((1.0 + g * g - s * s) / (2.0 * g), -1.0, 1.0);
+    }
+    let sin_t = sqrt(max(0.0, 1.0 - cos_t * cos_t));
+    let phi = TWO_PI * u2;
+    let onb = build_onb(dir);
+    let wi = normalize(onb.t * (cos(phi) * sin_t) + onb.b * (sin(phi) * sin_t) + onb.n * cos_t);
+    return vec4<f32>(wi, hg_phase(cos_t, g));
+}
+
+// NEE from a scattering point in the fog: one light + one env sample, phase-weighted,
+// shadow transmittance, MIS against phase sampling. Caller multiplies by throughput.
+fn medium_nee(p: vec3<f32>, dir: vec3<f32>, rng: ptr<function, u32>, ray_count: ptr<function, u32>) -> vec3<f32> {
+    var out = vec3<f32>(0.0);
+    let g = params.fog_params.y;
+    if (params.light_count > 0u) {
+        let light = sample_light(rng);
+        var sampled = vec4<f32>(0.0);
+        var le = vec3<f32>(0.0);
+        if (!HAS_TRIS || (light.prim_ref & PRIM_TRI_BIT) == 0u) {
+            let lsp = spheres[light.prim_ref];
+            sampled = sample_sphere_cone(p, lsp.center_radius.xyz, lsp.center_radius.w, rng);
+            le = lsp.albedo_param.xyz;
+        } else {
+            let lti = light.prim_ref & (~PRIM_TRI_BIT);
+            sampled = sample_tri_light(p, tri_geom[lti], rng);
+            le = read_material(bitcast<u32>(tri_attrib[lti].uv12_mat.w)).albedo_param.xyz;
+        }
+        if (sampled.w > 0.0) {
+            let wi = sampled.xyz;
+            var t_light: f32 = -1.0;
+            if (!HAS_TRIS || (light.prim_ref & PRIM_TRI_BIT) == 0u) {
+                t_light = hit_sphere(spheres[light.prim_ref].center_radius, p, wi, 1e-6, 1e20);
+            } else {
+                let lti = light.prim_ref & (~PRIM_TRI_BIT);
+                t_light = hit_triangle_woop(tri_geom[lti], p, make_woop_ray(wi), 1e-6, 1e20).x;
+            }
+            if (t_light > 0.0) {
+                *ray_count = *ray_count + 1u;
+                if (!occluded_scene(p, wi, 1e-6, t_light, EMPTY_NODE, light.prim_ref)) {
+                    let phase = hg_phase(dot(dir, wi), g);
+                    let p_light = light.select_prob * sampled.w;
+                    var w = 1.0;
+                    if (params.integrator == INT_MIS) {
+                        w = power_heuristic(p_light, phase);
+                    }
+                    out = out + le * (phase * fog_transmittance(p, wi, 0.0, t_light) * w / p_light);
+                }
+            }
+        }
+    }
+    if (params.has_env != 0u) {
+        let es = env_sample(rng);
+        if (es.pdf > 0.0) {
+            *ray_count = *ray_count + 1u;
+            if (!occluded_scene(p, es.dir, 1e-6, 1e20, EMPTY_NODE, EMPTY_NODE)) {
+                let phase = hg_phase(dot(dir, es.dir), g);
+                var w = 1.0;
+                if (params.integrator == INT_MIS) {
+                    w = power_heuristic(es.pdf, phase);
+                }
+                out = out + es.radiance * (phase * fog_transmittance(p, es.dir, 0.0, 1e20) * w / es.pdf);
+            }
+        }
+    }
+    return out;
+}
+
 fn trace_path(
     init_origin: vec3<f32>,
     init_dir: vec3<f32>,
@@ -1364,6 +1483,53 @@ fn trace_path(
         if (DEBUG_STAGE == 2u || DEBUG_STAGE == 3u) {
             let shade = select(vec3<f32>(0.1), vec3<f32>(1.0 / (1.0 + 0.1 * hit.t)), hit.prim_ref != EMPTY_NODE);
             return TraceResult(shade, vec3<f32>(0.5), vec3<f32>(0.0, 1.0, 0.0), 1.0, 0.0);
+        }
+
+        // Participating medium: analog free-flight sampling inside the fog box (pass-through
+        // weight 1, scattering weight = albedo). Mirrors Scene::trace_inner.
+        if (fog_enabled()) {
+            let t_hit = select(1e20, hit.t, hit.prim_ref != EMPTY_NODE);
+            let ab = fog_overlap(cur_origin, cur_dir, max(cur_t_min, 0.0), t_hit);
+            if (ab.x < ab.y) {
+                let ts = ab.x - log(max(1.0 - rand_f32(rng), 1e-30)) / params.fog_params.x;
+                if (ts < ab.y) {
+                    let p = cur_origin + cur_dir * ts;
+                    if (!aov_recorded) {
+                        aov_albedo = aov_throughput * params.fog_albedo.xyz;
+                        aov_normal = vec3<f32>(0.0);
+                        aov_depth = aov_dist + ts;
+                        aov_mesh_id = 0.0;
+                        aov_recorded = true;
+                    }
+                    aov_dist = aov_dist + ts;
+                    throughput = throughput * params.fog_albedo.xyz;
+                    if (params.integrator != INT_NAIVE) {
+                        radiance = radiance + throughput * medium_nee(p, cur_dir, rng, ray_count);
+                    }
+                    if (bounce + 1u == params.max_depth) {
+                        break;
+                    }
+                    let hs_dir = hg_sample(cur_dir, params.fog_params.y, rng);
+                    if (throughput.x <= 0.0 && throughput.y <= 0.0 && throughput.z <= 0.0) {
+                        break;
+                    }
+                    if (bounce >= 3u) {
+                        let q = min(max(max(throughput.x, throughput.y), throughput.z), 0.95);
+                        if (rand_f32(rng) >= q) {
+                            break;
+                        }
+                        throughput = throughput / q;
+                    }
+                    prev_bsdf_pdf = hs_dir.w;
+                    prev_specular = false;
+                    prev_hit_point = p;
+                    cur_origin = p;
+                    cur_dir = hs_dir.xyz;
+                    ignore_idx = EMPTY_NODE;
+                    cur_t_min = 1e-6;
+                    continue;
+                }
+            }
         }
         if (hit.prim_ref == EMPTY_NODE) {
             let bg = background(cur_dir);
@@ -1497,7 +1663,8 @@ fn trace_path(
                                 if (params.integrator == INT_MIS) {
                                     w = power_heuristic(p_light, bsdf_pdf(sp, onb, front_face, wo, wi));
                                 }
-                                radiance = radiance + throughput * f * le * (cos_i * w / p_light);
+                                let tr = fog_transmittance(shadow_origin, wi, shadow_t_min, t_light);
+                                radiance = radiance + throughput * f * le * (cos_i * w * tr / p_light);
                             }
                         }
                     }
@@ -1531,7 +1698,8 @@ fn trace_path(
                                 if (params.integrator == INT_MIS) {
                                     w = power_heuristic(es.pdf, bsdf_pdf(sp, onb, front_face, wo, wi));
                                 }
-                                radiance = radiance + throughput * f * es.radiance * (cos_i * w / es.pdf);
+                                let tr = fog_transmittance(shadow_origin, wi, shadow_t_min, 1e20);
+                                radiance = radiance + throughput * f * es.radiance * (cos_i * w * tr / es.pdf);
                             }
                         }
                     }
@@ -1604,6 +1772,7 @@ fn main(
     let py = gid.y + params.row_offset;
 
     let restir_active = (params.restir_flags & 1u) != 0u
+        && !fog_enabled() // reservoirs don't model fog transmittance
         && params.integrator != INT_NAIVE
         && params.light_count > 0u;
 

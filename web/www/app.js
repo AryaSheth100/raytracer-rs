@@ -43,6 +43,11 @@ const els = {
   focusValue: document.getElementById("focus-value"),
   focusGroup: document.getElementById("focus-group"),
   targetSelect: document.getElementById("target-select"),
+  fogSlider: document.getElementById("fog-slider"),
+  fogValue: document.getElementById("fog-value"),
+  fogGSlider: document.getElementById("fog-g-slider"),
+  fogGValue: document.getElementById("fog-g-value"),
+  fogGGroup: document.getElementById("fog-g-group"),
   copyLinkBtn: document.getElementById("copy-link-btn"),
   focusReticle: document.getElementById("focus-reticle"),
   toast: document.getElementById("toast"),
@@ -995,6 +1000,26 @@ async function main() {
   applyBounces(false);
   els.bouncesSlider.addEventListener("input", () => applyBounces(true));
 
+  // Fog (participating medium): optical depth across the scene box + HG anisotropy.
+  function applyFog() {
+    const tau = parseFloat(els.fogSlider.value) || 0;
+    const g = parseFloat(els.fogGSlider.value) || 0;
+    els.fogValue.textContent = tau > 0 ? `τ ${tau.toFixed(1)}` : "Off";
+    els.fogGValue.textContent = g.toFixed(2);
+    els.fogGGroup.classList.toggle("disabled", tau <= 0);
+    activeController().set_fog(tau, g);
+  }
+  {
+    const tau = parseFloat(params0.get("fog"));
+    if (Number.isFinite(tau)) els.fogSlider.value = String(Math.min(4, Math.max(0, tau)));
+    const g = parseFloat(params0.get("fog_g"));
+    if (Number.isFinite(g)) els.fogGSlider.value = String(Math.min(0.9, Math.max(-0.5, g)));
+    if (parseFloat(els.fogSlider.value) > 0) applyFog();
+    else els.fogGGroup.classList.add("disabled");
+  }
+  els.fogSlider.addEventListener("input", applyFog);
+  els.fogGSlider.addEventListener("input", applyFog);
+
   // Render target ("Stop At").
   function applyTarget() {
     renderTarget = Math.max(0, parseInt(els.targetSelect.value, 10) || 0);
@@ -1108,6 +1133,10 @@ async function main() {
     if (els.restirToggle?.checked) q.set("rs", "1");
     q.set("exp", parseFloat(els.exposureSlider.value).toFixed(1));
     if (renderTarget > 0) q.set("stop", String(renderTarget));
+    if (parseFloat(els.fogSlider.value) > 0) {
+      q.set("fog", els.fogSlider.value);
+      q.set("fog_g", els.fogGSlider.value);
+    }
     q.set("cam", camState().map((v) => Number(v.toPrecision(7))).join(","));
     return url.toString();
   }

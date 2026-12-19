@@ -305,6 +305,77 @@ impl TriAttrib {
     }
 }
 
+/// Homogeneous participating medium (fog) confined to an axis-aligned box.
+/// Extinction `sigma_t` (per world unit) is grey; `albedo` = sigma_s / sigma_t per channel;
+/// `g` is the Henyey-Greenstein anisotropy (0 isotropic, > 0 forward scattering).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fog {
+    pub sigma_t: f64,
+    pub albedo: Color,
+    pub g: f64,
+    pub min: Point,
+    pub max: Point,
+}
+
+impl Fog {
+    /// Overlap `[a, b]` of the ray segment `[t0, t1]` with the fog box (slab test), if any.
+    pub fn overlap(&self, o: Point, d: Vec3, t0: f64, t1: f64) -> Option<(f64, f64)> {
+        let (mut a, mut b) = (t0, t1);
+        for (oi, di, lo, hi) in [
+            (o.x, d.x, self.min.x, self.max.x),
+            (o.y, d.y, self.min.y, self.max.y),
+            (o.z, d.z, self.min.z, self.max.z),
+        ] {
+            if di.abs() < 1e-300 {
+                if oi < lo || oi > hi {
+                    return None;
+                }
+                continue;
+            }
+            let (mut ta, mut tb) = ((lo - oi) / di, (hi - oi) / di);
+            if ta > tb {
+                std::mem::swap(&mut ta, &mut tb);
+            }
+            a = a.max(ta);
+            b = b.min(tb);
+        }
+        (a < b).then_some((a, b))
+    }
+
+    /// Transmittance along `[t0, t1]` of the ray.
+    pub fn transmittance(&self, o: Point, d: Vec3, t0: f64, t1: f64) -> f64 {
+        self.overlap(o, d, t0, t1)
+            .map_or(1.0, |(a, b)| (-self.sigma_t * (b - a)).exp())
+    }
+}
+
+/// Henyey-Greenstein phase function for the angle between the propagation directions
+/// (`cos_theta = dot(incoming propagation dir, outgoing dir)`).
+#[inline]
+pub fn hg_phase(cos_theta: f64, g: f64) -> f64 {
+    let denom = 1.0 + g * g - 2.0 * g * cos_theta;
+    (1.0 - g * g) / (4.0 * std::f64::consts::PI * denom * denom.max(1e-300).sqrt())
+}
+
+/// Sample a direction from Henyey-Greenstein around `dir` (exact inverse CDF).
+/// Returns `(wi, pdf)`; the phase/pdf weight is exactly 1.
+pub fn hg_sample(dir: Vec3, g: f64, u1: f64, u2: f64) -> (Vec3, f64) {
+    let cos_theta = if g.abs() < 1e-3 {
+        1.0 - 2.0 * u1
+    } else {
+        let s = (1.0 - g * g) / (1.0 - g + 2.0 * g * u1);
+        ((1.0 + g * g - s * s) / (2.0 * g)).clamp(-1.0, 1.0)
+    };
+    let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
+    let phi = 2.0 * std::f64::consts::PI * u2;
+    let w = dir.unit();
+    let a = if w.x.abs() > 0.9 { Vec3::new(0.0, 1.0, 0.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+    let t = w.cross(a).unit();
+    let b = w.cross(t);
+    let wi = (t * (phi.cos() * sin_theta) + b * (phi.sin() * sin_theta) + w * cos_theta).unit();
+    (wi, hg_phase(cos_theta, g))
+}
+
 /// Prevent grazing-silhouette black faces where the shading normal tilts away from `wo`:
 /// bend it toward the geometric normal `ng` (both already facing the incoming ray).
 #[inline]
@@ -501,6 +572,8 @@ pub struct Scene {
     pub texture_paths: Vec<String>,
     /// Optional bump/normal map per base texture (indexed like `textures`; may be empty).
     pub texture_bumps: Vec<Option<BumpMap>>,
+    /// Optional homogeneous fog box (participating medium).
+    pub fog: Option<Fog>,
     pub sky: bool,
     pub env: Option<Arc<EnvMap>>,
     pub env_intensity: f64,
@@ -599,6 +672,7 @@ impl Scene {
             textures,
             texture_paths,
             texture_bumps: Vec::new(),
+            fog: None,
             sky,
             env: None,
             env_intensity: 1.0,
@@ -609,6 +683,53 @@ impl Scene {
             accel,
             bvh_build_secs,
         }
+    }
+
+    /// Add a homogeneous fog box. `bounds = None` uses `default_fog_bounds`.
+    pub fn with_fog(mut self, sigma_t: f64, albedo: Color, g: f64, bounds: Option<(Point, Point)>) -> Scene {
+        let (min, max) = bounds.unwrap_or_else(|| self.default_fog_bounds());
+        self.fog = (sigma_t > 0.0).then_some(Fog { sigma_t, albedo, g: g.clamp(-0.95, 0.95), min, max });
+        self
+    }
+
+    /// Fog specified by optical depth `tau` across the default fog box's diagonal (scale
+    /// independent: tau = 1 means light crossing the whole box keeps e^-1 = 37%).
+    pub fn with_fog_optical_depth(self, tau: f64, albedo: Color, g: f64) -> Scene {
+        let (lo, hi) = self.default_fog_bounds();
+        let diag = (hi - lo).length().max(1e-9);
+        self.with_fog(tau / diag, albedo, g, Some((lo, hi)))
+    }
+
+    /// Fog from optical depth over given bounds (used by viewers that keep the bounds).
+    pub fn fog_from_optical_depth(tau: f64, albedo: Color, g: f64, bounds: (Point, Point)) -> Option<Fog> {
+        let diag = (bounds.1 - bounds.0).length().max(1e-9);
+        (tau > 0.0).then_some(Fog { sigma_t: tau / diag, albedo, g: g.clamp(-0.95, 0.95), min: bounds.0, max: bounds.1 })
+    }
+
+    /// Default fog region: the bounds of all triangles plus spheres smaller than 100 units,
+    /// so huge "ground" spheres and the distant sun sphere don't blow up the box (infinite
+    /// fog would also block all sky light).
+    pub fn default_fog_bounds(&self) -> (Point, Point) {
+        let mut lo = Point::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut hi = Point::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        let mut grow = |p: Point| {
+            lo = Point::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+            hi = Point::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+        };
+        for g in &self.tri_geoms {
+            grow(g.p0);
+            grow(g.p1);
+            grow(g.p2);
+        }
+        for s in self.spheres.iter().filter(|s| s.radius < 100.0) {
+            let r = Vec3::new(s.radius, s.radius, s.radius);
+            grow(s.center - r);
+            grow(s.center + r);
+        }
+        if lo.x > hi.x {
+            return (Point::new(-1.0, -1.0, -1.0), Point::new(1.0, 1.0, 1.0));
+        }
+        (lo, hi)
     }
 
     /// Attach bump/normal maps to base textures (indexed like `textures`).
@@ -861,6 +982,60 @@ impl Scene {
         }
     }
 
+    /// Next-event estimation from a scattering point inside the fog: one light sample and
+    /// one environment sample, each weighted by the phase function, shadow-ray transmittance
+    /// and MIS against phase sampling. The caller multiplies by the path throughput.
+    fn medium_nee(&self, p: Point, dir: Vec3, fog: &Fog, rng: &mut Rng, ray_count: &mut u64) -> Color {
+        let mut out = Color::default();
+        if !self.lights.is_empty() {
+            let light = self.sample_light(rng);
+            let sampled = if (light.prim_ref & PRIM_TRI_BIT) == 0 {
+                let sp = &self.spheres[light.prim_ref as usize];
+                let Material::Emissive { color: le } = sp.material else { unreachable!() };
+                sample_sphere_cone(p, sp.center, sp.radius, rng).map(|(wi, pdf)| (wi, pdf, le))
+            } else {
+                let ti = (light.prim_ref & !PRIM_TRI_BIT) as usize;
+                let Material::Emissive { color: le } = self.tri_attribs[ti].material else { unreachable!() };
+                sample_tri_light(p, &self.tri_geoms[ti], rng).map(|(wi, pdf)| (wi, pdf, le))
+            };
+            if let Some((wi, light_pdf, le)) = sampled {
+                let phase = hg_phase(dir.dot(wi), fog.g);
+                let shadow = Ray { origin: p, dir: wi };
+                let t_light = if (light.prim_ref & PRIM_TRI_BIT) == 0 {
+                    self.spheres[light.prim_ref as usize].hit_t(&shadow, 1e-6, f64::INFINITY)
+                } else {
+                    let lti = (light.prim_ref & !PRIM_TRI_BIT) as usize;
+                    self.tri_geoms[lti]
+                        .hit_woop(&WoopRay::new(&shadow), 1e-6, f64::INFINITY)
+                        .map(|(t, _, _)| t)
+                };
+                if let Some(t_l) = t_light {
+                    *ray_count += 1;
+                    if !self.occluded(&shadow, 1e-6, t_l, NO_PRIM, light.prim_ref) {
+                        let p_light = light.select_prob * light_pdf;
+                        let w = if self.integrator == Integrator::Mis { power_heuristic(p_light, phase) } else { 1.0 };
+                        let tr = fog.transmittance(p, wi, 0.0, t_l);
+                        out += le * (phase * tr * w / p_light);
+                    }
+                }
+            }
+        }
+        if let Some(ref env) = self.env {
+            let (wi, le_raw, env_pdf) = env.sample(rng);
+            if env_pdf > 0.0 {
+                *ray_count += 1;
+                let shadow = Ray { origin: p, dir: wi };
+                if !self.occluded(&shadow, 1e-6, f64::INFINITY, NO_PRIM, NO_PRIM) {
+                    let phase = hg_phase(dir.dot(wi), fog.g);
+                    let w = if self.integrator == Integrator::Mis { power_heuristic(env_pdf, phase) } else { 1.0 };
+                    let tr = fog.transmittance(p, wi, 0.0, f64::INFINITY);
+                    out += le_raw * (self.env_intensity * phase * tr * w / env_pdf);
+                }
+            }
+        }
+        out
+    }
+
     pub(crate) fn sample_light(&self, rng: &mut Rng) -> AreaLight {
         if self.lights.len() == 1 {
             return self.lights[0];
@@ -928,7 +1103,54 @@ impl Scene {
 
         for bounce in 0..depth {
             *ray_count += 1;
-            let Some(hit) = self.hit_ignoring(&cur_ray, cur_t_min, f64::INFINITY, cur_ignore)
+            let hit_opt = self.hit_ignoring(&cur_ray, cur_t_min, f64::INFINITY, cur_ignore);
+
+            // Participating medium: free-flight sampling inside the fog box. With analog
+            // sampling (distance pdf = sigma_t * T), passing through unscattered has weight 1
+            // and a scattering event has weight sigma_s / sigma_t = albedo.
+            if let Some(fog) = self.fog {
+                let t_hit = hit_opt.as_ref().map_or(f64::INFINITY, |h| h.t);
+                if let Some((a, b)) = fog.overlap(cur_ray.origin, cur_ray.dir, cur_t_min.max(0.0), t_hit) {
+                    let ts = a - (1.0 - rng.next_f64()).ln() / fog.sigma_t;
+                    if ts < b {
+                        let p = cur_ray.origin + cur_ray.dir * ts;
+                        if !aov_recorded {
+                            aov.albedo = aov_throughput.hadamard(fog.albedo);
+                            aov.normal = Vec3::default();
+                            aov.depth = aov_dist + ts;
+                            aov_recorded = true;
+                        }
+                        aov_dist += ts;
+                        throughput = throughput.hadamard(fog.albedo);
+                        if self.integrator != Integrator::Naive {
+                            radiance += throughput.hadamard(self.medium_nee(p, cur_ray.dir, &fog, rng, ray_count));
+                        }
+                        if bounce + 1 == depth {
+                            break;
+                        }
+                        let (wi, pdf) = hg_sample(cur_ray.dir, fog.g, rng.next_f64(), rng.next_f64());
+                        if throughput.x <= 0.0 && throughput.y <= 0.0 && throughput.z <= 0.0 {
+                            break;
+                        }
+                        if bounce >= 3 {
+                            let q = throughput.x.max(throughput.y).max(throughput.z).min(0.95);
+                            if rng.next_f64() >= q {
+                                break;
+                            }
+                            throughput = throughput / q;
+                        }
+                        prev_bsdf_pdf = pdf;
+                        prev_specular = false;
+                        prev_hit_point = p;
+                        cur_ray = Ray { origin: p, dir: wi };
+                        cur_ignore = NO_PRIM;
+                        cur_t_min = 1e-6;
+                        continue;
+                    }
+                }
+            }
+
+            let Some(hit) = hit_opt
             else {
                 let bg = self.background(&cur_ray);
                 if !aov_recorded {
@@ -1103,8 +1325,11 @@ impl Scene {
                                             Integrator::Nee => 1.0,
                                             Integrator::Naive => 0.0,
                                         };
+                                        let tr = self.fog.map_or(1.0, |fg| {
+                                            fg.transmittance(shadow.origin, wi, shadow_t_min, t_l)
+                                        });
                                         radiance += throughput.hadamard(f).hadamard(le)
-                                            * (cos_i * w / p_light);
+                                            * (cos_i * w * tr / p_light);
                                     }
                                 }
                             }
@@ -1148,8 +1373,11 @@ impl Scene {
                                     Integrator::Nee => 1.0,
                                     Integrator::Naive => 0.0,
                                 };
-                                radiance +=
-                                    throughput.hadamard(f).hadamard(le) * (cos_i * w / env_pdf);
+                                let tr = self.fog.map_or(1.0, |fg| {
+                                    fg.transmittance(shadow.origin, wi, shadow_t_min, f64::INFINITY)
+                                });
+                                radiance += throughput.hadamard(f).hadamard(le)
+                                    * (cos_i * w * tr / env_pdf);
                             }
                         }
                     }
@@ -3669,6 +3897,101 @@ mod tests {
             "grazing shading normal should stay in wo hemisphere: dot={}",
             wo.dot(hit.normal)
         );
+    }
+
+    #[test]
+    fn fog_overlap_and_transmittance() {
+        let fog = Fog {
+            sigma_t: 0.5,
+            albedo: Color::new(1.0, 1.0, 1.0),
+            g: 0.0,
+            min: Point::new(-1.0, -1.0, -1.0),
+            max: Point::new(1.0, 1.0, 1.0),
+        };
+        let o = Point::new(-3.0, 0.0, 0.0);
+        let d = Vec3::new(1.0, 0.0, 0.0);
+        assert_eq!(fog.overlap(o, d, 0.0, f64::INFINITY), Some((2.0, 4.0)));
+        assert_eq!(fog.overlap(o, d, 0.0, 3.0), Some((2.0, 3.0)), "clipped by a closer hit");
+        assert_eq!(fog.overlap(o, Vec3::new(0.0, 1.0, 0.0), 0.0, f64::INFINITY), None, "misses the box");
+        assert!((fog.transmittance(o, d, 0.0, f64::INFINITY) - (-1.0f64).exp()).abs() < 1e-12);
+        assert_eq!(fog.transmittance(o, -d, 0.0, f64::INFINITY), 1.0);
+    }
+
+    #[test]
+    fn hg_phase_normalized_and_sampling_matches_pdf() {
+        let mut rng = Rng::new(5);
+        for g in [-0.6, 0.0, 0.3, 0.8] {
+            // Integral over the sphere = 1 (uniform-sphere Monte Carlo).
+            let n = 200_000;
+            let mut sum = 0.0;
+            for _ in 0..n {
+                let cos_t = 1.0 - 2.0 * rng.next_f64();
+                sum += hg_phase(cos_t, g) * 4.0 * std::f64::consts::PI;
+            }
+            assert!((sum / n as f64 - 1.0).abs() < 0.02, "g={g}: integral {}", sum / n as f64);
+            // Sampled directions: pdf equals the phase value and mean cosine equals g.
+            let dir = Vec3::new(0.3, -0.5, 0.8).unit();
+            let mut mean_cos = 0.0;
+            for _ in 0..n {
+                let (wi, pdf) = hg_sample(dir, g, rng.next_f64(), rng.next_f64());
+                let c = dir.dot(wi);
+                assert!((pdf - hg_phase(c, g)).abs() < 1e-9 * pdf.max(1.0));
+                mean_cos += c;
+            }
+            assert!((mean_cos / n as f64 - g).abs() < 0.01, "g={g}: mean cos {}", mean_cos / n as f64);
+        }
+    }
+
+    /// Non-absorbing fog (albedo 1) under uniform unit illumination must stay at radiance 1:
+    /// scattering only redistributes light (white furnace for the medium code paths).
+    #[test]
+    fn fog_white_furnace_conserves_energy() {
+        let env = Arc::new(EnvMap::from_pixels(16, 8, vec![Color::new(1.0, 1.0, 1.0); 16 * 8]));
+        let cam = Camera::new(Vec3::new(0.0, 0.0, 4.0), Vec3::new(0.0, 0.0, 0.0), 35.0, 1.0, 0.0);
+        for &integrator in &[Integrator::Naive, Integrator::Nee, Integrator::Mis] {
+            let scene = Scene::with_accel(vec![], false, AccelMode::Bvh4)
+                .with_env(Some(env.clone()), 1.0)
+                .with_integrator(integrator)
+                .with_fog(
+                    1.5,
+                    Color::new(1.0, 1.0, 1.0),
+                    0.4,
+                    Some((Point::new(-1.0, -1.0, -1.0), Point::new(1.0, 1.0, 1.0))),
+                );
+            let (pixels, _) = render_cpu(&scene, &cam, 8, 8, 2048, 64, 4);
+            let mean = pixels.iter().map(|c| (c.x + c.y + c.z) / 3.0).sum::<f64>() / pixels.len() as f64;
+            assert!((mean - 1.0).abs() < 0.02, "{integrator:?}: furnace mean {mean}");
+        }
+    }
+
+    /// Purely absorbing fog in front of an emitter: radiance = Le * exp(-sigma_t * d)
+    /// (Beer-Lambert), for every integrator.
+    #[test]
+    fn fog_absorption_follows_beer_lambert() {
+        let le = 3.0;
+        let cam = Camera::new(Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, 0.0), 10.0, 1.0, 0.0);
+        for &integrator in &[Integrator::Naive, Integrator::Mis] {
+            let scene = Scene::with_accel(
+                vec![Sphere {
+                    center: Vec3::new(0.0, 0.0, -100.0),
+                    radius: 90.0,
+                    material: Material::Emissive { color: Color::new(le, le, le) },
+                }],
+                false,
+                AccelMode::Bvh4,
+            )
+            .with_integrator(integrator)
+            .with_fog(
+                0.4,
+                Color::new(0.0, 0.0, 0.0),
+                0.0,
+                Some((Point::new(-50.0, -50.0, -2.0), Point::new(50.0, 50.0, 2.0))),
+            );
+            let (pixels, _) = render_cpu(&scene, &cam, 4, 4, 4096, 4, 4);
+            let mean = pixels.iter().map(|c| c.x).sum::<f64>() / pixels.len() as f64;
+            let expected = le * (-0.4f64 * 4.0).exp(); // 4 units of fog along the view axis
+            assert!((mean - expected).abs() < 0.03 * expected, "{integrator:?}: {mean} vs {expected}");
+        }
     }
 
     #[test]

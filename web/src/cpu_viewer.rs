@@ -45,6 +45,8 @@ pub struct CpuCoordinator {
     ema_mrays: f64,
     /// Maximum path length sent to the workers (camera_params[9]).
     max_depth: u32,
+    /// Fog optical depth and anisotropy sent to the workers (camera_params[11..13]).
+    fog: (f64, f64),
 }
 
 #[wasm_bindgen]
@@ -104,6 +106,7 @@ impl CpuCoordinator {
             ema_fps: 0.0,
             ema_mrays: 0.0,
             max_depth: 30,
+            fog: (0.0, 0.3),
         })
     }
 
@@ -219,7 +222,18 @@ impl CpuCoordinator {
             cam.aperture,
             self.max_depth as f64,
             if self.logic.restir_enabled { 1.0 } else { 0.0 },
+            self.fog.0,
+            self.fog.1,
         ]
+    }
+
+    /// Fog by optical depth across the scene box (0 = off) and anisotropy g.
+    pub fn set_fog(&mut self, tau: f64, g: f64) {
+        let f = (tau.max(0.0), g.clamp(-0.95, 0.95));
+        if f != self.fog {
+            self.fog = f;
+            self.logic.needs_reset = true;
+        }
     }
 
     /// Maximum bounces per path (1..=64). Restarts accumulation.
@@ -583,13 +597,15 @@ impl CpuWorkerResult {
 #[wasm_bindgen]
 pub struct CpuWorker {
     scene: Option<Scene>,
+    /// Default fog box of the current scene (computed once per scene).
+    fog_bounds: Option<(raytracer_rs::vec3::Point, raytracer_rs::vec3::Point)>,
 }
 
 #[wasm_bindgen]
 impl CpuWorker {
     #[wasm_bindgen(constructor)]
     pub fn new() -> CpuWorker {
-        Self { scene: None }
+        Self { scene: None, fog_bounds: None }
     }
 
     pub fn set_scene(
@@ -611,6 +627,7 @@ impl CpuWorker {
             env_override.as_deref(),
         )
         .map_err(|e| JsValue::from_str(&e))?;
+        self.fog_bounds = Some(built.scene.default_fog_bounds());
         self.scene = Some(built.scene);
         Ok(())
     }
@@ -669,6 +686,18 @@ impl CpuWorker {
             .filter(|d| d.is_finite() && *d >= 1.0)
             .map_or(30, |d| (d as u32).min(64));
         let use_restir = cam_params.get(10).copied().is_some_and(|v| v > 0.5);
+        // Optional fog (optical depth, g) in camera params 11 and 12.
+        let tau = cam_params.get(11).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+        let fog_g = cam_params.get(12).copied().filter(|v| v.is_finite()).unwrap_or(0.3);
+        scene.fog = match self.fog_bounds {
+            Some(b) => Scene::fog_from_optical_depth(
+                tau,
+                raytracer_rs::vec3::Color::new(0.95, 0.95, 0.95),
+                fog_g,
+                b,
+            ),
+            None => None,
+        };
         let spp = spp.max(1);
 
         let mut out_row = 0usize;

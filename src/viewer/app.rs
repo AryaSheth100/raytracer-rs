@@ -197,6 +197,8 @@ pub struct ViewerApp {
     sync_timing: bool,
     /// Render-to-target: stop tracing once this many samples per pixel are accumulated.
     target_spp: Option<u32>,
+    /// The scene's default fog box (fog is set later by optical depth).
+    fog_bounds: (crate::vec3::Point, crate::vec3::Point),
     /// Click-to-focus: pixel whose primary-hit depth should become the focus distance.
     focus_pick: Option<(u32, u32)>,
     /// 16-byte readback of one pixel's (albedo_sum, depth_sum) accumulation entry.
@@ -318,6 +320,7 @@ impl ViewerApp {
             win_secs: 0.0,
             sync_timing: false,
             target_spp: None,
+            fog_bounds: scene.default_fog_bounds(),
             focus_pick: None,
             focus_slot: ReadbackSlot::new(renderer_device_for_focus, "viewer-focus", 16),
             focus_slot_spp: 0,
@@ -386,6 +389,15 @@ impl ViewerApp {
         if x < self.width && y < self.height {
             self.focus_pick = Some((x, y));
         }
+    }
+
+    /// Fog by optical depth across the scene box (0 = off), anisotropy `g`, grey albedo.
+    /// Restarts accumulation. ReSTIR is bypassed while fog is on.
+    pub fn set_fog(&mut self, tau: f64, g: f64, albedo: f64) {
+        let a = albedo.clamp(0.0, 1.0);
+        let fog = Scene::fog_from_optical_depth(tau, crate::vec3::Color::new(a, a, a), g, self.fog_bounds);
+        self.renderer.set_fog(fog);
+        self.logic.needs_reset = true;
     }
 
     /// Render-to-target: stop tracing at `spp` accumulated samples per pixel (`None` = never).

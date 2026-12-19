@@ -67,6 +67,39 @@ struct GpuUniforms {
     restir_ray_count: u32,
     _restir_pad0: u32,
     _restir_pad1: u32,
+    /// Fog: (sigma_t, g, enabled 0/1, 0), scattering albedo, box min, box max.
+    fog_params: [f32; 4],
+    fog_albedo: [f32; 4],
+    fog_min: [f32; 4],
+    fog_max: [f32; 4],
+}
+
+/// Insert `const HAS_FOG: bool` into generated WGSL, after any leading `enable` directives
+/// (WGSL requires directives before declarations; the hardware-RT shader starts with one).
+fn with_fog_const(src: &str, has_fog: bool) -> String {
+    let decl = format!("const HAS_FOG: bool = {has_fog};\n");
+    let mut split = 0;
+    for line in src.split_inclusive('\n') {
+        if line.trim_start().starts_with("enable ") {
+            split += line.len();
+        } else {
+            break;
+        }
+    }
+    format!("{}{}{}", &src[..split], decl, &src[split..])
+}
+
+/// Pack the scene's fog into the four uniform vec4s (zeros = disabled).
+fn fog_uniforms(fog: Option<crate::scene::Fog>) -> [[f32; 4]; 4] {
+    match fog {
+        Some(f) => [
+            [f.sigma_t as f32, f.g as f32, 1.0, 0.0],
+            [f.albedo.x as f32, f.albedo.y as f32, f.albedo.z as f32, 0.0],
+            [f.min.x as f32, f.min.y as f32, f.min.z as f32, 0.0],
+            [f.max.x as f32, f.max.y as f32, f.max.z as f32, 0.0],
+        ],
+        None => [[0.0; 4]; 4],
+    }
 }
 
 #[repr(C)]
@@ -703,6 +736,13 @@ pub struct GpuRenderer {
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
     restir_primary_pipeline: wgpu::ComputePipeline,
+    /// Generated WGSL (without the HAS_FOG line) and layout, to build the other fog variant.
+    shader_src: String,
+    pipeline_layout: wgpu::PipelineLayout,
+    /// Whether `pipeline` was compiled with HAS_FOG, and the cached other variant.
+    pipeline_has_fog: bool,
+    pipeline_alt: Option<wgpu::ComputePipeline>,
+    fog_active: bool,
     restir_shadow_vis_pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
@@ -1444,9 +1484,13 @@ impl GpuRenderer {
             )
         };
 
+        // HAS_FOG is a compile-time constant: the fog-free shader contains no medium code at
+        // all (a runtime-disabled branch still cost 4-9% from register pressure). The other
+        // variant is built lazily when fog is switched on/off (see `set_fog`).
+        let has_fog = scene.fog.is_some();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pathtracer-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(shader_src.into()),
+            source: wgpu::ShaderSource::Wgsl(with_fog_const(&shader_src, has_fog).into()),
         });
         let sphere_count = spheres_vec.len() as u32;
         let tri_count = tri_geoms_vec.len() as u32;
@@ -1546,6 +1590,10 @@ impl GpuRenderer {
             restir_ray_count: 0,
             _restir_pad0: 0,
             _restir_pad1: 0,
+            fog_params: fog_uniforms(scene.fog)[0],
+            fog_albedo: fog_uniforms(scene.fog)[1],
+            fog_min: fog_uniforms(scene.fog)[2],
+            fog_max: fog_uniforms(scene.fog)[3],
         };
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1989,6 +2037,11 @@ impl GpuRenderer {
             queue,
             pipeline,
             restir_primary_pipeline,
+            shader_src,
+            pipeline_layout,
+            pipeline_has_fog: has_fog,
+            pipeline_alt: None,
+            fog_active: has_fog,
             restir_shadow_vis_pipeline,
             bind_group_layout,
             bind_group,
@@ -2188,6 +2241,42 @@ impl GpuRenderer {
     }
 
     /// Update integrator uniform (`naive` / `nee` / `mis`).
+    /// Path-tracing pipeline matching the current fog state (see `set_fog`).
+    fn active_pipeline(&self) -> &wgpu::ComputePipeline {
+        if self.fog_active == self.pipeline_has_fog {
+            &self.pipeline
+        } else {
+            self.pipeline_alt.as_ref().unwrap_or(&self.pipeline)
+        }
+    }
+
+    /// Change (or remove) the fog; takes effect on the next encoded samples. Accumulation
+    /// should be reset by the caller.
+    pub fn set_fog(&mut self, fog: Option<crate::scene::Fog>) {
+        self.fog_active = fog.is_some();
+        if self.fog_active != self.pipeline_has_fog && self.pipeline_alt.is_none() {
+            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("pathtracer-wgsl-fog-variant"),
+                source: wgpu::ShaderSource::Wgsl(with_fog_const(&self.shader_src, self.fog_active).into()),
+            });
+            self.pipeline_alt = Some(self.device.create_compute_pipeline(
+                &wgpu::ComputePipelineDescriptor {
+                    label: Some("pathtracer-pipeline-fog-variant"),
+                    layout: Some(&self.pipeline_layout),
+                    module: &module,
+                    entry_point: Some("main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    cache: None,
+                },
+            ));
+        }
+        let [p, a, lo, hi] = fog_uniforms(fog);
+        self.uniforms.fog_params = p;
+        self.uniforms.fog_albedo = a;
+        self.uniforms.fog_min = lo;
+        self.uniforms.fog_max = hi;
+    }
+
     pub fn set_integrator(&mut self, integrator: Integrator) {
         self.uniforms.integrator = match integrator {
             Integrator::Naive => 0,
@@ -2348,7 +2437,7 @@ impl GpuRenderer {
                     label: Some("pathtracer-pass"),
                     timestamp_writes: ts,
                 });
-                pass.set_pipeline(&self.pipeline);
+                pass.set_pipeline(self.active_pipeline());
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.dispatch_workgroups(wg_x, band_h.div_ceil(4), 1);
             }
@@ -2711,7 +2800,7 @@ impl GpuRenderer {
                         label: Some("pathtracer-restir"),
                         timestamp_writes: ts,
                     });
-                    pass.set_pipeline(&self.pipeline);
+                    pass.set_pipeline(if self.fog_active == self.pipeline_has_fog { &self.pipeline } else { self.pipeline_alt.as_ref().unwrap_or(&self.pipeline) });
                     pass.set_bind_group(0, &self.bind_group, &[]);
                     pass.dispatch_workgroups(wg_x, bh.div_ceil(4), 1);
                 }
@@ -2814,7 +2903,7 @@ impl GpuRenderer {
                         label: Some("pathtracer-pass"),
                         timestamp_writes: None,
                     });
-                    pass.set_pipeline(&self.pipeline);
+                    pass.set_pipeline(self.active_pipeline());
                     pass.set_bind_group(0, &self.bind_group, &[]);
                     pass.dispatch_workgroups(wg_x, band_h.div_ceil(4), 1);
                 }
@@ -3922,6 +4011,67 @@ mod tests {
             .sum::<f64>()
             / plain.len() as f64;
         assert!(mad > 0.01, "normal map had no visible effect on the GPU (mean abs diff {mad})");
+    }
+
+    /// Fog on the GPU obeys the same physics as on the CPU: the medium white furnace (albedo 1
+    /// fog under uniform unit light stays at 1).
+    #[test]
+    fn gpu_fog_white_furnace_conserves_energy() {
+        let env = Arc::new(EnvMap::from_pixels(16, 8, vec![Color::new(1.0, 1.0, 1.0); 16 * 8]));
+        let cam = Camera::new(Vec3::new(0.0, 0.0, 4.0), Vec3::new(0.0, 0.0, 0.0), 35.0, 1.0, 0.0);
+        let scene = Scene::with_accel(vec![], false, AccelMode::Bvh2)
+            .with_env(Some(env), 1.0)
+            .with_fog(1.5, Color::new(1.0, 1.0, 1.0), 0.4, Some((Point::new(-1.0, -1.0, -1.0), Point::new(1.0, 1.0, 1.0))));
+        let Ok(mut gpu) = GpuRenderer::new(&scene, &cam, 32, 32) else {
+            eprintln!("skipping gpu_fog_white_furnace_conserves_energy: no GPU adapter");
+            return;
+        };
+        gpu.set_depth(64);
+        gpu.render_samples(1024);
+        let img = gpu.read_image();
+        let mean = img.iter().map(|c| (c.x + c.y + c.z) / 3.0).sum::<f64>() / img.len() as f64;
+        assert!((mean - 1.0).abs() < 0.02, "GPU fog furnace mean {mean}");
+    }
+
+    /// Fog switched on at runtime (lazily compiled HAS_FOG pipeline variant) renders the same
+    /// as a renderer built with fog, and switching it off again restores the fog-free image.
+    #[test]
+    fn gpu_runtime_fog_toggle_uses_fog_pipeline() {
+        let (w, h) = (64u32, 36u32);
+        let cam = cornell_mesh_camera(w as f64 / h as f64);
+        let plain = cornell_mesh_scene(AccelMode::Bvh2);
+        let foggy = cornell_mesh_scene(AccelMode::Bvh2).with_fog_optical_depth(2.0, Color::new(0.9, 0.9, 0.9), 0.3);
+        let fog = foggy.fog;
+        let mean = |r: &mut GpuRenderer| {
+            r.reset_accumulation();
+            r.render_samples(512);
+            let img = r.read_image();
+            img.iter().map(|c| (c.x + c.y + c.z) / 3.0).sum::<f64>() / img.len() as f64
+        };
+        let Ok(mut built_foggy) = GpuRenderer::new(&foggy, &cam, w, h) else {
+            eprintln!("skipping gpu_runtime_fog_toggle_uses_fog_pipeline: no GPU adapter");
+            return;
+        };
+        let mut toggled = GpuRenderer::new(&plain, &cam, w, h).unwrap();
+        let m_plain = mean(&mut toggled);
+        toggled.set_fog(fog);
+        let m_toggled = mean(&mut toggled);
+        let m_built = mean(&mut built_foggy);
+        assert!((m_toggled - m_built).abs() < 0.03 * m_built, "toggled {m_toggled} vs built {m_built}");
+        assert!((m_toggled - m_plain).abs() > 0.05 * m_plain, "fog had no effect: {m_plain} vs {m_toggled}");
+        toggled.set_fog(None);
+        let m_off = mean(&mut toggled);
+        assert!((m_off - m_plain).abs() < 0.03 * m_plain, "fog off again: {m_off} vs {m_plain}");
+    }
+
+    #[test]
+    fn gpu_fog_cornell_matches_cpu_statistically() {
+        let (w, h) = (96usize, 54usize);
+        let cam = cornell_camera(w as f64 / h as f64);
+        let scene = cornell_scene(AccelMode::Bvh4).with_fog(0.35, Color::new(0.9, 0.9, 0.9), 0.3, None);
+        assert!(scene.fog.is_some());
+        // Fog adds variance; 2048 spp keeps the noise-driven RMSE well below the threshold.
+        assert_cpu_gpu_match("fog-cornell", &scene, &cam, (w, h), 2048, 16, 0.02);
     }
 
     #[test]

@@ -12,6 +12,9 @@ use wasm_bindgen::prelude::*;
 /// dispatch, and the pacer only goes above 1 when real GPU timings are available.
 const WEB_MAX_SPP_PER_FRAME: u32 = 4;
 
+/// Scattering albedo of the web demo's fog (slightly absorbing, light grey).
+const FOG_ALBEDO: f64 = 0.95;
+
 #[wasm_bindgen]
 pub struct WebGpuViewer {
     device: wgpu::Device,
@@ -28,6 +31,8 @@ pub struct WebGpuViewer {
     /// User-selected max bounces and render target, kept across scene switches.
     max_depth: u32,
     target_spp: Option<u32>,
+    /// Fog optical depth (0 = off) and anisotropy, kept across scene switches.
+    fog: (f64, f64),
     /// Time of frames skipped because the GPU was busy; added to the next rendered frame so
     /// FPS and Mrays/s are measured over real elapsed time.
     skipped_dt_ms: f64,
@@ -211,6 +216,7 @@ impl WebGpuViewer {
             fixed_spp: None,
             max_depth: ViewerConfig::default().max_depth,
             target_spp: None,
+            fog: (0.0, 0.3),
             skipped_dt_ms: 0.0,
             device_lost,
             device_lost_message,
@@ -275,6 +281,13 @@ impl WebGpuViewer {
     /// Click-to-focus at a render-pixel coordinate (resolved over the next frames).
     pub fn request_focus_at(&mut self, x: u32, y: u32) {
         self.app.request_focus_at(x, y);
+    }
+
+    /// Fog: optical depth across the scene's bounding box (0 = off) and Henyey-Greenstein
+    /// anisotropy g. Restarts accumulation; ReSTIR is bypassed while fog is on.
+    pub fn set_fog(&mut self, tau: f64, g: f64) {
+        self.fog = (tau.max(0.0), g.clamp(-0.95, 0.95));
+        self.app.set_fog(self.fog.0, self.fog.1, FOG_ALBEDO);
     }
 
     /// Render-to-target: stop tracing at `spp` samples per pixel (0 = never stop).
@@ -369,6 +382,9 @@ impl WebGpuViewer {
         )
         .map_err(|e| JsValue::from_str(&e))?;
         self.app.set_target_spp(self.target_spp);
+        if self.fog.0 > 0.0 {
+            self.app.set_fog(self.fog.0, self.fog.1, FOG_ALBEDO);
+        }
         Ok(())
     }
 

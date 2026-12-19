@@ -34,7 +34,7 @@ Constraints that apply to every item:
 - [x] B4. **ReSTIR DI**: reservoir-based direct lighting (RIS + temporal + spatial reuse) for
       scenes with many emissive triangles; a many-lights showcase scene; equal-time comparison
       vs MIS.
-- [ ] B5. **Volumetrics**: homogeneous participating medium (global fog + per-object medium),
+- [x] B5. **Volumetrics**: homogeneous participating medium (global fog + per-object medium),
       free-flight distance sampling, NEE through media (light shafts); fog density UI.
 - [ ] B6. **Spectral rendering + dispersion**: hero-wavelength spectral mode, Cauchy/Sellmeier
       IOR for glass, RGB→spectrum upsampling; prism/caustics showcase scene.

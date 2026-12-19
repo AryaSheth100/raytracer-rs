@@ -506,6 +506,20 @@ python3 -m http.server 8080 --directory web/dist
 
 > **Repository setup note**: GitHub Pages must be enabled once by the repository admin under **Settings → Pages → Source: GitHub Actions** for `https://aryasheth100.github.io/raytracer-rs/` to go live. Until then, `pages.yml` still builds the site on every push (so the web build stays tested) but skips the deploy job with a notice instead of failing.
 
+## Volumetrics: fog and light shafts (`scene.rs` `Fog`, `pathtracer.wgsl`)
+
+![Sun shafts through fog in Crytek Sponza](docs/fog_sponza.jpg)
+
+*`--scene-file scenes/sponza.json --fog 2.5 --fog-g 0.45` on the GPU (1280×720, 1024 spp, denoised).*
+
+A homogeneous **participating medium** confined to a box (by default the bounds of the scene's triangles and of spheres under 100 units, so giant ground/wall spheres and the distant sun don't inflate it; infinite fog would also block all sky light). Same algorithm on CPU and GPU:
+
+- **Free-flight sampling.** Along each ray segment inside the box a scattering distance is drawn from σt·e^(−σt·t). With this analog sampling, passing through unscattered has weight 1 and a scattering event has weight σs/σt (the fog albedo).
+- **Henyey–Greenstein phase function** with exact inverse-CDF sampling (`g` controls forward scattering).
+- **Next-event estimation from inside the medium**: one light sample and one environment sample, weighted by the phase function and the shadow ray's **transmittance**, combined with phase sampling by MIS. Surface NEE shadow rays are attenuated by transmittance too. This is what makes visible **light shafts**.
+- **Controls:** `--fog τ` (optical depth across the fog box, so it means the same at any scene scale), `--fog-g g`, `--fog-albedo a`; in the web demo an *Atmosphere* group with Fog and Anisotropy sliders (also in share links). ReSTIR is bypassed while fog is on (its reservoirs don't model transmittance). The fog code is a compile-time specialisation (`HAS_FOG`): with fog off the shader contains no medium code (a runtime-disabled branch alone cost 4–9% throughput from register pressure), and the fog variant is compiled on first use.
+- **Tests:** box overlap and Beer–Lambert transmittance; HG normalisation, sampled pdf = phase value and mean cosine = g; a **medium white furnace** (albedo-1 fog under uniform light stays at 1 for every integrator, CPU and GPU); absorbing fog in front of an emitter matches Le·e^(−σt·d); CPU/GPU statistical parity on a foggy Cornell box (mean difference ≤ 3·10⁻⁴, ray counts within 0.01%).
+
 ## ReSTIR DI (`src/gpu/restir.rs`, `src/restir.rs`)
 
 Spatiotemporal reservoir resampling (Bitterli et al. 2020) for **direct lighting at the primary hit** (`--restir on`, the `L` key in the viewer, and the *ReSTIR* switch in the web demo; **off by default**). Indirect bounces and the environment map keep the existing NEE + MIS.

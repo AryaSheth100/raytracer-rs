@@ -565,7 +565,8 @@ pub fn trace_pixel_ris_restir(
     rng: &mut Rng,
     ray_count: &mut u64,
 ) -> (Color, crate::scene::SampleAov) {
-    if scene.lights.is_empty() || scene.integrator == Integrator::Naive {
+    // ReSTIR's reservoirs don't model fog transmittance: use the regular integrator.
+    if scene.lights.is_empty() || scene.integrator == Integrator::Naive || scene.fog.is_some() {
         return scene.trace_counted_with_aov(ray, depth, rng, ray_count);
     }
     let has_tris = !scene.tri_geoms.is_empty();
@@ -634,7 +635,8 @@ pub fn render_cpu_restir_with_aovs(
     depth: u32,
     threads: usize,
 ) -> (AovBuffers, u64) {
-    if scene.lights.is_empty() || scene.integrator == Integrator::Naive {
+    // ReSTIR's reservoirs don't model fog transmittance: use the regular integrator.
+    if scene.lights.is_empty() || scene.integrator == Integrator::Naive || scene.fog.is_some() {
         return crate::scene::render_cpu_with_aovs(scene, cam, w, h, samples, depth, threads);
     }
 
