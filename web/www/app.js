@@ -34,13 +34,21 @@ const assetCache = new Map();
 // Set when the WebGPU device is lost (e.g. the Windows GPU watchdog / TDR reset the
 // driver). Survives a reload of the same tab so the next load can explain what
 // happened and start in a lighter "safe mode".
+//
+// Crash-loop safety: when the GPU hangs, the whole browser can freeze (it composites its
+// own UI on the GPU) and may then restore or reload this tab. If the page auto-started
+// WebGPU again, it would hang again in a loop. So after a GPU reset the flag below lives
+// in localStorage (survives browser restarts) and the page starts on the CPU; WebGPU is
+// only retried after an explicit click. The click's permission is single-use and is
+// consumed *before* touching the GPU, so a restored/reloaded tab can never retry by itself.
 const GPU_LOST_KEY = "raytracer-rs:gpu-lost";
+const TRY_GPU_KEY = "raytracer-rs:try-gpu-once";
 const SAFE_MODE_SCALE = 0.5;
 const SAFE_MODE_CLEAR_MS = 30000;
 
 function gpuLostBefore() {
   try {
-    return sessionStorage.getItem(GPU_LOST_KEY) !== null;
+    return localStorage.getItem(GPU_LOST_KEY) !== null;
   } catch (_) {
     return false;
   }
@@ -48,11 +56,32 @@ function gpuLostBefore() {
 
 function setGpuLostFlag(on) {
   try {
-    if (on) sessionStorage.setItem(GPU_LOST_KEY, String(Date.now()));
-    else sessionStorage.removeItem(GPU_LOST_KEY);
+    if (on) localStorage.setItem(GPU_LOST_KEY, String(Date.now()));
+    else localStorage.removeItem(GPU_LOST_KEY);
+    sessionStorage.removeItem(GPU_LOST_KEY); // legacy location
   } catch (_) {
     /* storage unavailable (private mode): ignore */
   }
+}
+
+/// Read and immediately clear the one-shot "user clicked Try WebGPU" permission.
+function consumeTryGpuOnce() {
+  try {
+    const v = sessionStorage.getItem(TRY_GPU_KEY) !== null;
+    sessionStorage.removeItem(TRY_GPU_KEY);
+    return v;
+  } catch (_) {
+    return false;
+  }
+}
+
+function requestGpuRetry() {
+  try {
+    sessionStorage.setItem(TRY_GPU_KEY, "1");
+  } catch (_) {
+    /* ignore */
+  }
+  window.location.reload();
 }
 
 function showGpuLostOverlay(message) {
@@ -66,7 +95,8 @@ function showGpuLostOverlay(message) {
   const detail = document.createElement("p");
   detail.textContent =
     "This usually means the GPU took too long on a frame and the OS reset the driver " +
-    "(Windows TDR). Reloading will restart in safe mode (lower resolution, 1 sample per frame). " +
+    "(Windows TDR). Reloading switches to the CPU renderer; you can then retry WebGPU in safe mode " +
+    "(lower resolution, 1 sample per frame) with a button. " +
     "If WebGPU stays unavailable after reloading, the browser has blocked it for this site " +
     "after the crash: fully close and reopen the browser to re-enable it.";
   const reason = document.createElement("p");
@@ -74,7 +104,7 @@ function showGpuLostOverlay(message) {
   reason.textContent = message ? `Details: ${message}` : "";
   const btn = document.createElement("button");
   btn.className = "btn btn-primary";
-  btn.textContent = "Reload in safe mode";
+  btn.textContent = "Reload (CPU mode)";
   btn.addEventListener("click", () => window.location.reload());
   const diag = document.createElement("a");
   diag.className = "btn";
@@ -167,7 +197,9 @@ async function main() {
   await init(WASM_URL);
   init_panic_hook();
 
-  const safeMode = gpuLostBefore() && !forceCpu;
+  const tryGpuOnce = consumeTryGpuOnce(); // consumed before any GPU work
+  const gpuPaused = gpuLostBefore() && !tryGpuOnce && !forceCpu;
+  const safeMode = gpuLostBefore() && tryGpuOnce && !forceCpu;
   if (safeMode) {
     els.scaleSlider.value = String(Math.min(parseFloat(els.scaleSlider.value), SAFE_MODE_SCALE));
     els.scaleValue.textContent = `${Math.round(parseFloat(els.scaleSlider.value) * 100)}%`;
@@ -188,12 +220,16 @@ async function main() {
   let sceneSwitching = false;
   let pendingPngSave = false;
   let activeSceneId = initialScene;
-  let fallbackReason = forceCpu ? "forced via ?backend=cpu" : "WebGPU unavailable";
+  let fallbackReason = forceCpu
+    ? "forced via ?backend=cpu"
+    : gpuPaused
+      ? "WebGPU paused after a GPU reset on this device"
+      : "WebGPU unavailable";
 
   const initialAssets = await loadSceneAssets(initialScene);
 
   let gpuAdapterLabel = "";
-  if (!forceCpu && navigator.gpu) {
+  if (!forceCpu && !gpuPaused && navigator.gpu) {
     try {
       const probeAdapter = await navigator.gpu.requestAdapter({
         powerPreference: "high-performance",
@@ -251,6 +287,15 @@ async function main() {
     els.backendBanner.textContent = `Backend: CPU (${numWorkers} Web Workers — ${fallbackReason})`;
     els.backendBanner.className = "banner banner-cpu";
     els.adapterInfo.textContent = `${numWorkers} WASM Workers`;
+    if (gpuPaused) {
+      const retry = document.createElement("button");
+      retry.className = "btn btn-primary";
+      retry.textContent = "Try WebGPU (safe mode)";
+      retry.style.marginLeft = "0.75rem";
+      retry.title = "Retry GPU rendering at half resolution, 1 sample per frame";
+      retry.addEventListener("click", requestGpuRetry);
+      els.backendBanner.after(retry);
+    }
 
     setLoading(true, `Starting ${numWorkers} CPU Web Workers…`);
     cpuCtx2d = els.canvas.getContext("2d");

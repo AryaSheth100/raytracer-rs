@@ -24,18 +24,19 @@
     <h1>raytracer-rs GPU diagnostics</h1>
     <p class="note">
       Runs each GPU stage on its own to find which one hangs on your GPU/driver. Progress is saved
-      before every step. <strong>If your screen flickers or the GPU resets, fully close and reopen the
-      browser, then open this page again</strong>: the step that was running is recorded as the culprit
-      and the remaining steps continue.
+      before every step, and <strong>nothing runs until you click</strong>. If a step makes the browser
+      freeze or the GPU reset, fully close and reopen the browser and open this page again: the step
+      that was running is recorded as the culprit. Then click the next step.
     </p>
     <p id="status" class="run">Starting…</p>
     <canvas id="diag-canvas" width="320" height="180"></canvas>
     <table>
-      <thead><tr><th>#</th><th>Step</th><th>Result</th></tr></thead>
+      <thead><tr><th>#</th><th>Step</th><th>Result</th><th></th></tr></thead>
       <tbody id="rows"></tbody>
     </table>
     <p>
-      <button class="btn btn-primary" id="copy-btn">Copy report</button>
+      <button class="btn btn-primary" id="next-btn">Run next pending step</button>
+      <button class="btn" id="copy-btn">Copy report</button>
       <button class="btn" id="reset-btn">Restart diagnostics</button>
       <a href="./" class="btn">Back to demo</a>
     </p>

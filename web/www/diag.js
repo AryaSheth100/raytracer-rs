@@ -1,6 +1,10 @@
 // GPU diagnostics: run each GPU stage in isolation to find which one hangs on a given
 // GPU/driver/browser. Progress is saved to localStorage *before* each step, so if a step
 // hangs the GPU (OS driver reset) the next page load records that step as the culprit.
+//
+// Nothing runs on page load. A GPU hang can freeze the whole browser, which may then
+// restore or reload this tab; auto-running the next step would hang it again in a loop.
+// Every step therefore needs an explicit click.
 import init, { WebGpuViewer, init_panic_hook, set_gpu_kernel_variant } from "./pkg/raytracer_web.js";
 
 const KEY = "raytracer-rs:diag:v3";
@@ -62,8 +66,14 @@ function render(state) {
     const tr = document.createElement("tr");
     const cls = !r ? "" : r.ok ? "ok" : "bad";
     const text = !r ? (state.running === s.id ? "running…" : "pending") : r.text;
-    tr.innerHTML = `<td>${i + 1}</td><td>${s.label}</td><td class="${cls}"></td>`;
-    tr.lastChild.textContent = text;
+    tr.innerHTML = `<td>${i + 1}</td><td>${s.label}</td><td class="${cls}"></td><td></td>`;
+    tr.children[2].textContent = text;
+    const btn = document.createElement("button");
+    btn.className = "btn";
+    btn.textContent = r ? "Re-run" : "Run";
+    btn.disabled = busy;
+    btn.addEventListener("click", () => runOne(s));
+    tr.children[3].appendChild(btn);
     els.rows.appendChild(tr);
   });
   const lines = [
@@ -150,11 +160,48 @@ async function runStep(step) {
   }
 }
 
+let busy = false;
+let state = null;
+
+function setStatus(text, cls) {
+  els.status.textContent = text;
+  els.status.className = cls;
+}
+
+async function runOne(step) {
+  if (busy) return;
+  busy = true;
+  setStatus(`Running: ${step.label}…`, "run");
+  state.running = step.id;
+  save(state); // persisted BEFORE touching the GPU
+  render(state);
+  let result;
+  try {
+    result = await runStep(step);
+  } catch (err) {
+    result = { ok: false, text: `ERROR: ${err && err.message ? err.message : err}` };
+  }
+  state.results[step.id] = result;
+  state.running = null;
+  save(state);
+  busy = false;
+  render(state);
+  if (!result.ok && /DEVICE LOST|HUNG/.test(result.text)) {
+    setStatus(
+      "That step lost the GPU device. Fully close and reopen the browser before running another step.",
+      "bad"
+    );
+  } else {
+    const next = STEPS.find((s) => !state.results[s.id]);
+    setStatus(next ? `Done. Next pending step: ${next.label}` : "All steps done. Copy the report below.", "ok");
+  }
+}
+
 async function main() {
   await init("./pkg/raytracer_web_bg.wasm");
   init_panic_hook();
 
-  const state = load();
+  state = load();
   if (state.running) {
     state.results[state.running] = {
       ok: false,
@@ -184,32 +231,13 @@ async function main() {
   save(state);
   render(state);
 
-  for (const step of STEPS) {
-    if (state.results[step.id]) continue;
-    els.status.textContent = `Running: ${step.label}…`;
-    els.status.className = "run";
-    state.running = step.id;
-    save(state); // persisted BEFORE touching the GPU
-    render(state);
-    let result;
-    try {
-      result = await runStep(step);
-    } catch (err) {
-      result = { ok: false, text: `ERROR: ${err && err.message ? err.message : err}` };
-    }
-    state.results[step.id] = result;
-    state.running = null;
-    save(state);
-    render(state);
-    if (!result.ok && /DEVICE LOST|HUNG/.test(result.text)) {
-      els.status.textContent =
-        "A step lost the GPU device. Fully close and reopen the browser, then open this page again to continue.";
-      els.status.className = "bad";
-      return;
-    }
-  }
-  els.status.textContent = "Done. Copy the report below.";
-  els.status.className = "ok";
+  const next = STEPS.find((s) => !state.results[s.id]);
+  setStatus(
+    next
+      ? `Ready. Click "Run" on a step (next pending: ${next.label}). Nothing runs automatically.`
+      : "All steps done. Copy the report below.",
+    "ok"
+  );
 }
 
 document.getElementById("copy-btn").addEventListener("click", async () => {
@@ -219,6 +247,10 @@ document.getElementById("copy-btn").addEventListener("click", async () => {
   } catch (_) {
     document.execCommand("copy");
   }
+});
+document.getElementById("next-btn").addEventListener("click", () => {
+  const next = STEPS.find((s) => !state.results[s.id]);
+  if (next) runOne(next);
 });
 document.getElementById("reset-btn").addEventListener("click", () => {
   localStorage.removeItem(KEY);
