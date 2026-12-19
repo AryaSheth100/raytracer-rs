@@ -1,7 +1,7 @@
 //! Zero-dependency Wavefront `.obj` and `.mtl` parser.
 
 use crate::bsdf::Material;
-use crate::image::Texture;
+use crate::image::{BumpKind, BumpMap, Texture};
 use crate::vec3::{Color, Point, Vec3};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -31,6 +31,8 @@ pub struct ObjMesh {
     pub textures: Vec<Texture>,
     pub texture_paths: Vec<String>,
     pub material_names: Vec<String>,
+    /// Optional bump/normal map per entry of `textures` (empty = none anywhere).
+    pub texture_bumps: Vec<Option<BumpMap>>,
 }
 
 #[derive(Clone, Debug)]
@@ -45,6 +47,8 @@ struct MtlEntry {
     illum: u32,
     map_kd: Option<String>,
     map_d: Option<String>,
+    /// `map_bump` / `bump` (height map) or `norm` (tangent-space normal map) + strength.
+    bump: Option<(String, BumpKind, f64)>,
 }
 
 impl Default for MtlEntry {
@@ -60,6 +64,7 @@ impl Default for MtlEntry {
             illum: 2,
             map_kd: None,
             map_d: None,
+            bump: None,
         }
     }
 }
@@ -171,6 +176,7 @@ struct ParsedMtl {
     material: Material,
     map_kd: Option<PathBuf>,
     map_d: Option<PathBuf>,
+    bump: Option<(PathBuf, BumpKind, f64)>,
 }
 
 fn parse_mtl_str(
@@ -192,6 +198,12 @@ fn parse_mtl_str(
                     material,
                     map_kd: kd_rel.map(|r| mtl_dir.join(r)),
                     map_d: d_rel.map(|r| mtl_dir.join(r)),
+                    // Bump maps only apply to non-emissive, non-dielectric surfaces.
+                    bump: if matches!(material, Material::Lambertian { .. } | Material::Metal { .. }) {
+                        entry.bump.as_ref().map(|(r, k, s)| (mtl_dir.join(r), *k, *s))
+                    } else {
+                        None
+                    },
                 },
             );
         }
@@ -249,6 +261,19 @@ fn parse_mtl_str(
             "map_d" => {
                 let rest = line["map_d".len()..].trim();
                 cur.map_d = parse_map_filename(rest);
+            }
+            "map_bump" | "bump" | "map_Bump" | "norm" => {
+                let rest = line[cmd.len()..].trim();
+                let kind = if cmd == "norm" { BumpKind::Normal } else { BumpKind::Height };
+                // `-bm <mult>` scales the bump; default 1.
+                let toks: Vec<&str> = rest.split_ascii_whitespace().collect();
+                let strength = toks
+                    .iter()
+                    .position(|t| *t == "-bm")
+                    .and_then(|i| toks.get(i + 1))
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(1.0);
+                cur.bump = parse_map_filename(rest).map(|f| (f, kind, strength));
             }
             _ => {}
         }
@@ -453,6 +478,7 @@ fn parse_rtmesh_bytes(bytes: &[u8]) -> Result<ObjMesh, String> {
         textures: Vec::new(),
         texture_paths: Vec::new(),
         material_names: Vec::new(),
+        texture_bumps: Vec::new(),
     })
 }
 
@@ -474,7 +500,10 @@ fn parse_obj_bytes(
     let mut mat_name_ids: HashMap<String, usize> = HashMap::new();
     let mut textures: Vec<Texture> = Vec::new();
     let mut texture_paths: Vec<String> = Vec::new();
-    let mut tex_cache: HashMap<(Option<PathBuf>, Option<PathBuf>), (usize, bool)> = HashMap::new();
+    let mut texture_bumps: Vec<Option<BumpMap>> = Vec::new();
+    type TexKey = (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>);
+    let mut tex_cache: HashMap<TexKey, (usize, bool)> = HashMap::new();
+    let mut bump_cache: HashMap<PathBuf, usize> = HashMap::new();
 
     let default_mat = Material::Lambertian {
         albedo: Color::new(0.7, 0.7, 0.7),
@@ -627,13 +656,20 @@ fn parse_obj_bytes(
                         Some(p) => load_asset(p)?.map(|b| (p.clone(), b)),
                         None => None,
                     };
-                    if kd_bytes.is_none() && d_bytes.is_none() {
+                    let bump = match pm.bump.as_ref() {
+                        Some((p, kind, strength)) => {
+                            load_asset(p)?.map(|b| (p.clone(), b, *kind, *strength))
+                        }
+                        None => None,
+                    };
+                    if kd_bytes.is_none() && d_bytes.is_none() && bump.is_none() {
                         active_tex = None;
                         active_has_alpha = false;
                     } else {
                         let key = (
                             kd_bytes.as_ref().map(|(p, _)| p.clone()),
                             d_bytes.as_ref().map(|(p, _)| p.clone()),
+                            bump.as_ref().map(|(p, ..)| p.clone()),
                         );
                         if let Some(&(id, ha)) = tex_cache.get(&key) {
                             active_tex = Some(id);
@@ -660,11 +696,37 @@ fn parse_obj_bytes(
                                         true,
                                     )
                                 }
-                                (None, None) => unreachable!(),
+                                // Bump map without a colour map: a 1x1 white base texture
+                                // anchors the bump (the material colour stays as is).
+                                (None, None) => (
+                                    Texture {
+                                        width: 1,
+                                        height: 1,
+                                        rgba_srgb: vec![255, 255, 255, 255],
+                                    },
+                                    "white".to_string(),
+                                    false,
+                                ),
                             };
                             let id = textures.len();
                             textures.push(tex);
                             texture_paths.push(label_path);
+                            texture_bumps.push(None);
+                            if let Some((bp, bb, kind, strength)) = bump {
+                                let bump_id = match bump_cache.get(&bp) {
+                                    Some(&b) => b,
+                                    None => {
+                                        let t = Texture::parse(&bb, &bp)?;
+                                        let b = textures.len();
+                                        textures.push(t);
+                                        texture_paths.push(bp.to_string_lossy().into_owned());
+                                        texture_bumps.push(None);
+                                        bump_cache.insert(bp, b);
+                                        b
+                                    }
+                                };
+                                texture_bumps[id] = Some(BumpMap { tex: bump_id, kind, strength });
+                            }
                             tex_cache.insert(key, (id, ha));
                             active_tex = Some(id);
                             active_has_alpha = ha;
@@ -681,11 +743,15 @@ fn parse_obj_bytes(
         }
     }
 
+    if texture_bumps.iter().all(Option::is_none) {
+        texture_bumps.clear();
+    }
     Ok(ObjMesh {
         triangles,
         textures,
         texture_paths,
         material_names,
+        texture_bumps,
     })
 }
 
@@ -795,6 +861,7 @@ mod tests {
             Kd 0.6 0.2 0.1\n\
             Ks 0.05 0.05 0.05\n\
             map_Kd textures\\brick.png\n\
+            map_bump -bm 0.5 textures/brick_bump.png\n\
             newmtl leaf\n\
             Kd 1.0 1.0 1.0\n\
             map_Kd textures\\leaf.png\n\
@@ -819,9 +886,13 @@ mod tests {
                 material: Material::Lambertian { albedo },
                 map_kd: Some(p),
                 map_d: None,
+                bump: Some((bp, kind, strength)),
             } => {
                 assert!((albedo.x - 0.6).abs() < 1e-12);
                 assert!(p.ends_with("assets/sponza/textures/brick.png"));
+                assert!(bp.ends_with("assets/sponza/textures/brick_bump.png"));
+                assert_eq!(*kind, BumpKind::Height);
+                assert!((strength - 0.5).abs() < 1e-12, "-bm parsed");
             }
             other => panic!("unexpected matte mapping: {other:?}"),
         }
