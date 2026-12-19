@@ -11,12 +11,12 @@ Constraints that apply to every item:
 - Every rendering feature must work on the web build (WebGPU) unless it is inherently native.
 
 ## Phase A: quick wins (Claude)
-- [ ] A1. **Max Bounces slider** (1–30) next to Rays per Pixel; persisted; reset on change.
-- [ ] A2. **Shareable links**: scene, environment, camera pose, settings encoded in the URL;
+- [x] A1. **Max Bounces slider** (1–30) next to Rays per Pixel; persisted; reset on change.
+- [x] A2. **Shareable links**: scene, environment, camera pose, settings encoded in the URL;
       "Copy Link" button; opening a link restores the view.
-- [ ] A3. **Render-to-target**: "Stop at N samples" (Off / 64 / 256 / 1024 / 4096); pauses
+- [x] A3. **Render-to-target**: "Stop at N samples" (Off / 64 / 256 / 1024 / 4096); pauses
       tracing when reached and shows a "Done" state; Save PNG remains available.
-- [ ] A4. **Depth-of-field controls**: aperture slider + focus distance; click-to-focus picks
+- [x] A4. **Depth-of-field controls**: aperture slider + focus distance; click-to-focus picks
       the distance under the cursor (GPU depth AOV readback / CPU ray cast).
 
 ## Phase B: rendering features (agy agents, verified by Claude)

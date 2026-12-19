@@ -45,6 +45,8 @@
             <div id="progress-bar" class="progress-bar"></div>
           </div>
         </div>
+        <div id="focus-reticle" class="focus-reticle" aria-hidden="true"></div>
+        <div id="toast" class="toast" role="status" aria-live="polite"></div>
         <!-- Floating frosted status capsule -->
         <div class="hud-stats" aria-live="off">
           <div class="stat"><span class="stat-label">Samples</span><strong id="stat-spp">0</strong></div>
@@ -128,12 +130,44 @@
                 <span style="--i: 0">Auto</span><span style="--i: 1">1</span><span style="--i: 2">2</span><span style="--i: 3">4</span><span style="--i: 4">8</span><span style="--i: 5">16</span><span style="--i: 6">32</span>
               </div>
             </div>
+            <div class="row row-stacked">
+              <div class="slider-header">
+                <label for="bounces-slider">Max Bounces</label>
+                <span id="bounces-value">30</span>
+              </div>
+              <input type="range" id="bounces-slider" min="1" max="30" step="1" value="30" />
+            </div>
             <div class="row">
               <label for="denoise-toggle">Denoiser</label>
               <input type="checkbox" id="denoise-toggle" class="switch" role="switch" />
             </div>
           </div>
-          <p class="group-footer">Rays per pixel sets how many light paths each pixel traces every frame: more rays clean up the image faster at a lower frame rate. Auto adapts to your GPU. MIS combines light and material sampling; the denoiser cleans up low sample counts.</p>
+          <p class="group-footer">Rays per pixel sets how many light paths each pixel traces every frame: more rays clean up the image faster at a lower frame rate. Max bounces limits how often light reflects; glass and indirect light need more. MIS combines light and material sampling; the denoiser cleans up low sample counts.</p>
+        </section>
+
+        <section class="group">
+          <h2 class="group-header">Camera</h2>
+          <div class="group-card">
+            <div class="row">
+              <label for="dof-toggle">Depth of Field</label>
+              <input type="checkbox" id="dof-toggle" class="switch" role="switch" />
+            </div>
+            <div class="row row-stacked dof-dependent" id="aperture-group">
+              <div class="slider-header">
+                <label for="aperture-slider">Aperture</label>
+                <span id="aperture-value">35%</span>
+              </div>
+              <input type="range" id="aperture-slider" min="1" max="100" step="1" value="35" />
+            </div>
+            <div class="row row-stacked dof-dependent" id="focus-group">
+              <div class="slider-header">
+                <label for="focus-slider">Focus Distance</label>
+                <span id="focus-value">—</span>
+              </div>
+              <input type="range" id="focus-slider" min="-4" max="4" step="0.01" value="0" />
+            </div>
+          </div>
+          <p class="group-footer">With depth of field on, click the image to focus on that point.</p>
         </section>
 
         <section class="group">
@@ -172,11 +206,29 @@
         </section>
 
         <section class="group">
+          <h2 class="group-header">Output</h2>
+          <div class="group-card">
+            <div class="row">
+              <label for="target-select">Stop At</label>
+              <div class="popup popup-inline">
+                <select id="target-select">
+                  <option value="0">Never</option>
+                  <option value="64">64 samples</option>
+                  <option value="256">256 samples</option>
+                  <option value="1024">1,024 samples</option>
+                  <option value="4096">4,096 samples</option>
+                </select>
+              </div>
+            </div>
+          </div>
           <div class="button-row">
             <button id="save-png-btn" class="btn btn-primary" type="button">Save PNG</button>
-            <button id="reset-btn" class="btn" type="button">Reset View</button>
+            <button id="copy-link-btn" class="btn" type="button">Copy Link</button>
           </div>
-          <button id="fullscreen-btn" class="btn btn-block" type="button">Fullscreen</button>
+          <div class="button-row">
+            <button id="reset-btn" class="btn" type="button">Reset View</button>
+            <button id="fullscreen-btn" class="btn" type="button">Fullscreen</button>
+          </div>
         </section>
 
         <section class="group">

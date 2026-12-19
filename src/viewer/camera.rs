@@ -312,6 +312,77 @@ impl CameraController {
         changed
     }
 
+    /// Serializable camera pose and lens (used for shareable links):
+    /// `[pos.x, pos.y, pos.z, yaw, pitch, focus_distance, vfov_deg, aperture, orbit_mode]`.
+    pub fn state(&self) -> [f64; 9] {
+        [
+            self.position.x,
+            self.position.y,
+            self.position.z,
+            self.yaw,
+            self.pitch,
+            self.orbit_distance,
+            self.vfov_deg,
+            self.aperture,
+            if self.orbit_mode { 1.0 } else { 0.0 },
+        ]
+    }
+
+    /// Restore a state produced by [`Self::state`]. Invalid input (wrong length, non-finite
+    /// values) is ignored and returns `false`; otherwise returns `true`.
+    pub fn set_state(&mut self, s: &[f64]) -> bool {
+        if s.len() < 9 || s.iter().take(9).any(|v| !v.is_finite()) {
+            return false;
+        }
+        self.position = Point::new(s[0], s[1], s[2]);
+        self.yaw = s[3];
+        self.pitch = s[4].clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD);
+        self.orbit_distance = s[5].clamp(1e-3, 1e7);
+        self.vfov_deg = s[6].clamp(1.0, 170.0);
+        self.aperture = s[7].clamp(0.0, self.orbit_distance);
+        self.orbit_mode = s[8] >= 0.5;
+        self.target = self.position + self.forward() * self.orbit_distance;
+        true
+    }
+
+    /// Distance of the plane in perfect focus (the thin-lens camera focuses at the
+    /// look-at distance). Keeps the view direction; in orbit mode the orbit centre moves to
+    /// the new focus point.
+    pub fn set_focus_distance(&mut self, distance: f64) -> bool {
+        if !distance.is_finite() || distance <= 0.0 {
+            return false;
+        }
+        let d = distance.clamp(1e-3, 1e7);
+        let changed = (d - self.orbit_distance).abs() > 1e-9 * d.max(1.0);
+        self.orbit_distance = d;
+        self.target = self.position + self.forward() * d;
+        changed
+    }
+
+    /// Convert a distance measured along the primary ray through pixel `(x, y)` of a
+    /// `width` x `height` image into the axial depth the thin-lens focus plane uses
+    /// (distance along the view direction). Off-centre pixels have longer rays, so
+    /// focusing on the ray distance would put the focal plane behind the clicked point.
+    pub fn ray_distance_to_focus_depth(&self, distance: f64, x: u32, y: u32, width: u32, height: u32) -> f64 {
+        let cam = self.to_camera();
+        let s = (x as f64 + 0.5) / width.max(1) as f64;
+        let t = (height as f64 - 1.0 - y as f64 + 0.5) / height.max(1) as f64;
+        let dir = (cam.lower_left + cam.horizontal * s + cam.vertical * t - cam.origin).unit();
+        let fwd = (cam.at - cam.origin).unit();
+        distance * dir.dot(fwd).max(0.0)
+    }
+
+    /// Lens diameter in world units (0 = pinhole, everything sharp).
+    pub fn set_aperture(&mut self, aperture: f64) -> bool {
+        if !aperture.is_finite() {
+            return false;
+        }
+        let a = aperture.clamp(0.0, self.orbit_distance);
+        let changed = (a - self.aperture).abs() > 1e-12;
+        self.aperture = a;
+        changed
+    }
+
     pub fn toggle_orbit(&mut self) -> bool {
         if !self.orbit_mode {
             self.target = self.position + self.forward() * self.orbit_distance;
@@ -339,6 +410,54 @@ impl CameraController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_state_round_trips_and_rejects_garbage() {
+        let cam = Camera::new(Point::new(1.0, 2.0, 3.0), Point::new(4.0, 1.0, -2.0), 40.0, 1.5, 0.1);
+        let mut a = CameraController::from_camera(&cam);
+        a.orbit_mode = true;
+        let st = a.state();
+        let mut b = CameraController::from_camera(&Camera::new(
+            Point::new(0.0, 0.0, 0.0),
+            Point::new(0.0, 0.0, -1.0),
+            60.0,
+            1.5,
+            0.0,
+        ));
+        assert!(b.set_state(&st));
+        assert_eq!(b.state(), st);
+        let (ca, cb) = (a.to_camera(), b.to_camera());
+        assert!((ca.origin - cb.origin).length() < 1e-9 && (ca.at - cb.at).length() < 1e-9);
+        assert!(!b.set_state(&[1.0, 2.0]));
+        assert!(!b.set_state(&[f64::NAN; 9]));
+        assert_eq!(b.state(), st, "invalid input leaves the camera unchanged");
+    }
+
+    #[test]
+    fn focus_distance_moves_focal_plane_not_view() {
+        let cam = Camera::new(Point::new(0.0, 1.0, 5.0), Point::new(0.0, 1.0, 0.0), 40.0, 1.0, 0.2);
+        let mut c = CameraController::from_camera(&cam);
+        let fwd = c.forward();
+        assert!(c.set_focus_distance(2.0));
+        assert!((c.to_camera().at - (Point::new(0.0, 1.0, 5.0) + fwd * 2.0)).length() < 1e-9);
+        assert!((c.forward() - fwd).length() < 1e-12, "view direction unchanged");
+        assert!(!c.set_focus_distance(-1.0) && !c.set_focus_distance(f64::NAN));
+        assert!(c.set_aperture(0.05) && (c.aperture - 0.05).abs() < 1e-12);
+        assert!(c.set_aperture(100.0) && c.aperture <= c.orbit_distance, "aperture clamped");
+    }
+
+    #[test]
+    fn ray_distance_converts_to_axial_focus_depth() {
+        let cam = Camera::new(Point::new(0.0, 0.0, 0.0), Point::new(0.0, 0.0, -5.0), 60.0, 1.0, 0.0);
+        let c = CameraController::from_camera(&cam);
+        // Centre pixel of an odd-sized image: ray is the optical axis, depth unchanged.
+        assert!((c.ray_distance_to_focus_depth(4.0, 50, 50, 101, 101) - 4.0).abs() < 1e-9);
+        // Corner pixel: axial depth = distance * cos(angle to the axis) < distance.
+        let corner = c.ray_distance_to_focus_depth(4.0, 0, 0, 101, 101);
+        let half = (30.0f64).to_radians().tan();
+        let expected = 4.0 / (1.0 + 2.0 * (half * 100.0 / 101.0).powi(2)).sqrt();
+        assert!((corner - expected).abs() < 1e-6, "{corner} vs {expected}");
+    }
 
     #[test]
     fn camera_controller_preserves_initial_pose() {

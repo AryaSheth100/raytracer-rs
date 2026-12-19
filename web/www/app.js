@@ -30,6 +30,20 @@ const els = {
   exposureValue: document.getElementById("exposure-value"),
   scaleSlider: document.getElementById("scale-slider"),
   raysSlider: document.getElementById("rays-slider"),
+  bouncesSlider: document.getElementById("bounces-slider"),
+  bouncesValue: document.getElementById("bounces-value"),
+  dofToggle: document.getElementById("dof-toggle"),
+  apertureSlider: document.getElementById("aperture-slider"),
+  apertureValue: document.getElementById("aperture-value"),
+  apertureGroup: document.getElementById("aperture-group"),
+  focusSlider: document.getElementById("focus-slider"),
+  focusValue: document.getElementById("focus-value"),
+  focusGroup: document.getElementById("focus-group"),
+  targetSelect: document.getElementById("target-select"),
+  copyLinkBtn: document.getElementById("copy-link-btn"),
+  focusReticle: document.getElementById("focus-reticle"),
+  toast: document.getElementById("toast"),
+  hud: document.querySelector(".hud-stats"),
   raysValue: document.getElementById("rays-value"),
   resSelect: document.getElementById("res-select"),
   scaleGroup: document.getElementById("scale-group"),
@@ -283,6 +297,27 @@ const RES_KEY = "raytracer-rs:resolution";
 const RAYS_KEY = "raytracer-rs:rays-per-pixel";
 const RAYS_STEPS = [0, 1, 2, 4, 8, 16, 32];
 const CPU_MAX_RAYS = 8;
+
+// --- Max bounces / render target / depth of field / share links -------------------------
+const BOUNCES_KEY = "raytracer-rs:max-bounces";
+// Aperture slider 1..100 maps to a lens diameter of 0.15% .. 15% of the focus distance, so
+// the amount of blur means the same thing in a 0.5-unit dragon scene and in Sponza.
+const APERTURE_SCALE = 0.0015;
+// Render target ("Stop At"): 0 = never. Module-level so the HUD can show the done state.
+let renderTarget = 0;
+
+function formatDistance(d) {
+  if (!Number.isFinite(d) || d <= 0) return "—";
+  return d < 10 ? d.toFixed(2) : d < 1000 ? d.toFixed(1) : d.toFixed(0);
+}
+
+let toastTimer = 0;
+function showToast(text) {
+  els.toast.textContent = text;
+  els.toast.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => els.toast.classList.remove("show"), 1600);
+}
 const MAX_FIT_WIDTH = 3840;
 const CPU_MAX_PIXELS = 1920 * 1080;
 const resLimits = { maxPixels: 1280 * 720, maxDim: 8192 }; // conservative until known
@@ -340,7 +375,9 @@ function saveCanvasPng(canvas, sceneId, spp) {
 }
 
 function updateStatsUi(stats) {
-  els.statSpp.textContent = String(stats.spp);
+  const done = renderTarget > 0 && stats.spp >= renderTarget;
+  els.statSpp.textContent = done ? `${stats.spp} ✓` : String(stats.spp);
+  els.hud.classList.toggle("done", done);
   els.statFps.textContent = stats.fps.toFixed(1);
   els.statMrays.textContent = `${stats.mrays_per_sec.toFixed(2)} Mrays/s`;
   els.statMode.textContent = stats.orbit_mode ? "orbit" : "fly";
@@ -568,6 +605,12 @@ async function main() {
 
     function dispatchCpuPass() {
       if (sceneSwitching || pendingWorkers > 0) return;
+      if (renderTarget > 0) {
+        const st = cpuCoord.stats();
+        const reached = st.spp >= renderTarget;
+        st.free();
+        if (reached) return; // render target reached: stay idle until reset / target change
+      }
       const generation = cpuCoord.generation();
       const passIdx = cpuCoord.pass_idx();
       const integratorId = cpuCoord.integrator_id();
@@ -778,6 +821,209 @@ async function main() {
   applyRays(false);
   els.raysSlider.addEventListener("input", () => applyRays(true));
 
+  const params0 = new URLSearchParams(window.location.search);
+  const kickCpu = () => {
+    if (backendMode === "cpu" && pendingWorkers === 0) main._cpuHooks.dispatchCpuPass();
+  };
+
+  // Max bounces (1..30): restarts accumulation; remembered.
+  function applyBounces(fromUser) {
+    const n = Math.min(30, Math.max(1, parseInt(els.bouncesSlider.value, 10) || 30));
+    els.bouncesValue.textContent = String(n);
+    activeController().set_max_depth(n);
+    if (fromUser && !safeMode) {
+      try { localStorage.setItem(BOUNCES_KEY, String(n)); } catch (_) { /* ignore */ }
+    }
+  }
+  {
+    let saved = params0.get("bounces");
+    if (saved === null) {
+      try { saved = localStorage.getItem(BOUNCES_KEY); } catch (_) { /* ignore */ }
+    }
+    const n = parseInt(saved ?? "30", 10);
+    els.bouncesSlider.value = String(Number.isFinite(n) ? Math.min(30, Math.max(1, n)) : 30);
+  }
+  applyBounces(false);
+  els.bouncesSlider.addEventListener("input", () => applyBounces(true));
+
+  // Render target ("Stop At").
+  function applyTarget() {
+    renderTarget = Math.max(0, parseInt(els.targetSelect.value, 10) || 0);
+    if (backendMode === "webgpu") gpuViewer.set_target_spp(renderTarget);
+    else kickCpu(); // resume if the new target is higher than what is accumulated
+  }
+  els.targetSelect.addEventListener("change", applyTarget);
+
+  // Depth of field: aperture is a fraction of the focus distance; focus is a log slider
+  // around the scene's default focus distance.
+  let sceneFocus0 = 1;
+  let focusDragging = false;
+  const camState = () => Array.from(activeController().camera_state());
+  function apertureFrac() {
+    return (parseInt(els.apertureSlider.value, 10) || 1) * APERTURE_SCALE;
+  }
+  function refreshDofUi() {
+    const on = els.dofToggle.checked;
+    els.apertureGroup.classList.toggle("disabled", !on);
+    els.focusGroup.classList.toggle("disabled", !on);
+    els.apertureValue.textContent = `${els.apertureSlider.value}%`;
+    const st = camState();
+    els.focusValue.textContent = formatDistance(st[5]);
+    if (!focusDragging) {
+      const v = Math.log2(Math.max(1e-9, st[5]) / sceneFocus0);
+      els.focusSlider.value = String(Math.min(4, Math.max(-4, v)));
+    }
+  }
+  function applyDof() {
+    const focus = camState()[5];
+    activeController().set_aperture(els.dofToggle.checked ? apertureFrac() * focus : 0);
+    refreshDofUi();
+  }
+  // Read the lens state of a freshly loaded scene (its default focus becomes the slider's centre).
+  function syncDofFromScene() {
+    const st = camState();
+    sceneFocus0 = st[5] > 0 ? st[5] : 1;
+    els.dofToggle.checked = st[7] > 1e-9;
+    if (st[7] > 1e-9) {
+      els.apertureSlider.value = String(Math.min(100, Math.max(1, Math.round(st[7] / st[5] / APERTURE_SCALE))));
+    }
+    refreshDofUi();
+  }
+  syncDofFromScene();
+  els.dofToggle.addEventListener("change", applyDof);
+  els.apertureSlider.addEventListener("input", applyDof);
+  els.focusSlider.addEventListener("pointerdown", () => { focusDragging = true; });
+  window.addEventListener("pointerup", () => { focusDragging = false; });
+  els.focusSlider.addEventListener("input", () => {
+    const focus = sceneFocus0 * 2 ** parseFloat(els.focusSlider.value);
+    activeController().set_focus_distance(focus);
+    if (els.dofToggle.checked) activeController().set_aperture(apertureFrac() * focus);
+    els.focusValue.textContent = formatDistance(focus);
+  });
+  // Click-to-focus resolves asynchronously on the GPU; keep the UI and the relative aperture
+  // in step with the camera.
+  setInterval(() => {
+    if (sceneSwitching || !els.dofToggle.checked) return;
+    const st = camState();
+    const want = apertureFrac() * st[5];
+    if (Math.abs(st[7] - want) > 1e-6 * Math.max(1, want)) activeController().set_aperture(want);
+    refreshDofUi();
+  }, 200);
+
+  // Click (no drag) on the image with depth of field on: focus on that point.
+  {
+    let down = null;
+    const pick = (clientX, clientY) => {
+      if (!els.dofToggle.checked) return;
+      const rect = els.canvas.getBoundingClientRect();
+      const px = Math.floor(((clientX - rect.left) / rect.width) * els.canvas.width);
+      const py = Math.floor(((clientY - rect.top) / rect.height) * els.canvas.height);
+      if (px < 0 || py < 0 || px >= els.canvas.width || py >= els.canvas.height) return;
+      if (backendMode === "webgpu") {
+        gpuViewer.request_focus_at(px, py);
+      } else if (cpuCoord.focus_at(px, py) > 0) {
+        applyDof();
+      }
+      const wrap = els.viewportWrap.getBoundingClientRect();
+      els.focusReticle.style.left = `${clientX - wrap.left}px`;
+      els.focusReticle.style.top = `${clientY - wrap.top}px`;
+      els.focusReticle.classList.remove("show");
+      void els.focusReticle.offsetWidth; // restart the animation
+      els.focusReticle.classList.add("show");
+    };
+    els.viewportWrap.addEventListener("pointerdown", (e) => {
+      if (e.button === 0) down = { x: e.clientX, y: e.clientY, t: performance.now() };
+    });
+    els.viewportWrap.addEventListener("pointerup", (e) => {
+      if (!down) return;
+      const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
+      const quick = performance.now() - down.t < 400;
+      down = null;
+      if (moved < 5 && quick && e.target === els.canvas) pick(e.clientX, e.clientY);
+    });
+  }
+
+  // Shareable links: scene, environment, resolution, sampling settings and the exact camera.
+  function buildShareUrl() {
+    const url = new URL(window.location.href);
+    url.search = "";
+    const q = url.searchParams;
+    q.set("scene", activeSceneId);
+    if (activeEnvChoice && activeEnvChoice !== "default") q.set("env", activeEnvChoice);
+    q.set("res", els.resSelect.value);
+    if (els.resSelect.value === "fit") q.set("scale", els.scaleSlider.value);
+    q.set("rays", String(RAYS_STEPS[parseInt(els.raysSlider.value, 10)] ?? 0));
+    q.set("bounces", els.bouncesSlider.value);
+    q.set("int", els.integratorSelect.value);
+    q.set("dn", els.denoiseToggle.checked ? "1" : "0");
+    q.set("exp", parseFloat(els.exposureSlider.value).toFixed(1));
+    if (renderTarget > 0) q.set("stop", String(renderTarget));
+    q.set("cam", camState().map((v) => Number(v.toPrecision(7))).join(","));
+    return url.toString();
+  }
+  els.copyLinkBtn.addEventListener("click", async () => {
+    const link = buildShareUrl();
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(link);
+      ok = true;
+    } catch (_) {
+      const ta = document.createElement("textarea");
+      ta.value = link;
+      document.body.appendChild(ta);
+      ta.select();
+      try { ok = document.execCommand("copy"); } catch (_) { ok = false; }
+      ta.remove();
+    }
+    els.copyLinkBtn.dataset.link = link; // exposed for tests / manual copying
+    showToast(ok ? "Link Copied" : "Copy failed: link is in the address bar");
+    if (!ok) window.history.replaceState(null, "", link);
+  });
+
+  // Apply settings from a shared link (URL parameters win over remembered preferences).
+  {
+    const int = params0.get("int");
+    if (int && [...els.integratorSelect.options].some((o) => o.value === int)) {
+      els.integratorSelect.value = int;
+      els.integratorSelect.dispatchEvent(new Event("change"));
+    }
+    if (params0.get("dn") === "1" || params0.get("dn") === "0") {
+      els.denoiseToggle.checked = params0.get("dn") === "1";
+      els.denoiseToggle.dispatchEvent(new Event("change"));
+    }
+    const exp = parseFloat(params0.get("exp"));
+    if (Number.isFinite(exp)) {
+      els.exposureSlider.value = String(Math.min(4, Math.max(-4, exp)));
+      els.exposureSlider.dispatchEvent(new Event("input"));
+    }
+    const rays = parseInt(params0.get("rays"), 10);
+    if (RAYS_STEPS.includes(rays)) {
+      els.raysSlider.value = String(RAYS_STEPS.indexOf(rays));
+      applyRays(false);
+    }
+    const stop = params0.get("stop");
+    if (stop && [...els.targetSelect.options].some((o) => o.value === stop)) {
+      els.targetSelect.value = stop;
+    }
+    applyTarget();
+    const scl = parseFloat(params0.get("scale"));
+    if (Number.isFinite(scl) && els.resSelect.value === "fit") {
+      els.scaleSlider.value = String(Math.min(2, Math.max(0.25, scl)));
+      els.scaleSlider.dispatchEvent(new Event("input"));
+    }
+    const cam = (params0.get("cam") || "").split(",").map(Number);
+    if (cam.length === 9 && cam.every(Number.isFinite)) {
+      if (activeController().set_camera_state(new Float64Array(cam))) {
+        els.dofToggle.checked = cam[7] > 1e-9;
+        if (cam[7] > 1e-9) {
+          els.apertureSlider.value = String(Math.min(100, Math.max(1, Math.round(cam[7] / cam[5] / APERTURE_SCALE))));
+        }
+        refreshDofUi();
+        kickCpu();
+      }
+    }
+  }
+
   els.resSelect.addEventListener("change", () => {
     if (!safeMode) {
       try { localStorage.setItem(RES_KEY, els.resSelect.value); } catch (_) { /* ignore */ }
@@ -870,6 +1116,7 @@ async function main() {
       }
       activeSceneId = nextScene;
       activeEnvChoice = nextEnv;
+      syncDofFromScene();
     } catch (err) {
       console.error("Failed to switch scene:", err);
       alert(`Failed to load scene ${nextScene}: ${err}`);

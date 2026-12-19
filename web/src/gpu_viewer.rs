@@ -25,6 +25,9 @@ pub struct WebGpuViewer {
     max_spp_per_frame: u32,
     /// User-selected rays per pixel per frame (None = adaptive). Kept across scene switches.
     fixed_spp: Option<u32>,
+    /// User-selected max bounces and render target, kept across scene switches.
+    max_depth: u32,
+    target_spp: Option<u32>,
     /// Time of frames skipped because the GPU was busy; added to the next rendered frame so
     /// FPS and Mrays/s are measured over real elapsed time.
     skipped_dt_ms: f64,
@@ -206,6 +209,8 @@ impl WebGpuViewer {
             height: h,
             max_spp_per_frame: WEB_MAX_SPP_PER_FRAME,
             fixed_spp: None,
+            max_depth: ViewerConfig::default().max_depth,
+            target_spp: None,
             skipped_dt_ms: 0.0,
             device_lost,
             device_lost_message,
@@ -241,9 +246,45 @@ impl WebGpuViewer {
         self.app.set_trace_enabled(enabled);
     }
 
-    /// Diagnostics: maximum path depth (restarts accumulation).
+    /// Maximum bounces per path (1..=64); restarts accumulation. Kept across scene switches.
     pub fn set_max_depth(&mut self, max_depth: u32) {
-        self.app.set_max_depth(max_depth);
+        self.max_depth = max_depth.clamp(1, 64);
+        self.app.set_max_depth(self.max_depth);
+    }
+
+    /// `[pos.xyz, yaw, pitch, focus_distance, vfov, aperture, orbit]` for shareable links.
+    pub fn camera_state(&self) -> Vec<f64> {
+        self.app.camera_state().to_vec()
+    }
+
+    /// Restore a camera state from a shareable link; restarts accumulation.
+    pub fn set_camera_state(&mut self, state: &[f64]) -> bool {
+        self.app.set_camera_state(state)
+    }
+
+    /// Lens diameter in world units (0 = no depth of field).
+    pub fn set_aperture(&mut self, aperture: f64) {
+        self.app.set_aperture(aperture);
+    }
+
+    /// Focal-plane distance in world units.
+    pub fn set_focus_distance(&mut self, distance: f64) {
+        self.app.set_focus_distance(distance);
+    }
+
+    /// Click-to-focus at a render-pixel coordinate (resolved over the next frames).
+    pub fn request_focus_at(&mut self, x: u32, y: u32) {
+        self.app.request_focus_at(x, y);
+    }
+
+    /// Render-to-target: stop tracing at `spp` samples per pixel (0 = never stop).
+    pub fn set_target_spp(&mut self, spp: u32) {
+        self.target_spp = (spp > 0).then_some(spp);
+        self.app.set_target_spp(self.target_spp);
+    }
+
+    pub fn target_reached(&self) -> bool {
+        self.app.target_reached()
     }
 
     /// Submitted frames the GPU has not finished yet.
@@ -309,6 +350,7 @@ impl WebGpuViewer {
             exposure_ev,
             max_spp_per_frame: self.max_spp_per_frame,
             fixed_spp: self.fixed_spp,
+            max_depth: self.max_depth,
             ..Default::default()
         };
 
@@ -324,6 +366,7 @@ impl WebGpuViewer {
             config,
         )
         .map_err(|e| JsValue::from_str(&e))?;
+        self.app.set_target_spp(self.target_spp);
         Ok(())
     }
 

@@ -160,6 +160,18 @@ pub struct ViewerApp {
     /// (its readback slot may still be in flight), so the ray delta between two snapshots
     /// spans several frames and must be divided by all of their time, not one frame's.
     stats_dt_pending_ms: f64,
+    /// Render-to-target: stop tracing once this many samples per pixel are accumulated.
+    target_spp: Option<u32>,
+    /// Click-to-focus: pixel whose primary-hit depth should become the focus distance.
+    focus_pick: Option<(u32, u32)>,
+    /// 16-byte readback of one pixel's (albedo_sum, depth_sum) accumulation entry.
+    focus_slot: ReadbackSlot,
+    /// Samples accumulated when the focus readback was encoded (to turn sums into means).
+    focus_slot_spp: u32,
+    /// Generation of the focus readback (a reset in between invalidates it).
+    focus_slot_generation: u64,
+    /// Pixel of the pending focus readback (for the ray-to-axial depth conversion).
+    focus_slot_pixel: (u32, u32),
 }
 
 /// Largest user-selectable fixed samples (camera rays) per pixel per frame. Every sample is
@@ -205,6 +217,7 @@ impl ViewerApp {
         );
 
         let timestamps = TimestampProfiler::new(renderer.device(), renderer.queue());
+        let renderer_device_for_focus = &renderer.device().clone();
         let stats_slots = [
             ReadbackSlot::new(renderer.device(), "viewer-stats-0", 8),
             ReadbackSlot::new(renderer.device(), "viewer-stats-1", 8),
@@ -241,6 +254,12 @@ impl ViewerApp {
             frames_in_flight: Arc::new(AtomicU32::new(0)),
             trace_enabled: true,
             stats_dt_pending_ms: 0.0,
+            target_spp: None,
+            focus_pick: None,
+            focus_slot: ReadbackSlot::new(renderer_device_for_focus, "viewer-focus", 16),
+            focus_slot_spp: 0,
+            focus_slot_generation: 0,
+            focus_slot_pixel: (0, 0),
             last_gpu_trace_ms: None,
             last_gpu_denoise_ms: None,
         })
@@ -266,6 +285,53 @@ impl ViewerApp {
     /// True when the host should skip this frame (GPU still busy with earlier frames).
     pub fn gpu_busy(&self) -> bool {
         self.gpu_frames_in_flight() >= MAX_FRAMES_IN_FLIGHT
+    }
+
+    /// Camera pose and lens as `[pos.xyz, yaw, pitch, focus_distance, vfov, aperture, orbit]`.
+    pub fn camera_state(&self) -> [f64; 9] {
+        self.logic.camera.state()
+    }
+
+    /// Restore a camera state (e.g. from a shareable link). Restarts accumulation.
+    pub fn set_camera_state(&mut self, state: &[f64]) -> bool {
+        let ok = self.logic.camera.set_state(state);
+        if ok {
+            self.logic.needs_reset = true;
+        }
+        ok
+    }
+
+    /// Lens diameter in world units (0 = no depth of field). Restarts accumulation.
+    pub fn set_aperture(&mut self, aperture: f64) {
+        if self.logic.camera.set_aperture(aperture) {
+            self.logic.needs_reset = true;
+        }
+    }
+
+    /// Distance of the focal plane. Restarts accumulation.
+    pub fn set_focus_distance(&mut self, distance: f64) {
+        if self.logic.camera.set_focus_distance(distance) {
+            self.logic.needs_reset = true;
+        }
+    }
+
+    /// Focus on whatever is visible at pixel `(x, y)`: its primary-hit depth is read back
+    /// from the accumulation buffer on a following frame and becomes the focus distance.
+    pub fn request_focus_at(&mut self, x: u32, y: u32) {
+        if x < self.width && y < self.height {
+            self.focus_pick = Some((x, y));
+        }
+    }
+
+    /// Render-to-target: stop tracing at `spp` accumulated samples per pixel (`None` = never).
+    pub fn set_target_spp(&mut self, spp: Option<u32>) {
+        self.target_spp = spp.filter(|&n| n > 0);
+    }
+
+    /// True when a render target is set and has been reached.
+    pub fn target_reached(&self) -> bool {
+        self.target_spp
+            .is_some_and(|t| self.renderer.total_samples() >= t)
     }
 
     /// Fixed samples (camera rays) per pixel per frame, or `None` for adaptive pacing.
@@ -412,6 +478,31 @@ impl ViewerApp {
     fn harvest_ready_readbacks(&mut self) {
         let _ = self.renderer.device().poll(wgpu::PollType::Poll);
 
+        if self.focus_slot.in_flight && self.focus_slot.ready.load(Ordering::Acquire) {
+            self.focus_slot.in_flight = false;
+            self.focus_slot.ready.store(false, Ordering::Release);
+            if let Ok(view) = self.focus_slot.buf.slice(..).get_mapped_range() {
+                let words: &[f32] = bytemuck::cast_slice(&view);
+                let depth_sum = words[3] as f64;
+                drop(view);
+                self.focus_slot.buf.unmap();
+                let spp = self.focus_slot_spp.max(1) as f64;
+                let ray_depth = depth_sum / spp;
+                // depth 0 = sky / nothing hit: keep the current focus.
+                if self.focus_slot_generation == self.generation && ray_depth > 1e-6 {
+                    let (px, py) = self.focus_slot_pixel;
+                    let depth = self.logic.camera.ray_distance_to_focus_depth(
+                        ray_depth,
+                        px,
+                        py,
+                        self.width,
+                        self.height,
+                    );
+                    self.set_focus_distance(depth);
+                }
+            }
+        }
+
         if let Some(ref mut ts) = self.timestamps {
             for slot in &mut ts.slots {
                 if slot.in_flight && slot.ready.load(Ordering::Acquire) {
@@ -516,7 +607,14 @@ impl ViewerApp {
                 None
             }
         });
-        let spp_this_frame = if self.trace_enabled {
+        // Render-to-target: only trace the samples still missing, then stop tracing (the
+        // display and denoiser keep presenting the finished image).
+        let remaining = self
+            .target_spp
+            .map(|t| t.saturating_sub(self.renderer.total_samples()))
+            .unwrap_or(u32::MAX);
+        let requested_spp = requested_spp.min(remaining);
+        let spp_this_frame = if self.trace_enabled && requested_spp > 0 {
             self.renderer
                 .encode_samples(&mut encoder, requested_spp, ts_trace_writes)
         } else {
@@ -592,8 +690,33 @@ impl ViewerApp {
             copy_stats = true;
         }
 
+        // Click-to-focus: copy the picked pixel's (albedo_sum, depth_sum) entry once it has
+        // at least one sample. Layout: 3 vec4<f32> per pixel; entry 1 holds depth_sum in .w.
+        let mut copy_focus = false;
+        if let Some((fx, fy)) = self.focus_pick {
+            let spp = self.renderer.total_samples();
+            if spp > 0 && !self.focus_slot.in_flight {
+                let pixel = fy as u64 * self.width as u64 + fx as u64;
+                encoder.copy_buffer_to_buffer(
+                    self.renderer.accum_buffer(),
+                    (pixel * 3 + 1) * 16,
+                    &self.focus_slot.buf,
+                    0,
+                    16,
+                );
+                self.focus_slot_spp = spp;
+                self.focus_slot_generation = self.generation;
+                self.focus_slot_pixel = (fx, fy);
+                self.focus_pick = None;
+                copy_focus = true;
+            }
+        }
+
         let gpu_backlog = self.gpu_frames_in_flight() >= MAX_FRAMES_IN_FLIGHT;
         self.renderer.queue().submit(Some(encoder.finish()));
+        if copy_focus {
+            self.focus_slot.arm_map();
+        }
         self.frames_in_flight.fetch_add(1, Ordering::AcqRel);
         let in_flight = Arc::clone(&self.frames_in_flight);
         self.renderer.queue().on_submitted_work_done(move || {

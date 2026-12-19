@@ -43,6 +43,8 @@ pub struct CpuCoordinator {
     prev_pass_rays: u64,
     ema_fps: f64,
     ema_mrays: f64,
+    /// Maximum path length sent to the workers (camera_params[9]).
+    max_depth: u32,
 }
 
 #[wasm_bindgen]
@@ -101,6 +103,7 @@ impl CpuCoordinator {
             prev_pass_rays: 0,
             ema_fps: 0.0,
             ema_mrays: 0.0,
+            max_depth: 30,
         })
     }
 
@@ -214,7 +217,65 @@ impl CpuCoordinator {
             cam.vfov_deg,
             cam.aspect,
             cam.aperture,
+            self.max_depth as f64,
         ]
+    }
+
+    /// Maximum bounces per path (1..=64). Restarts accumulation.
+    pub fn set_max_depth(&mut self, depth: u32) {
+        let d = depth.clamp(1, 64);
+        if d != self.max_depth {
+            self.max_depth = d;
+            self.logic.needs_reset = true;
+        }
+    }
+
+    /// `[pos.xyz, yaw, pitch, focus_distance, vfov, aperture, orbit]` (shareable links).
+    pub fn camera_state(&self) -> Vec<f64> {
+        self.logic.camera.state().to_vec()
+    }
+
+    pub fn set_camera_state(&mut self, state: &[f64]) -> bool {
+        let ok = self.logic.camera.set_state(state);
+        if ok {
+            self.logic.needs_reset = true;
+        }
+        ok
+    }
+
+    pub fn set_aperture(&mut self, aperture: f64) {
+        if self.logic.camera.set_aperture(aperture) {
+            self.logic.needs_reset = true;
+        }
+    }
+
+    pub fn set_focus_distance(&mut self, distance: f64) {
+        if self.logic.camera.set_focus_distance(distance) {
+            self.logic.needs_reset = true;
+        }
+    }
+
+    /// Click-to-focus: use the accumulated primary-hit depth at pixel `(x, y)`.
+    /// Returns the new focus distance, or 0 if nothing is there yet (or sky).
+    pub fn focus_at(&mut self, x: u32, y: u32) -> f64 {
+        if x >= self.width || y >= self.height {
+            return 0.0;
+        }
+        let n = self.row_samples[y as usize];
+        if n == 0 {
+            return 0.0;
+        }
+        let ray_depth = self.depth_sum[(y * self.width + x) as usize] / n as f64;
+        let depth = self
+            .logic
+            .camera
+            .ray_distance_to_focus_depth(ray_depth, x, y, self.width, self.height);
+        if depth > 1e-6 {
+            self.set_focus_distance(depth);
+            depth
+        } else {
+            0.0
+        }
     }
 
     /// Ingest one worker's interleaved row results (`j = start_row, start_row + stride, ...`).
@@ -585,7 +646,12 @@ impl CpuWorker {
         let mut rgb_sums = vec![0.0f32; row_count * w * 3];
         let mut aov_flat = vec![0.0f32; row_count * w * 8];
         let mut local_rays = 0u64;
-        let depth = 30u32;
+        // Optional 10th camera parameter: max bounces (older callers send 9).
+        let depth = cam_params
+            .get(9)
+            .copied()
+            .filter(|d| d.is_finite() && *d >= 1.0)
+            .map_or(30, |d| (d as u32).min(64));
         let spp = spp.max(1);
 
         let mut out_row = 0usize;
