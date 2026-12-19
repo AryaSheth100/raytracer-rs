@@ -1097,3 +1097,54 @@ kbd {
   opacity: 1;
   transform: translate(-50%, 0);
 }
+
+/* ---------- glTF drag-and-drop ---------- */
+.drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.28);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  backdrop-filter: blur(12px) saturate(140%);
+  animation: fade-in 0.15s var(--ease);
+}
+
+.drop-overlay.hidden {
+  display: none;
+}
+
+.drop-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 34px 48px;
+  border: 2px dashed rgba(255, 255, 255, 0.7);
+  border-radius: 20px;
+  background: var(--hud-bg);
+  color: #fff;
+  text-align: center;
+}
+
+.drop-card strong {
+  font-size: 17px;
+  font-weight: 600;
+}
+
+.drop-card span {
+  font-size: 12px;
+  color: rgba(235, 235, 245, 0.7);
+}
+
+.drop-icon {
+  width: 44px;
+  height: 44px;
+  margin-bottom: 6px;
+  border-radius: 10px;
+  background: linear-gradient(145deg, #5e5ce6, #0a84ff 50%, #64d2ff);
+  -webkit-mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M12 2 3 7v10l9 5 9-5V7l-9-5Zm0 2.3 6.7 3.7L12 11.7 5.3 8 12 4.3ZM5 9.7l6 3.3v6.6l-6-3.3V9.7Zm8 9.9V13l6-3.3v6.6l-6 3.3Z' fill='black'/></svg>") center / contain no-repeat;
+  mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M12 2 3 7v10l9 5 9-5V7l-9-5Zm0 2.3 6.7 3.7L12 11.7 5.3 8 12 4.3ZM5 9.7l6 3.3v6.6l-6-3.3V9.7Zm8 9.9V13l6-3.3v6.6l-6 3.3Z' fill='black'/></svg>") center / contain no-repeat;
+}

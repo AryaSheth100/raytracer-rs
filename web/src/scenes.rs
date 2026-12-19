@@ -92,6 +92,30 @@ pub fn build_scene(
     env_override: Option<&str>,
 ) -> Result<BuiltWebScene, String> {
     if let Some(bundle) = rtscene_bytes {
+        // A model the user dropped onto the page: glTF + browser-decoded images (RTGL).
+        if raytracer_rs::gltf::is_rtgl(bundle) {
+            let (gltf, images) = raytracer_rs::gltf::unpack_rtgl(bundle)?;
+            let mesh = raytracer_rs::gltf::parse_gltf(
+                &gltf,
+                std::path::Path::new("."),
+                &mut |_| Ok(None),
+                &images,
+            )?;
+            let (mut scene, camera) =
+                raytracer_rs::scene::showcase_scene_from_mesh(mesh, aspect, accel)?;
+            if env_override != Some("sky") {
+                if let Some(bytes) = hdr_bytes {
+                    let env = Arc::new(EnvMap::parse_hdr(bytes)?);
+                    scene = scene.with_env(Some(env), 1.0);
+                }
+            }
+            return Ok(BuiltWebScene {
+                scene,
+                camera,
+                label: "custom model".to_string(),
+                default_exposure_ev: 0.0,
+            });
+        }
         let pass_hdr = match env_override {
             Some("sky") => None,
             _ => hdr_bytes,

@@ -81,6 +81,11 @@
                 </select>
               </div>
             </div>
+            <div class="row">
+              <span>Your Model</span>
+              <button id="open-model-btn" class="btn" type="button">Open glTF…</button>
+              <input id="model-input" type="file" accept=".glb,.gltf,.bin,.png,.jpg,.jpeg,.webp,.ktx2" multiple hidden />
+            </div>
             <div class="row row-stacked">
               <label for="env-select">Environment</label>
               <div class="popup">
@@ -95,6 +100,7 @@
               </div>
             </div>
           </div>
+          <p class="group-footer">Open or drag in any glTF 2.0 model (.glb or .gltf). It is rendered locally in your browser and never uploaded.</p>
         </section>
 
         <section class="group">
@@ -268,6 +274,14 @@
         </section>
       </aside>
     </main>
+  </div>
+
+  <div id="drop-overlay" class="drop-overlay hidden" aria-hidden="true">
+    <div class="drop-card">
+      <div class="drop-icon"></div>
+      <strong>Drop a glTF model</strong>
+      <span>.glb, or a .gltf with its .bin and textures</span>
+    </div>
   </div>
 
   <script type="module" src="./ui.js"></script>

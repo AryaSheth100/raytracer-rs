@@ -2178,6 +2178,61 @@ pub fn load_scene_file(
     })
 }
 
+/// A presentable scene for a single model (e.g. a glTF file dropped onto the web demo): the
+/// mesh, a large matte ground just below it, and a camera framing its bounding box from the
+/// front-right. Lighting comes from the environment the caller attaches.
+pub fn showcase_scene_from_mesh(
+    mesh: crate::obj::ObjMesh,
+    aspect: f64,
+    accel: AccelMode,
+) -> Result<(Scene, Camera), String> {
+    let (lo, hi) = crate::gltf::mesh_bounds(&mesh).ok_or("model contains no triangles")?;
+    let center = (lo + hi) * 0.5;
+    let radius = ((hi - lo).length() * 0.5).max(1e-4);
+    let vfov = 32.0f64;
+    // Fit the bounding sphere vertically (and horizontally for narrow viewports).
+    let half_v = (vfov.to_radians() * 0.5).tan();
+    let half = half_v.min(half_v * aspect);
+    let distance = radius / (half.atan().sin()) * 1.12;
+    let dir = Vec3::new(0.55, 0.32, 1.0).unit();
+    let camera = Camera::new(center + dir * distance, center, vfov, aspect, 0.0);
+
+    let mut tri_geoms = Vec::with_capacity(mesh.triangles.len());
+    let mut tri_attribs = Vec::with_capacity(mesh.triangles.len());
+    for t in mesh.triangles {
+        tri_geoms.push(TriGeom { p0: t.p0, p1: t.p1, p2: t.p2 });
+        tri_attribs.push(TriAttrib {
+            n0: t.n0,
+            n1: t.n1,
+            n2: t.n2,
+            uv0: t.uv0,
+            uv1: t.uv1,
+            uv2: t.uv2,
+            material: t.material,
+            tex_id: t.tex_id.map_or(NO_TEX, |i| i as u32),
+            has_alpha: t.has_alpha,
+        });
+    }
+    // Ground: a huge sphere whose top touches the model's lowest point (radius relative to
+    // the model so f32 precision stays fine for tiny and huge models alike).
+    let ground_r = radius * 400.0;
+    let spheres = vec![Sphere {
+        center: Point::new(center.x, lo.y - ground_r, center.z),
+        radius: ground_r,
+        material: Material::Lambertian { albedo: Color::new(0.55, 0.55, 0.57) },
+    }];
+    let scene = Scene::with_prims(
+        spheres,
+        tri_geoms,
+        tri_attribs,
+        mesh.textures,
+        mesh.texture_paths,
+        true,
+        accel,
+    );
+    Ok((scene, camera))
+}
+
 /// Load a scene from JSON text + a caller-provided asset byte loader (no filesystem access).
 pub fn load_scene_from_bytes<F>(
     json_text: &str,
@@ -2282,9 +2337,25 @@ fn load_scene_from_bytes_inner(
 
     if let Some(mesh_arr) = root.get("meshes") {
         for item in mesh_arr.as_array()? {
-            let obj_rel = item.get("obj").ok_or("mesh missing 'obj'")?.as_str()?;
+            let obj_rel = item
+                .get("obj")
+                .or_else(|| item.get("gltf"))
+                .ok_or("mesh missing 'obj' (or 'gltf')")?
+                .as_str()?;
             let obj_path = join_normalized(base_dir, obj_rel);
-            let mut mesh = if load_env_bytes {
+            let lower = obj_rel.to_ascii_lowercase();
+            let is_gltf = lower.ends_with(".glb") || lower.ends_with(".gltf");
+            let mut mesh = if is_gltf {
+                let resolved = if load_env_bytes {
+                    obj_path.clone()
+                } else {
+                    resolve_asset_path(base_dir, obj_rel)
+                };
+                let bytes = load_asset(&resolved)?
+                    .ok_or_else(|| format!("missing glTF asset {}", resolved.display()))?;
+                let dir = resolved.parent().unwrap_or(base_dir).to_path_buf();
+                crate::gltf::parse_gltf(&bytes, &dir, &mut |p| load_asset(p), &[])?
+            } else if load_env_bytes {
                 let obj_bytes = load_asset(&obj_path)?
                     .ok_or_else(|| format!("missing OBJ asset {}", obj_path.display()))?;
                 let obj_dir = obj_path.parent().unwrap_or(base_dir);

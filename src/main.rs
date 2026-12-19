@@ -376,7 +376,30 @@ fn load_configured_scene(
                 .and_then(|s| s.to_str())
                 .unwrap_or("scene")
                 .to_string();
-            if sf_path.ends_with(".rtscene") {
+            let lower = sf_path.to_ascii_lowercase();
+            if lower.ends_with(".glb") || lower.ends_with(".gltf") {
+                // Quick view of a single glTF model: auto-framed camera, ground plane and the
+                // studio HDRI (if downloaded; else the analytic sky).
+                let bytes = std::fs::read(sf_path)
+                    .unwrap_or_else(|e| panic!("failed to read glTF {sf_path}: {e}"));
+                let dir = Path::new(sf_path).parent().unwrap_or_else(|| Path::new("."));
+                let mesh = raytracer_rs::gltf::parse_gltf(
+                    &bytes,
+                    dir,
+                    &mut |p| match std::fs::read(p) {
+                        Ok(b) => Ok(Some(b)),
+                        Err(_) => Ok(None),
+                    },
+                    &[],
+                )
+                .unwrap_or_else(|e| panic!("failed to parse glTF {sf_path}: {e}"));
+                let (sc, cm) =
+                    raytracer_rs::scene::showcase_scene_from_mesh(mesh, aspect, scene_accel)
+                        .unwrap_or_else(|e| panic!("{sf_path}: {e}"));
+                let studio = Path::new("assets/studio_small_09_1k.hdr");
+                let env_p = studio.exists().then(|| studio.to_string_lossy().into_owned());
+                (sc, cm, env_p, 1.0, label, Some(0.0))
+            } else if sf_path.ends_with(".rtscene") {
                 let bytes = std::fs::read(sf_path)
                     .unwrap_or_else(|e| panic!("failed to read rtscene {sf_path}: {e}"));
                 let loaded = raytracer_rs::rtscene::load_rtscene_from_bytes(

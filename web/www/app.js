@@ -147,7 +147,11 @@ function showGpuLostOverlay(message) {
 }
 
 const BUILTIN_NO_BUNDLE = new Set(["demo", "cornell", "cornell-mesh", "materials", "bunny"]);
+// A glTF model the user opened or dropped: { name, rtgl } (see packGltfFiles).
+let customModel = null;
+
 const FALLBACK_DEFAULT_ENV = {
+  custom: "studio_small_09_1k.hdr",
   materials: "venice_sunset_1k.hdr",
   bunny: "venice_sunset_1k.hdr",
   breakfast_room: "kloofendal_48d_partly_cloudy_puresky_1k.hdr",
@@ -239,7 +243,10 @@ async function loadSceneAssets(sceneId, envChoice = "default") {
   let rtsceneBytes = undefined;
   let envOverride = "default";
 
-  if (!BUILTIN_NO_BUNDLE.has(sceneId)) {
+  if (sceneId === "custom") {
+    if (!customModel) throw new Error("No model opened");
+    rtsceneBytes = customModel.rtgl;
+  } else if (!BUILTIN_NO_BUNDLE.has(sceneId)) {
     const meta = manifestMap.get(sceneId);
     const label = meta ? `Downloading ${meta.title}` : `Downloading ${sceneId}`;
     rtsceneBytes = await fetchAssetBytes(
@@ -272,6 +279,134 @@ async function loadSceneAssets(sceneId, envChoice = "default") {
     }
   }
   return { hdrBytes, bunnyBytes, rtsceneBytes, envOverride };
+}
+
+// --- glTF import -------------------------------------------------------------------------
+// The page decodes every image with the browser (PNG, JPEG, WebP...), downsizes large ones so
+// all textures fit the GPU texture atlas, inlines external .bin buffers as data URIs, and
+// packs everything into an "RTGL" container the Rust loader understands
+// (see src/gltf.rs: unpack_rtgl). Nothing leaves the user's machine.
+const GLB_MAGIC = 0x46546c67;
+
+function dataUrlOf(bytes) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).replace(/^data:[^;]*;/, "data:application/octet-stream;"));
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(new Blob([bytes]));
+  });
+}
+
+async function bytesOfDataUri(uri) {
+  return new Uint8Array(await (await fetch(uri)).arrayBuffer());
+}
+
+async function packGltfFiles(fileList) {
+  const files = [...fileList];
+  const byName = new Map(files.map((f) => [f.name.toLowerCase(), f]));
+  const lookup = (uri) => byName.get(decodeURIComponent(uri).split(/[\\/]/).pop().toLowerCase());
+  const main = files.find((f) => /\.(glb|gltf)$/i.test(f.name));
+  if (!main) throw new Error("Choose a .glb or .gltf file");
+  let gltfBytes = new Uint8Array(await main.arrayBuffer());
+  let json = null;
+  let bin = null;
+  if (/\.glb$/i.test(main.name)) {
+    const dv = new DataView(gltfBytes.buffer, gltfBytes.byteOffset, gltfBytes.byteLength);
+    if (gltfBytes.byteLength < 20 || dv.getUint32(0, true) !== GLB_MAGIC) throw new Error("Not a valid .glb file");
+    let off = 12;
+    while (off + 8 <= gltfBytes.byteLength) {
+      const len = dv.getUint32(off, true);
+      const type = dv.getUint32(off + 4, true);
+      const data = gltfBytes.subarray(off + 8, off + 8 + len);
+      if (type === 0x4e4f534a) json = JSON.parse(new TextDecoder().decode(data));
+      else if (type === 0x004e4942 && !bin) bin = data;
+      off += 8 + len;
+    }
+    if (!json) throw new Error("GLB has no JSON chunk");
+  } else {
+    json = JSON.parse(new TextDecoder().decode(gltfBytes));
+    for (const b of json.buffers || []) {
+      if (b.uri && !b.uri.startsWith("data:")) {
+        const f = lookup(b.uri);
+        if (!f) throw new Error(`Missing ${b.uri}: open it together with the .gltf`);
+        b.uri = await dataUrlOf(new Uint8Array(await f.arrayBuffer()));
+      }
+    }
+    gltfBytes = new TextEncoder().encode(JSON.stringify(json));
+  }
+
+  const bufferCache = new Map();
+  const bufferBytes = async (i) => {
+    if (bufferCache.has(i)) return bufferCache.get(i);
+    const b = (json.buffers || [])[i];
+    const data = !b?.uri ? bin : await bytesOfDataUri(b.uri);
+    bufferCache.set(i, data);
+    return data;
+  };
+
+  const images = json.images || [];
+  const maxDim = images.length > 8 ? 1024 : 2048;
+  const decoded = [];
+  for (let i = 0; i < images.length; i++) {
+    setLoading(true, `Decoding textures… ${i + 1} / ${images.length}`, Math.round(((i + 1) / images.length) * 100));
+    const im = images[i];
+    let bytes = null;
+    let mime = im.mimeType || "";
+    try {
+      if (im.bufferView !== undefined) {
+        const bv = json.bufferViews[im.bufferView];
+        const buf = await bufferBytes(bv.buffer);
+        const o = bv.byteOffset || 0;
+        bytes = buf.subarray(o, o + bv.byteLength);
+      } else if (im.uri && im.uri.startsWith("data:")) {
+        mime = im.uri.slice(5, im.uri.indexOf(";"));
+        bytes = await bytesOfDataUri(im.uri);
+      } else if (im.uri) {
+        const f = lookup(im.uri);
+        if (!f) {
+          console.warn(`glTF image ${im.uri} not provided; using the material colour`);
+          continue;
+        }
+        bytes = new Uint8Array(await f.arrayBuffer());
+        mime = mime || f.type;
+      }
+      if (!bytes) continue;
+      const bmp = await createImageBitmap(new Blob([bytes], { type: mime }), {
+        colorSpaceConversion: "none",
+        premultiplyAlpha: "none",
+      });
+      const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
+      const w = Math.max(1, Math.round(bmp.width * scale));
+      const h = Math.max(1, Math.round(bmp.height * scale));
+      const canvas = new OffscreenCanvas(w, h);
+      const ctx = canvas.getContext("2d", { colorSpace: "srgb" });
+      ctx.drawImage(bmp, 0, 0, w, h);
+      bmp.close();
+      decoded.push({ index: i, w, h, rgba: ctx.getImageData(0, 0, w, h).data });
+    } catch (err) {
+      console.warn(`glTF image ${i} could not be decoded (${mime}):`, err);
+    }
+  }
+
+  let total = 16 + gltfBytes.byteLength;
+  for (const d of decoded) total += 12 + d.rgba.byteLength;
+  const out = new Uint8Array(total);
+  const dv = new DataView(out.buffer);
+  out.set([0x52, 0x54, 0x47, 0x4c], 0); // "RTGL"
+  dv.setUint32(4, 1, true);
+  dv.setUint32(8, gltfBytes.byteLength, true);
+  out.set(gltfBytes, 12);
+  let p = 12 + gltfBytes.byteLength;
+  dv.setUint32(p, decoded.length, true);
+  p += 4;
+  for (const d of decoded) {
+    dv.setUint32(p, d.index, true);
+    dv.setUint32(p + 4, d.w, true);
+    dv.setUint32(p + 8, d.h, true);
+    out.set(d.rgba, p + 12);
+    p += 12 + d.rgba.byteLength;
+  }
+  return { name: main.name, rtgl: out };
 }
 
 function setLoading(show, text = "Loading…", progressPct = null) {
@@ -968,6 +1103,10 @@ async function main() {
     return url.toString();
   }
   els.copyLinkBtn.addEventListener("click", async () => {
+    if (activeSceneId === "custom") {
+      showToast("Models you open are local and can't be shared by link");
+      return;
+    }
     const link = buildShareUrl();
     let ok = false;
     try {
@@ -1140,6 +1279,60 @@ async function main() {
         main._cpuHooks.dispatchCpuPass();
       }
     }
+  }
+
+  // Open / drop a glTF model.
+  async function openModel(files) {
+    if (sceneSwitching) return;
+    try {
+      setLoading(true, "Reading model…", null);
+      customModel = await packGltfFiles(files);
+    } catch (err) {
+      setLoading(false);
+      console.error("Could not open model:", err);
+      showToast(`Could not open model: ${err.message || err}`);
+      return;
+    }
+    let opt = els.sceneSelect.querySelector('option[value="custom"]');
+    if (!opt) {
+      opt = document.createElement("option");
+      opt.value = "custom";
+      els.sceneSelect.prepend(opt);
+    }
+    opt.textContent = `Your Model — ${customModel.name}`;
+    els.sceneSelect.value = "custom";
+    await switchSceneOrEnv("custom", els.envSelect.value, false);
+  }
+  const modelInput = document.getElementById("model-input");
+  document.getElementById("open-model-btn").addEventListener("click", () => modelInput.click());
+  modelInput.addEventListener("change", () => {
+    if (modelInput.files.length) openModel(modelInput.files);
+    modelInput.value = "";
+  });
+  {
+    const overlay = document.getElementById("drop-overlay");
+    let depth = 0;
+    const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
+    window.addEventListener("dragenter", (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      depth++;
+      overlay.classList.remove("hidden");
+    });
+    window.addEventListener("dragover", (e) => {
+      if (hasFiles(e)) e.preventDefault();
+    });
+    window.addEventListener("dragleave", () => {
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) overlay.classList.add("hidden");
+    });
+    window.addEventListener("drop", (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      depth = 0;
+      overlay.classList.add("hidden");
+      openModel(e.dataTransfer.files);
+    });
   }
 
   els.sceneSelect.addEventListener("change", () => {

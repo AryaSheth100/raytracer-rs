@@ -8,6 +8,7 @@ pub mod gpu;
 pub mod hdr;
 pub mod image;
 pub mod json;
+pub mod gltf;
 pub mod obj;
 pub mod rng;
 pub mod rtscene;
