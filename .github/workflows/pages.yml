@@ -17,9 +17,27 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      pages_enabled: ${{ steps.pages.outputs.enabled }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      # GitHub Pages must be enabled by a repo admin (Settings -> Pages ->
+      # Source: GitHub Actions). Until then the deploy API returns 404, so we
+      # still build the site (keeps the web build tested) but skip deploying
+      # instead of failing every push.
+      - name: Check whether GitHub Pages is enabled
+        id: pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh api "repos/${GITHUB_REPOSITORY}/pages" --jq '.build_type' 2>/dev/null | grep -qx workflow; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=GitHub Pages not enabled::Built the web demo but skipping deployment. A repo admin must set Settings -> Pages -> Source to 'GitHub Actions'."
+          fi
 
       - name: Setup Rust toolchain (wasm32)
         uses: dtolnay/rust-toolchain@stable
@@ -50,11 +68,13 @@ jobs:
         run: ./scripts/build_web.sh
 
       - name: Upload Pages artifact
+        if: steps.pages.outputs.enabled == 'true'
         uses: actions/upload-pages-artifact@v3
         with:
           path: web/dist
 
   deploy:
+    if: needs.build.outputs.pages_enabled == 'true'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
