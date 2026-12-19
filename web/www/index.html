@@ -2,163 +2,202 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>raytracer-rs — Interactive WebGPU &amp; WASM Path Tracer</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#1c1c1e" media="(prefers-color-scheme: dark)" />
+  <title>Path Tracer — raytracer-rs</title>
   <link rel="icon" href="data:," />
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
   <div class="app-shell">
-    <header class="topbar">
-      <div class="brand">
-        <span class="brand-title">raytracer-rs</span>
+    <!-- Unified toolbar (macOS window style) -->
+    <header class="toolbar">
+      <div class="toolbar-leading">
+        <div class="app-icon" aria-hidden="true"></div>
+        <div class="toolbar-titles">
+          <h1 class="toolbar-title">Path Tracer</h1>
+          <span class="toolbar-subtitle">raytracer-rs</span>
+        </div>
+      </div>
+      <div class="toolbar-center">
         <span id="backend-banner" class="banner banner-loading">Initializing backend…</span>
       </div>
-      <div class="header-links">
+      <div class="toolbar-trailing">
         <span id="adapter-info" class="adapter-info"></span>
-        <a
-          class="repo-link"
-          href="https://github.com/AryaSheth100/raytracer-rs"
-          target="_blank"
-          rel="noopener noreferrer"
-        >GitHub Repo ↗</a>
+        <a class="toolbar-button" href="https://github.com/AryaSheth100/raytracer-rs" target="_blank"
+           rel="noopener noreferrer">
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38v-1.33c-2.23.48-2.7-1.07-2.7-1.07-.36-.93-.89-1.17-.89-1.17-.73-.5.05-.49.05-.49.8.06 1.23.83 1.23.83.72 1.22 1.87.87 2.33.66.07-.52.28-.87.5-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+          <span>GitHub</span>
+        </a>
       </div>
     </header>
 
     <main class="workspace">
+      <!-- Viewport -->
       <section class="viewport-wrap" id="viewport-wrap">
-        <canvas id="rt-canvas" tabindex="0"></canvas>
+        <canvas id="rt-canvas" tabindex="0" aria-label="Path-traced image. Drag to look around."></canvas>
         <div id="loading-overlay" class="loading-overlay hidden">
-          <div class="spinner"></div>
+          <div class="spinner" aria-hidden="true"></div>
           <span id="loading-text">Loading scene…</span>
           <div id="progress-wrap" class="progress-wrap hidden">
             <div id="progress-bar" class="progress-bar"></div>
           </div>
         </div>
-        <div class="hud-stats">
-          <div class="stat-pill"><span class="stat-label">SPP</span><strong id="stat-spp">0</strong></div>
-          <div class="stat-pill"><span class="stat-label">FPS</span><strong id="stat-fps">0.0</strong></div>
-          <div class="stat-pill"><span class="stat-label">Throughput</span><strong id="stat-mrays">0.0 Mrays/s</strong></div>
-          <div class="stat-pill"><span class="stat-label">Resolution</span><strong id="stat-res">960×540</strong></div>
-          <div class="stat-pill"><span class="stat-label">Mode</span><strong id="stat-mode">fly</strong></div>
+        <!-- Floating frosted status capsule -->
+        <div class="hud-stats" aria-live="off">
+          <div class="stat"><span class="stat-label">Samples</span><strong id="stat-spp">0</strong></div>
+          <div class="stat"><span class="stat-label">FPS</span><strong id="stat-fps">0.0</strong></div>
+          <div class="stat"><span class="stat-label">Throughput</span><strong id="stat-mrays">0.0 Mrays/s</strong></div>
+          <div class="stat"><span class="stat-label">Resolution</span><strong id="stat-res">960×540</strong></div>
+          <div class="stat"><span class="stat-label">Camera</span><strong id="stat-mode">fly</strong></div>
         </div>
       </section>
 
-      <aside class="controls-panel">
-        <div class="control-group">
-          <label for="scene-select">Scene</label>
-          <select id="scene-select">
-            <option value="demo">Demo Spheres (built-in)</option>
-            <option value="cornell">Cornell Box (Spheres, built-in)</option>
-            <option value="cornell-mesh">Cornell Box (Mesh, built-in)</option>
-            <option value="materials">GGX Materials (HDRI, 1.4 MB)</option>
-            <option value="bunny">Stanford Bunny — 144k tris, 4.7 MB</option>
-            <option value="breakfast_room">Breakfast Room — 270k tris, 5.4 MB</option>
-            <option value="fireplace_room">Fireplace Room — 143k tris, 5.4 MB</option>
-            <option value="living_room">Living Room — 581k tris, 13.2 MB</option>
-            <option value="lost_empire">Lost Empire — 243k tris, 1.7 MB</option>
-            <option value="sportsCar">Sports Car — 300k tris, 2.8 MB</option>
-            <option value="mori_knob">Mori Knob Trio — 25k tris, 0.2 MB</option>
-            <option value="dragon">Stanford Dragon — 252k tris, 3.7 MB</option>
-          </select>
-        </div>
-
-        <div class="control-group">
-          <label for="env-select">Environment</label>
-          <select id="env-select">
-            <option value="default" selected>Scene Default</option>
-            <option value="venice_sunset_1k.hdr">Venice Sunset (1.4 MB)</option>
-            <option value="studio_small_09_1k.hdr">Studio Small 09 (1.5 MB)</option>
-            <option value="autumn_forest_04_1k.hdr">Autumn Forest 04 (1.9 MB)</option>
-            <option value="kloofendal_48d_partly_cloudy_puresky_1k.hdr">Kloofendal Pure Sky (1.4 MB)</option>
-            <option value="sky">Procedural Sky (Analytic)</option>
-          </select>
-        </div>
-
-        <div class="control-group">
-          <label for="integrator-select">Integrator (1 / 2 / 3)</label>
-          <select id="integrator-select">
-            <option value="mis" selected>MIS (NEE + BSDF)</option>
-            <option value="nee">NEE (Next-Event Est.)</option>
-            <option value="naive">Naive Path Tracing</option>
-          </select>
-        </div>
-
-        <div class="control-group checkbox-row">
-          <label for="denoise-toggle">À-trous Denoiser (F)</label>
-          <input type="checkbox" id="denoise-toggle" />
-        </div>
-
-        <div class="control-group">
-          <div class="slider-header">
-            <label for="exposure-slider">Exposure (+ / -)</label>
-            <span id="exposure-value">0.00 EV</span>
+      <!-- Inspector (inset grouped lists) -->
+      <aside class="inspector" aria-label="Settings">
+        <section class="group">
+          <h2 class="group-header">Scene</h2>
+          <div class="group-card">
+            <div class="row row-stacked">
+              <label for="scene-select">Scene</label>
+              <div class="popup">
+                <select id="scene-select">
+                  <option value="demo">Demo Spheres (built-in)</option>
+                  <option value="cornell">Cornell Box (Spheres, built-in)</option>
+                  <option value="cornell-mesh">Cornell Box (Mesh, built-in)</option>
+                  <option value="materials">GGX Materials (HDRI, 1.4 MB)</option>
+                  <option value="bunny">Stanford Bunny — 144k tris, 4.7 MB</option>
+                  <option value="breakfast_room">Breakfast Room — 270k tris, 5.4 MB</option>
+                  <option value="fireplace_room">Fireplace Room — 143k tris, 5.4 MB</option>
+                  <option value="living_room">Living Room — 581k tris, 13.2 MB</option>
+                  <option value="lost_empire">Lost Empire — 243k tris, 1.7 MB</option>
+                  <option value="sportsCar">Sports Car — 300k tris, 2.8 MB</option>
+                  <option value="mori_knob">Mori Knob Trio — 25k tris, 0.2 MB</option>
+                  <option value="dragon">Stanford Dragon — 252k tris, 3.7 MB</option>
+                </select>
+              </div>
+            </div>
+            <div class="row row-stacked">
+              <label for="env-select">Environment</label>
+              <div class="popup">
+                <select id="env-select">
+                  <option value="default" selected>Scene Default</option>
+                  <option value="venice_sunset_1k.hdr">Venice Sunset (1.4 MB)</option>
+                  <option value="studio_small_09_1k.hdr">Studio Small 09 (1.5 MB)</option>
+                  <option value="autumn_forest_04_1k.hdr">Autumn Forest 04 (1.9 MB)</option>
+                  <option value="kloofendal_48d_partly_cloudy_puresky_1k.hdr">Kloofendal Pure Sky (1.4 MB)</option>
+                  <option value="sky">Procedural Sky (Analytic)</option>
+                </select>
+              </div>
+            </div>
           </div>
-          <input type="range" id="exposure-slider" min="-4" max="4" step="0.1" value="0" />
-        </div>
+        </section>
 
-        <div class="control-group">
-          <label for="res-select">Resolution</label>
-          <select id="res-select">
-            <option value="fit">Fit window (sharp on HiDPI)</option>
-            <option value="640x360">640 × 360</option>
-            <option value="960x540">960 × 540</option>
-            <option value="1280x720">1280 × 720 (HD)</option>
-            <option value="1600x900">1600 × 900</option>
-            <option value="1920x1080">1920 × 1080 (Full HD)</option>
-            <option value="2560x1440">2560 × 1440 (QHD)</option>
-            <option value="3840x2160">3840 × 2160 (4K UHD)</option>
-          </select>
-        </div>
-
-        <div class="control-group" id="scale-group">
-          <div class="slider-header">
-            <label for="scale-slider">Render Scale (Fit window)</label>
-            <span id="scale-value">100%</span>
+        <section class="group">
+          <h2 class="group-header">Rendering</h2>
+          <div class="group-card">
+            <div class="row row-stacked">
+              <label id="integrator-label">Light Sampling</label>
+              <!-- Segmented control mirrors the (visually hidden) select used by app.js -->
+              <div class="segmented" id="integrator-segmented" role="radiogroup" aria-labelledby="integrator-label">
+                <button type="button" role="radio" data-value="mis">MIS</button>
+                <button type="button" role="radio" data-value="nee">NEE</button>
+                <button type="button" role="radio" data-value="naive">Naive</button>
+              </div>
+              <select id="integrator-select" class="visually-hidden" tabindex="-1" aria-hidden="true">
+                <option value="mis" selected>MIS (NEE + BSDF)</option>
+                <option value="nee">NEE (Next-Event Est.)</option>
+                <option value="naive">Naive Path Tracing</option>
+              </select>
+            </div>
+            <div class="row">
+              <label for="denoise-toggle">Denoiser</label>
+              <input type="checkbox" id="denoise-toggle" class="switch" role="switch" />
+            </div>
           </div>
-          <input type="range" id="scale-slider" min="0.25" max="2.0" step="0.05" value="1.0" />
-        </div>
+          <p class="group-footer">MIS combines light and material sampling. The À-trous denoiser cleans up low sample counts.</p>
+        </section>
 
-        <div class="button-row">
-          <button id="save-png-btn" class="btn btn-primary" type="button">Save PNG</button>
-          <button id="reset-btn" class="btn btn-secondary" type="button">Reset (R)</button>
-        </div>
-        <div class="button-row">
-          <button id="fullscreen-btn" class="btn btn-secondary" type="button">Fullscreen</button>
-        </div>
-
-        <div class="controls-help">
-          <h2>Controls</h2>
-          <ul>
-            <li><span>Drag / Touch</span><strong>Look / Orbit</strong></li>
-            <li><span>W A S D / Q E</span><strong>Move / Up-Down</strong></li>
-            <li><span>Scroll</span><strong>Move Speed</strong></li>
-            <li><span>O</span><strong>Fly / Orbit Mode</strong></li>
-            <li><span>F</span><strong>Toggle Denoiser</strong></li>
-            <li><span>1 / 2 / 3</span><strong>Integrator</strong></li>
-            <li><span>+ / -</span><strong>Exposure EV</strong></li>
-            <li><span>[ / ]</span><strong>Lens Aperture</strong></li>
-            <li><span>P / R</span><strong>Save PNG / Reset</strong></li>
-          </ul>
-        </div>
-
-        <details class="credits-details" id="credits-details">
-          <summary>Scene Credits &amp; Licenses</summary>
-          <div id="credits-list" class="credits-list">
-            <p><strong>Breakfast Room</strong> — Wig42, Morgan McGuire &amp; Benedikt Bitterli (CC BY 3.0, <a href="https://casual-effects.com/data/" target="_blank" rel="noopener noreferrer">McGuire Archive</a>)</p>
-            <p><strong>Fireplace Room</strong> — Wig42, Benedikt Bitterli, Nicholas Hull &amp; Morgan McGuire (CC BY 3.0, <a href="https://casual-effects.com/data/" target="_blank" rel="noopener noreferrer">McGuire Archive</a>)</p>
-            <p><strong>Living Room</strong> — Jay-Artist, Benedikt Bitterli, Nicholas Hull &amp; Morgan McGuire (CC BY 3.0, <a href="https://casual-effects.com/data/" target="_blank" rel="noopener noreferrer">McGuire Archive</a>)</p>
-            <p><strong>Lost Empire</strong> — Morgan McGuire (CC BY 3.0, <a href="https://casual-effects.com/data/" target="_blank" rel="noopener noreferrer">McGuire Archive</a>)</p>
-            <p><strong>Sports Car</strong> — Yasutoshi Mori &amp; Jamie Lesser (CC BY 4.0, <a href="https://casual-effects.com/data/" target="_blank" rel="noopener noreferrer">McGuire Archive</a>)</p>
-            <p><strong>Mori Knob Trio</strong> — Yasutoshi Mori, Kenny Jones &amp; Morgan McGuire (CC BY 3.0, <a href="https://casual-effects.com/data/" target="_blank" rel="noopener noreferrer">McGuire Archive</a>)</p>
-            <p><strong>Stanford Bunny &amp; Dragon</strong> — Stanford Computer Graphics Lab (<a href="https://graphics.stanford.edu/data/3Dscanrep/" target="_blank" rel="noopener noreferrer">Stanford Scan</a>)</p>
-            <p><strong>HDRI Environments</strong> — Venice Sunset, Studio Small 09, Autumn Forest 04, Kloofendal Pure Sky (<a href="https://polyhaven.com/hdris" target="_blank" rel="noopener noreferrer">Poly Haven, CC0</a>)</p>
+        <section class="group">
+          <h2 class="group-header">Image</h2>
+          <div class="group-card">
+            <div class="row row-stacked">
+              <div class="slider-header">
+                <label for="exposure-slider">Exposure</label>
+                <span id="exposure-value">0.00 EV</span>
+              </div>
+              <input type="range" id="exposure-slider" min="-4" max="4" step="0.1" value="0" />
+            </div>
+            <div class="row row-stacked">
+              <label for="res-select">Resolution</label>
+              <div class="popup">
+                <select id="res-select">
+                  <option value="fit">Fit Window (sharp on HiDPI)</option>
+                  <option value="640x360">640 × 360</option>
+                  <option value="960x540">960 × 540</option>
+                  <option value="1280x720">1280 × 720 (HD)</option>
+                  <option value="1600x900">1600 × 900</option>
+                  <option value="1920x1080">1920 × 1080 (Full HD)</option>
+                  <option value="2560x1440">2560 × 1440 (QHD)</option>
+                  <option value="3840x2160">3840 × 2160 (4K UHD)</option>
+                </select>
+              </div>
+            </div>
+            <div class="row row-stacked" id="scale-group">
+              <div class="slider-header">
+                <label for="scale-slider">Render Scale</label>
+                <span id="scale-value">100%</span>
+              </div>
+              <input type="range" id="scale-slider" min="0.25" max="2.0" step="0.05" value="1.0" />
+            </div>
           </div>
-        </details>
+        </section>
+
+        <section class="group">
+          <div class="button-row">
+            <button id="save-png-btn" class="btn btn-primary" type="button">Save PNG</button>
+            <button id="reset-btn" class="btn" type="button">Reset View</button>
+          </div>
+          <button id="fullscreen-btn" class="btn btn-block" type="button">Fullscreen</button>
+        </section>
+
+        <section class="group">
+          <h2 class="group-header">Keyboard Shortcuts</h2>
+          <div class="group-card shortcuts">
+            <div class="row"><span>Look / orbit</span><span><kbd>Drag</kbd></span></div>
+            <div class="row"><span>Move</span><span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> <kbd>Q</kbd><kbd>E</kbd></span></div>
+            <div class="row"><span>Move speed</span><span><kbd>Scroll</kbd></span></div>
+            <div class="row"><span>Fly / orbit mode</span><span><kbd>O</kbd></span></div>
+            <div class="row"><span>Denoiser</span><span><kbd>F</kbd></span></div>
+            <div class="row"><span>Light sampling</span><span><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd></span></div>
+            <div class="row"><span>Exposure</span><span><kbd>+</kbd><kbd>−</kbd></span></div>
+            <div class="row"><span>Aperture</span><span><kbd>[</kbd><kbd>]</kbd></span></div>
+            <div class="row"><span>Save / reset</span><span><kbd>P</kbd><kbd>R</kbd></span></div>
+          </div>
+        </section>
+
+        <section class="group">
+          <details class="credits-details group-card" id="credits-details">
+            <summary>Scene Credits &amp; Licenses</summary>
+            <div id="credits-list" class="credits-list">
+              <p><strong>Breakfast Room</strong> — Wig42, Morgan McGuire &amp; Benedikt Bitterli (CC BY 3.0, <a href="https://casual-effects.com/data/" target="_blank" rel="noopener noreferrer">McGuire Archive</a>)</p>
+              <p><strong>Fireplace Room</strong> — Wig42, Benedikt Bitterli, Nicholas Hull &amp; Morgan McGuire (CC BY 3.0, <a href="https://casual-effects.com/data/" target="_blank" rel="noopener noreferrer">McGuire Archive</a>)</p>
+              <p><strong>Living Room</strong> — Jay-Artist, Benedikt Bitterli, Nicholas Hull &amp; Morgan McGuire (CC BY 3.0, <a href="https://casual-effects.com/data/" target="_blank" rel="noopener noreferrer">McGuire Archive</a>)</p>
+              <p><strong>Lost Empire</strong> — Morgan McGuire (CC BY 3.0, <a href="https://casual-effects.com/data/" target="_blank" rel="noopener noreferrer">McGuire Archive</a>)</p>
+              <p><strong>Sports Car</strong> — Yasutoshi Mori &amp; Jamie Lesser (CC BY 4.0, <a href="https://casual-effects.com/data/" target="_blank" rel="noopener noreferrer">McGuire Archive</a>)</p>
+              <p><strong>Mori Knob Trio</strong> — Yasutoshi Mori, Kenny Jones &amp; Morgan McGuire (CC BY 3.0, <a href="https://casual-effects.com/data/" target="_blank" rel="noopener noreferrer">McGuire Archive</a>)</p>
+              <p><strong>Stanford Bunny &amp; Dragon</strong> — Stanford Computer Graphics Lab (<a href="https://graphics.stanford.edu/data/3Dscanrep/" target="_blank" rel="noopener noreferrer">Stanford Scan</a>)</p>
+              <p><strong>HDRI Environments</strong> — Venice Sunset, Studio Small 09, Autumn Forest 04, Kloofendal Pure Sky (<a href="https://polyhaven.com/hdris" target="_blank" rel="noopener noreferrer">Poly Haven, CC0</a>)</p>
+            </div>
+          </details>
+        </section>
       </aside>
     </main>
   </div>
 
+  <script type="module" src="./ui.js"></script>
   <script type="module" src="./app.js"></script>
 </body>
 </html>
