@@ -339,6 +339,12 @@ The [`web/`](web/) workspace crate compiles the exact same `ViewerApp`, `GpuRend
   - `assets/bunny.rtmesh` (72,027 vertices, 144,046 triangles): **3.30 MiB** raw (**1.69 MiB** gzipped)
   - `assets/venice_sunset_1k.hdr`: **1.37 MiB** raw (**1.07 MiB** gzipped)
   - Total static bundle (`web/dist/`): **5.46 MiB** raw (**3.01 MiB** gzipped)
+- **GPU watchdog safety (Windows TDR)**: Windows resets the GPU driver if one piece of GPU work runs for more than ~2 s, and browsers then block WebGPU for the site until restarted. The viewer avoids this and recovers if it happens anyway:
+  - Every sample is its **own short dispatch** (per-dispatch `sample_offset` is copied into the uniform buffer between passes), so no single dispatch grows with samples-per-frame.
+  - The `FramePacer` only raises samples-per-frame on **real GPU timings**. Zeroed timestamps and browser frame intervals (which don't wait for the GPU) keep it at 1 spp. The web build caps it at 4.
+  - **Backpressure**: at most 2 frames in flight (tracked with `Queue::on_submitted_work_done`); slower GPUs skip frames instead of queueing work.
+  - The traversal stack is sized from the BVH's actual depth, and every push is bounds-checked.
+  - **Device loss** is detected (`set_device_lost_callback`). Readbacks fail gracefully instead of panicking, and the page explains what happened and offers a reload into **safe mode** (half resolution, 1 spp/frame). If the browser has blocked WebGPU, the CPU fallback banner says to restart the browser.
 
 ### Headless Chrome WebGPU vs. Native (`1280×720`, RX 9070 XT)
 
@@ -372,7 +378,7 @@ python3 -m http.server 8080 --directory web/dist
 
 [`.github/workflows/pages.yml`](.github/workflows/pages.yml) runs `./scripts/build_web.sh` on every push to `main` and deploys `web/dist/` using `actions/deploy-pages`. A separate workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `cargo test --release`, `cargo test --release --features gpu` (GPU tests skip cleanly without an adapter), and `cargo clippy` across default, `gpu`, and `wasm32` targets.
 
-> **Repository setup note**: GitHub Pages must be enabled once by the repository admin under **Settings → Pages → Source: GitHub Actions** for `https://aryasheth100.github.io/raytracer-rs/` to go live.
+> **Repository setup note**: GitHub Pages must be enabled once by the repository admin under **Settings → Pages → Source: GitHub Actions** for `https://aryasheth100.github.io/raytracer-rs/` to go live. Until then, `pages.yml` still builds the site on every push (so the web build stays tested) but skips the deploy job with a notice instead of failing.
 
 ## Validation
 

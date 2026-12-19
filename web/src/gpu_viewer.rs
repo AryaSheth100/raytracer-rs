@@ -4,7 +4,13 @@ use crate::FrameStats;
 use raytracer_rs::scene::AccelMode;
 use raytracer_rs::viewer::app::{ViewerApp, ViewerConfig};
 use raytracer_rs::viewer::camera::ViewerAction;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use wasm_bindgen::prelude::*;
+
+/// Default cap on samples per frame in the browser. Each sample is its own short
+/// dispatch, and the pacer only goes above 1 when real GPU timings are available.
+const WEB_MAX_SPP_PER_FRAME: u32 = 4;
 
 #[wasm_bindgen]
 pub struct WebGpuViewer {
@@ -16,6 +22,9 @@ pub struct WebGpuViewer {
     app: ViewerApp,
     width: u32,
     height: u32,
+    max_spp_per_frame: u32,
+    device_lost: Arc<AtomicBool>,
+    device_lost_message: Arc<Mutex<String>>,
 }
 
 #[wasm_bindgen]
@@ -89,6 +98,28 @@ impl WebGpuViewer {
             .await
             .map_err(|e| JsValue::from_str(&format!("failed to request WebGPU device: {e}")))?;
 
+        // A device can be lost at any time, e.g. when the OS GPU watchdog (Windows TDR)
+        // resets the driver. Record it so the page can stop rendering and tell the user,
+        // instead of silently drawing nothing.
+        let device_lost = Arc::new(AtomicBool::new(false));
+        let device_lost_message = Arc::new(Mutex::new(String::new()));
+        {
+            let lost = Arc::clone(&device_lost);
+            let msg = Arc::clone(&device_lost_message);
+            device.set_device_lost_callback(move |reason, message| {
+                web_sys::console::error_1(&JsValue::from_str(&format!(
+                    "WebGPU device lost ({reason:?}): {message}"
+                )));
+                if let Ok(mut m) = msg.lock() {
+                    *m = format!("{reason:?}: {message}");
+                }
+                lost.store(true, Ordering::Release);
+            });
+        }
+        device.on_uncaptured_error(Arc::new(|err: wgpu::Error| {
+            web_sys::console::error_1(&JsValue::from_str(&format!("WebGPU error: {err}")));
+        }));
+
         let caps = surface.get_capabilities(&adapter);
         let format = caps
             .formats
@@ -136,6 +167,7 @@ impl WebGpuViewer {
 
         let config = ViewerConfig {
             scene_name: label,
+            max_spp_per_frame: WEB_MAX_SPP_PER_FRAME,
             ..Default::default()
         };
 
@@ -161,7 +193,29 @@ impl WebGpuViewer {
             app,
             width: w,
             height: h,
+            max_spp_per_frame: WEB_MAX_SPP_PER_FRAME,
+            device_lost,
+            device_lost_message,
         })
+    }
+
+    /// True once the GPU device has been lost (driver reset / timeout). The page should
+    /// stop calling `render_frame` and offer a reload.
+    pub fn is_device_lost(&self) -> bool {
+        self.device_lost.load(Ordering::Acquire)
+    }
+
+    pub fn device_lost_message(&self) -> String {
+        self.device_lost_message
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default()
+    }
+
+    /// Cap adaptive samples per frame (1 = safe mode after a GPU reset).
+    pub fn set_max_spp_per_frame(&mut self, max_spp: u32) {
+        self.max_spp_per_frame = max_spp.max(1);
+        self.app.set_max_spp_per_frame(self.max_spp_per_frame);
     }
 
     pub fn adapter_name(&self) -> String {
@@ -189,6 +243,7 @@ impl WebGpuViewer {
             integrator: self.app.integrator(),
             denoiser: self.app.denoiser_enabled(),
             exposure_ev: self.app.exposure_ev(),
+            max_spp_per_frame: self.max_spp_per_frame,
             ..Default::default()
         };
 
@@ -224,6 +279,15 @@ impl WebGpuViewer {
     pub fn render_frame(&mut self, dt_ms: f64) -> Option<FrameStats> {
         let dt_secs = (dt_ms * 1e-3).clamp(0.0001, 0.25);
         self.app.step_inputs(dt_secs);
+
+        if self.is_device_lost() {
+            return None;
+        }
+        // Backpressure: if the GPU is still working on earlier frames, don't queue more
+        // path tracing. The canvas keeps showing the last presented frame.
+        if self.app.gpu_busy() {
+            return None;
+        }
 
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) => f,

@@ -31,6 +31,55 @@ const els = {
 
 const assetCache = new Map();
 
+// Set when the WebGPU device is lost (e.g. the Windows GPU watchdog / TDR reset the
+// driver). Survives a reload of the same tab so the next load can explain what
+// happened and start in a lighter "safe mode".
+const GPU_LOST_KEY = "raytracer-rs:gpu-lost";
+const SAFE_MODE_SCALE = 0.5;
+const SAFE_MODE_CLEAR_MS = 30000;
+
+function gpuLostBefore() {
+  try {
+    return sessionStorage.getItem(GPU_LOST_KEY) !== null;
+  } catch (_) {
+    return false;
+  }
+}
+
+function setGpuLostFlag(on) {
+  try {
+    if (on) sessionStorage.setItem(GPU_LOST_KEY, String(Date.now()));
+    else sessionStorage.removeItem(GPU_LOST_KEY);
+  } catch (_) {
+    /* storage unavailable (private mode): ignore */
+  }
+}
+
+function showGpuLostOverlay(message) {
+  els.loadingOverlay.classList.remove("hidden");
+  els.loadingOverlay.querySelector(".spinner")?.remove();
+  els.loadingText.textContent = "";
+  const box = document.createElement("div");
+  box.className = "gpu-lost";
+  const title = document.createElement("strong");
+  title.textContent = "The GPU driver was reset (WebGPU device lost).";
+  const detail = document.createElement("p");
+  detail.textContent =
+    "This usually means the GPU took too long on a frame and the OS reset the driver " +
+    "(Windows TDR). Reloading will restart in safe mode (lower resolution, 1 sample per frame). " +
+    "If WebGPU stays unavailable after reloading, the browser has blocked it for this site " +
+    "after the crash: fully close and reopen the browser to re-enable it.";
+  const reason = document.createElement("p");
+  reason.className = "gpu-lost-reason";
+  reason.textContent = message ? `Details: ${message}` : "";
+  const btn = document.createElement("button");
+  btn.className = "btn btn-primary";
+  btn.textContent = "Reload in safe mode";
+  btn.addEventListener("click", () => window.location.reload());
+  box.append(title, detail, reason, btn);
+  els.loadingText.replaceWith(box);
+}
+
 async function fetchAssetBytes(url) {
   if (assetCache.has(url)) {
     return assetCache.get(url);
@@ -113,6 +162,11 @@ async function main() {
   await init(WASM_URL);
   init_panic_hook();
 
+  const safeMode = gpuLostBefore() && !forceCpu;
+  if (safeMode) {
+    els.scaleSlider.value = String(Math.min(parseFloat(els.scaleSlider.value), SAFE_MODE_SCALE));
+    els.scaleValue.textContent = `${Math.round(parseFloat(els.scaleSlider.value) * 100)}%`;
+  }
   let scale = parseFloat(els.scaleSlider.value);
   let { w, h } = computeCanvasSize(scale);
   els.canvas.width = w;
@@ -140,7 +194,9 @@ async function main() {
         powerPreference: "high-performance",
       });
       if (!probeAdapter) {
-        fallbackReason = "no WebGPU adapter";
+        fallbackReason = safeMode
+          ? "WebGPU was disabled for this site after a GPU driver reset; fully restart the browser to re-enable it"
+          : "no WebGPU adapter";
       } else {
         const info = probeAdapter.info || {};
         gpuAdapterLabel =
@@ -157,6 +213,7 @@ async function main() {
           initialAssets.bunnyBytes
         );
         backendMode = "webgpu";
+        if (safeMode) gpuViewer.set_max_spp_per_frame(1);
       }
     } catch (err) {
       console.warn("WebGPU init failed, falling back to CPU workers:", err);
@@ -172,8 +229,16 @@ async function main() {
     const adapterName = gpuAdapterLabel
       ? `${gpuAdapterLabel} (WebGPU)`
       : gpuViewer.adapter_name();
-    els.backendBanner.textContent = "Backend: WebGPU";
+    els.backendBanner.textContent = safeMode
+      ? "Backend: WebGPU (safe mode after GPU reset)"
+      : "Backend: WebGPU";
     els.backendBanner.className = "banner banner-webgpu";
+    if (safeMode) {
+      // Leave safe mode once rendering has been stable for a while.
+      setTimeout(() => {
+        if (gpuViewer && !gpuViewer.is_device_lost()) setGpuLostFlag(false);
+      }, SAFE_MODE_CLEAR_MS);
+    }
     els.adapterInfo.textContent = adapterName;
   } else {
     // Default CPU scale slightly lighter on first load if user didn't drag it, or keep current
@@ -506,9 +571,23 @@ async function main() {
   });
 
   let lastTs = performance.now();
+  let gpuLostHandled = false;
   function frameLoop(now) {
     const dtMs = Math.max(0.1, now - lastTs);
     lastTs = now;
+
+    if (backendMode === "webgpu" && gpuViewer.is_device_lost()) {
+      if (!gpuLostHandled) {
+        gpuLostHandled = true;
+        setGpuLostFlag(true);
+        const msg = gpuViewer.device_lost_message();
+        console.error("WebGPU device lost:", msg);
+        els.backendBanner.textContent = "Backend: WebGPU (device lost)";
+        els.backendBanner.className = "banner banner-cpu";
+        showGpuLostOverlay(msg);
+      }
+      return; // stop the render loop; the user reloads from the overlay
+    }
 
     if (!sceneSwitching) {
       if (backendMode === "webgpu") {

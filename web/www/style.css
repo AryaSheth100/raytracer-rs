@@ -337,3 +337,21 @@ body {
     min-height: 280px;
   }
 }
+
+/* Shown when the WebGPU device is lost (e.g. GPU driver reset / Windows TDR). */
+.gpu-lost {
+  max-width: 34rem;
+  padding: 1.25rem 1.5rem;
+  text-align: left;
+  line-height: 1.45;
+}
+.gpu-lost p {
+  margin: 0.6rem 0;
+  color: #c9d1d9;
+}
+.gpu-lost .gpu-lost-reason {
+  font-family: ui-monospace, monospace;
+  font-size: 0.8rem;
+  color: #8b949e;
+  word-break: break-word;
+}

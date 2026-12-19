@@ -9,7 +9,7 @@ use crate::scene::{Camera, Integrator, Scene};
 use crate::viewer::camera::{CameraController, Key, MouseButton, ViewerAction};
 use crate::viewer::display::DisplayPipeline;
 use crate::viewer::pacer::{FramePacer, TonemapMode, ViewerLogic};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -149,7 +149,14 @@ pub struct ViewerApp {
     ema_mrays: f64,
     last_gpu_trace_ms: Option<f64>,
     last_gpu_denoise_ms: Option<f64>,
+    /// Frames submitted to the GPU whose work has not completed yet (decremented by
+    /// `Queue::on_submitted_work_done`). Used for backpressure so a slow GPU never
+    /// accumulates an ever-growing queue of path-tracing work.
+    frames_in_flight: Arc<AtomicU32>,
 }
+
+/// Frames allowed in flight before the viewer stops submitting new path-tracing work.
+pub const MAX_FRAMES_IN_FLIGHT: u32 = 2;
 
 impl ViewerApp {
     #[allow(clippy::too_many_arguments)]
@@ -213,6 +220,7 @@ impl ViewerApp {
             prev_total_rays: 0,
             last_total_rays: 0,
             ema_mrays: 0.0,
+            frames_in_flight: Arc::new(AtomicU32::new(0)),
             last_gpu_trace_ms: None,
             last_gpu_denoise_ms: None,
         })
@@ -228,6 +236,25 @@ impl ViewerApp {
 
     pub fn has_timestamp_queries(&self) -> bool {
         self.timestamps.is_some()
+    }
+
+    /// Number of submitted frames the GPU has not finished yet.
+    pub fn gpu_frames_in_flight(&self) -> u32 {
+        self.frames_in_flight.load(Ordering::Acquire)
+    }
+
+    /// True when the host should skip this frame (GPU still busy with earlier frames).
+    pub fn gpu_busy(&self) -> bool {
+        self.gpu_frames_in_flight() >= MAX_FRAMES_IN_FLIGHT
+    }
+
+    /// Cap the adaptive samples-per-frame (e.g. lower on the web or in safe mode).
+    pub fn set_max_spp_per_frame(&mut self, max_spp: u32) {
+        let max_spp = max_spp.max(1);
+        self.logic.pacer.max_spp_per_frame = max_spp;
+        if let Some(fixed) = self.logic.pacer.fixed_spp {
+            self.logic.pacer.fixed_spp = Some(fixed.min(max_spp));
+        }
     }
 
     pub fn renderer(&self) -> &GpuRenderer {
@@ -342,8 +369,15 @@ impl ViewerApp {
         if let Some(ref mut ts) = self.timestamps {
             for slot in &mut ts.slots {
                 if slot.in_flight && slot.ready.load(Ordering::Acquire) {
+                    slot.in_flight = false;
+                    slot.ready.store(false, Ordering::Release);
+                    // The mapping can fail even after `map_async` reported success if the
+                    // device is lost in between (e.g. a driver reset). Never panic here:
+                    // on wasm a panic aborts the whole module before the page can react.
+                    let Ok(view) = slot.buf.slice(..).get_mapped_range() else {
+                        continue;
+                    };
                     {
-                        let view = slot.buf.slice(..).get_mapped_range().unwrap();
                         let words: &[u64] = bytemuck::cast_slice(&view);
                         if words[1] >= words[0] {
                             let ns = (words[1] - words[0]) as f64 * ts.period_ns;
@@ -356,22 +390,26 @@ impl ViewerApp {
                             self.last_gpu_denoise_ms = None;
                         }
                     }
+                    drop(view);
                     slot.buf.unmap();
-                    slot.in_flight = false;
                 }
             }
         }
 
         for slot in &mut self.stats_slots {
             if slot.in_flight && slot.ready.load(Ordering::Acquire) {
+                slot.in_flight = false;
+                slot.ready.store(false, Ordering::Release);
+                let Ok(view) = slot.buf.slice(..).get_mapped_range() else {
+                    continue; // device lost between map_async and now; skip stats
+                };
                 let total = {
-                    let view = slot.buf.slice(..).get_mapped_range().unwrap();
                     let words: &[u32] = bytemuck::cast_slice(&view);
                     ((words[1] as u64) << 32) | (words[0] as u64)
                 };
+                drop(view);
                 let slot_gen = slot.generation;
                 slot.buf.unmap();
-                slot.in_flight = false;
 
                 if slot_gen == self.generation {
                     if total >= self.prev_total_rays && slot.dt_secs > 1e-5 {
@@ -502,7 +540,15 @@ impl ViewerApp {
             copy_stats = true;
         }
 
+        let gpu_backlog = self.gpu_frames_in_flight() >= MAX_FRAMES_IN_FLIGHT;
         self.renderer.queue().submit(Some(encoder.finish()));
+        self.frames_in_flight.fetch_add(1, Ordering::AcqRel);
+        let in_flight = Arc::clone(&self.frames_in_flight);
+        self.renderer.queue().on_submitted_work_done(move || {
+            // Each submit increments exactly once and gets exactly one callback,
+            // so this can never underflow.
+            in_flight.fetch_sub(1, Ordering::AcqRel);
+        });
 
         if copy_ts {
             if let Some(ref mut ts) = self.timestamps {
@@ -527,6 +573,8 @@ impl ViewerApp {
             self.last_gpu_trace_ms,
             self.last_gpu_denoise_ms,
             denoiser_on,
+            wait_for_gpu && cfg!(not(target_arch = "wasm32")),
+            gpu_backlog,
         );
         self.frame_index += 1;
 

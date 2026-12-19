@@ -553,11 +553,50 @@ pub struct GpuRenderer {
     #[cfg(not(target_arch = "wasm32"))]
     readback_stats_buf: wgpu::Buffer,
     uniforms: GpuUniforms,
+    /// Per-dispatch `(sample_offset, batch_samples)` pairs, copied into the uniform
+    /// buffer before each dispatch so every sample gets its own short dispatch.
+    sample_params_buf: wgpu::Buffer,
     width: u32,
     height: u32,
     total_samples: u32,
     batch_size: u32,
+    stack_size: u32,
     adapter_name: String,
+}
+
+/// Upper bound on dispatches (= samples) encoded per `encode_samples` call.
+const MAX_DISPATCHES_PER_ENCODE: u32 = 64;
+/// Byte size of one `(sample_offset, batch_samples)` entry.
+const SAMPLE_PARAMS_STRIDE: u64 = 8;
+/// Smallest / largest traversal stack compiled into the shader.
+const MIN_STACK_SIZE: u32 = 32;
+const MAX_STACK_SIZE: u32 = 128;
+
+/// Maximum number of inner nodes on any root-to-leaf path of the flattened BVH.
+/// Near-child-first traversal defers at most one sibling per inner node on the
+/// current path, so this bounds the number of live stack entries.
+fn gpu_bvh_inner_depth(nodes: &[GpuBvhNode], root: u32) -> u32 {
+    if root == EMPTY_CHILD || (root & LEAF_BIT) != 0 || nodes.is_empty() {
+        return 0;
+    }
+    let mut max_depth = 0u32;
+    let mut stack = vec![(root, 1u32)];
+    while let Some((idx, depth)) = stack.pop() {
+        max_depth = max_depth.max(depth);
+        let node = &nodes[idx as usize];
+        for child in [node.left_child, node.right_child] {
+            if (child & LEAF_BIT) == 0 && child != EMPTY_CHILD {
+                stack.push((child, depth + 1));
+            }
+        }
+    }
+    max_depth
+}
+
+/// Traversal stack size for a BVH: at least the inner-node depth, rounded up to a
+/// multiple of 8, never below the tuned default of 32.
+fn stack_size_for_depth(depth: u32) -> u32 {
+    depth.div_ceil(8).saturating_mul(8).clamp(MIN_STACK_SIZE, MAX_STACK_SIZE)
 }
 
 impl GpuRenderer {
@@ -636,18 +675,30 @@ impl GpuRenderer {
             .tri_attribs
             .iter()
             .any(|a| a.has_alpha && a.tex_id != NO_TEX);
+        let flat = flatten_scene_bvh(scene);
+
+        // Size the traversal stack from the actual BVH so pushes can never overflow
+        // (an overflowing stack would silently drop or revisit nodes on the GPU).
+        let inner_depth = gpu_bvh_inner_depth(&flat.nodes, flat.root);
+        let stack_size = stack_size_for_depth(inner_depth);
+        if inner_depth > stack_size {
+            eprintln!(
+                "warning: BVH inner depth {inner_depth} exceeds GPU traversal stack {stack_size}; \
+                 some far children may be skipped"
+            );
+        }
+
         let wgsl_src = format!(
-            "const HAS_TRIS: bool = {};\nconst HAS_ALPHA: bool = {};\n{}",
+            "const HAS_TRIS: bool = {};\nconst HAS_ALPHA: bool = {};\nconst STACK_SIZE: u32 = {}u;\n{}",
             !scene.tri_geoms.is_empty(),
             has_alpha,
+            stack_size,
             include_str!("pathtracer.wgsl")
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pathtracer-wgsl"),
             source: wgpu::ShaderSource::Wgsl(wgsl_src.into()),
         });
-
-        let flat = flatten_scene_bvh(scene);
         let sphere_count = flat.spheres.len() as u32;
         let tri_count = flat.tri_geoms.len() as u32;
         let light_count = flat.lights.len() as u32;
@@ -761,6 +812,13 @@ impl GpuRenderer {
             mapped_at_creation: false,
         });
         queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        let sample_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sample-params"),
+            size: MAX_DISPATCHES_PER_ENCODE as u64 * SAMPLE_PARAMS_STRIDE,
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         let create_ro_storage = |label: &str, data: &[u8]| {
             let buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1038,16 +1096,24 @@ impl GpuRenderer {
             #[cfg(not(target_arch = "wasm32"))]
             readback_stats_buf,
             uniforms,
+            sample_params_buf,
             width,
             height,
             total_samples: 0,
             batch_size,
+            stack_size,
             adapter_name,
         })
     }
 
     pub fn device(&self) -> &wgpu::Device {
         &self.device
+    }
+
+    /// Traversal stack size compiled into the shader for this scene's BVH.
+    #[allow(dead_code)]
+    pub fn stack_size(&self) -> u32 {
+        self.stack_size
     }
 
     pub fn queue(&self) -> &wgpu::Queue {
@@ -1207,23 +1273,56 @@ impl GpuRenderer {
         samples: u32,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) -> u32 {
-        let cur_batch = samples.clamp(1, self.batch_size.max(1));
+        let cur_batch = samples
+            .clamp(1, self.batch_size.max(1))
+            .min(MAX_DISPATCHES_PER_ENCODE);
         self.uniforms.sample_offset = self.total_samples;
-        self.uniforms.batch_samples = cur_batch;
+        self.uniforms.batch_samples = 1;
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&self.uniforms));
 
+        // One dispatch per sample instead of one dispatch looping over all samples.
+        // A single long dispatch can exceed the OS GPU watchdog (Windows TDR is 2 s)
+        // on slower GPUs, which resets the driver and makes the browser block WebGPU.
+        // Short dispatches give the GPU scheduler preemption points between samples.
+        let params: Vec<[u32; 2]> = (0..cur_batch)
+            .map(|i| [self.total_samples + i, 1])
+            .collect();
+        self.queue
+            .write_buffer(&self.sample_params_buf, 0, bytemuck::cast_slice(&params));
+        let params_dst_offset = std::mem::offset_of!(GpuUniforms, sample_offset) as u64;
+
         let wg_x = self.width.div_ceil(8);
         let wg_y = self.height.div_ceil(4);
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("pathtracer-pass"),
-            timestamp_writes,
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind_group, &[]);
-        pass.dispatch_workgroups(wg_x, wg_y, 1);
+        for i in 0..cur_batch {
+            encoder.copy_buffer_to_buffer(
+                &self.sample_params_buf,
+                i as u64 * SAMPLE_PARAMS_STRIDE,
+                &self.uniform_buf,
+                params_dst_offset,
+                SAMPLE_PARAMS_STRIDE,
+            );
+            // Timestamps bracket the whole frame: begin on the first pass, end on the last.
+            let ts = timestamp_writes.as_ref().and_then(|t| {
+                let begin = if i == 0 { t.beginning_of_pass_write_index } else { None };
+                let end = if i + 1 == cur_batch { t.end_of_pass_write_index } else { None };
+                (begin.is_some() || end.is_some()).then_some(wgpu::ComputePassTimestampWrites {
+                    query_set: t.query_set,
+                    beginning_of_pass_write_index: begin,
+                    end_of_pass_write_index: end,
+                })
+            });
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("pathtracer-pass"),
+                timestamp_writes: ts,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
 
         self.total_samples += cur_batch;
+        self.uniforms.sample_offset = self.total_samples;
         cur_batch
     }
 
@@ -1705,6 +1804,54 @@ mod tests {
         }
 
         (best_idx != EMPTY_CHILD).then_some((closest, best_idx))
+    }
+
+    #[test]
+    fn gpu_stack_size_covers_bvh_depth() {
+        assert_eq!(stack_size_for_depth(0), MIN_STACK_SIZE);
+        assert_eq!(stack_size_for_depth(30), 32);
+        assert_eq!(stack_size_for_depth(33), 40);
+        assert_eq!(stack_size_for_depth(1000), MAX_STACK_SIZE);
+
+        let empty = Scene::with_accel(vec![], true, AccelMode::Bvh2);
+        let flat = flatten_scene_bvh(&empty);
+        assert_eq!(gpu_bvh_inner_depth(&flat.nodes, flat.root), 0);
+
+        // The inner-node depth must bound the live stack entries of a real traversal:
+        // simulate near-child-first traversal with every child "hit" and track the peak.
+        let scene = field_scene(3000, 5, AccelMode::Bvh2);
+        let flat = flatten_scene_bvh(&scene);
+        let depth = gpu_bvh_inner_depth(&flat.nodes, flat.root);
+        assert!(depth > 0);
+        let mut stack: Vec<u32> = Vec::new();
+        let mut peak = 0usize;
+        let mut cur = flat.root;
+        loop {
+            let node = &flat.nodes[cur as usize];
+            let l_inner = (node.left_child & LEAF_BIT) == 0;
+            let r_inner = (node.right_child & LEAF_BIT) == 0;
+            let next = match (l_inner, r_inner) {
+                (true, true) => {
+                    stack.push(node.right_child);
+                    peak = peak.max(stack.len());
+                    Some(node.left_child)
+                }
+                (true, false) => Some(node.left_child),
+                (false, true) => Some(node.right_child),
+                (false, false) => None,
+            };
+            cur = match next {
+                Some(n) => n,
+                None => match stack.pop() {
+                    Some(n) => n,
+                    None => break,
+                },
+            };
+        }
+        assert!(
+            peak as u32 <= depth && depth <= stack_size_for_depth(depth),
+            "peak stack {peak} must fit in inner depth {depth}"
+        );
     }
 
     #[test]

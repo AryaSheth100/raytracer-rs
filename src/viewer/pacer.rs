@@ -72,6 +72,14 @@ impl FramePacer {
     }
 
     /// Update timing EMAs and adapt `current_spp` based on GPU timestamp (or wall) time.
+    ///
+    /// * `wall_includes_gpu`: the caller waited for the GPU each frame, so wall time is a
+    ///   valid upper bound on GPU time (headless / benchmark mode). In a browser or a
+    ///   non-blocking window loop, wall time is just the display interval and says nothing
+    ///   about GPU load, so it must never be used to *increase* the per-frame workload.
+    /// * `gpu_backlog`: earlier frames are still executing on the GPU (we are submitting
+    ///   faster than the GPU finishes). Back off immediately.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_frame(
         &mut self,
         spp_rendered: u32,
@@ -79,7 +87,14 @@ impl FramePacer {
         gpu_trace_ms: Option<f64>,
         gpu_denoise_ms: Option<f64>,
         denoiser_on: bool,
+        wall_includes_gpu: bool,
+        gpu_backlog: bool,
     ) {
+        // Some browsers/drivers return zeroed (or quantized-to-zero) timestamps. A 0 ms
+        // GPU time would make samples look free and ramp the workload to the maximum,
+        // so treat non-positive readings as "no timing available".
+        let gpu_trace_ms = gpu_trace_ms.filter(|t| t.is_finite() && *t > 0.0);
+        let gpu_denoise_ms = gpu_denoise_ms.filter(|t| t.is_finite() && *t > 0.0);
         let wall_clamped = wall_frame_ms.clamp(0.05, 5000.0);
         self.ema_frame_ms = Some(match self.ema_frame_ms {
             Some(prev) => prev * 0.8 + wall_clamped * 0.2,
@@ -111,6 +126,20 @@ impl FramePacer {
         });
 
         if self.fixed_spp.is_some() {
+            return;
+        }
+
+        if gpu_backlog {
+            self.current_spp = (self.current_spp / 2).max(1);
+            return;
+        }
+        if gpu_trace_ms.is_none() && !wall_includes_gpu {
+            // No trustworthy GPU timing: stay at the safe minimum.
+            self.current_spp = 1;
+            return;
+        }
+        if measured_ms > self.target_frame_ms * 2.0 {
+            self.current_spp = 1;
             return;
         }
 
@@ -284,14 +313,14 @@ mod tests {
         // Simulate fast scene (~1 ms per sample, denoiser off): should ramp up spp/frame
         for _ in 0..20 {
             let spp = pacer.next_spp(false);
-            pacer.record_frame(spp, spp as f64 * 1.0, Some(spp as f64 * 1.0), None, false);
+            pacer.record_frame(spp, spp as f64 * 1.0, Some(spp as f64 * 1.0), None, false, false, false);
         }
         assert!(pacer.next_spp(false) >= 8, "expected pacer to ramp up, got {}", pacer.next_spp(false));
 
         // Simulate heavy scene (~22 ms per sample): should drop back down to 1 spp/frame
         for _ in 0..20 {
             let spp = pacer.next_spp(false);
-            pacer.record_frame(spp, spp as f64 * 22.0, Some(spp as f64 * 22.0), None, false);
+            pacer.record_frame(spp, spp as f64 * 22.0, Some(spp as f64 * 22.0), None, false, false, false);
         }
         assert_eq!(pacer.next_spp(false), 1);
 
@@ -299,5 +328,52 @@ mod tests {
         let fixed = FramePacer::new(Some(3), 16);
         assert_eq!(fixed.next_spp(true), 3);
         assert_eq!(fixed.next_spp(false), 3);
+    }
+
+    /// Regression: zeroed GPU timestamps (seen on some browser/driver combos) used to
+    /// look like "samples are free" and ramp to the maximum spp/frame, producing one
+    /// huge dispatch that tripped the Windows GPU watchdog (TDR).
+    #[test]
+    fn pacer_does_not_ramp_on_zero_timestamps_or_browser_wall_time() {
+        let mut pacer = FramePacer::new(None, 16);
+        for _ in 0..50 {
+            let spp = pacer.next_spp(false);
+            pacer.record_frame(spp, 6.9, Some(0.0), Some(0.0), true, false, false);
+        }
+        assert_eq!(pacer.next_spp(false), 1, "zero timestamps must not ramp spp");
+
+        // Browser: no timestamps, wall time is only the (fast, 144 Hz) display interval.
+        let mut pacer = FramePacer::new(None, 16);
+        for _ in 0..50 {
+            let spp = pacer.next_spp(false);
+            pacer.record_frame(spp, 6.9, None, None, false, false, false);
+        }
+        assert_eq!(pacer.next_spp(false), 1, "untrusted wall time must not ramp spp");
+
+        // Headless/benchmark mode waits for the GPU, so wall time is trustworthy.
+        let mut pacer = FramePacer::new(None, 16);
+        for _ in 0..50 {
+            let spp = pacer.next_spp(false);
+            pacer.record_frame(spp, spp as f64 * 1.0, None, None, false, true, false);
+        }
+        assert!(pacer.next_spp(false) >= 8);
+    }
+
+    #[test]
+    fn pacer_backs_off_on_gpu_backlog_and_very_slow_frames() {
+        let mut pacer = FramePacer::new(None, 16);
+        for _ in 0..30 {
+            let spp = pacer.next_spp(false);
+            pacer.record_frame(spp, 1.0, Some(spp as f64 * 0.5), None, false, false, false);
+        }
+        let before = pacer.next_spp(false);
+        assert!(before >= 8);
+        pacer.record_frame(before, 1.0, Some(1.0), None, false, false, true);
+        assert_eq!(pacer.next_spp(false), (before / 2).max(1), "backlog halves spp");
+
+        // A frame taking > 2x the budget drops straight to 1 spp.
+        let spp = pacer.next_spp(false);
+        pacer.record_frame(spp, 50.0, Some(50.0), None, false, false, false);
+        assert_eq!(pacer.next_spp(false), 1);
     }
 }

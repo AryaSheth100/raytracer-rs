@@ -560,8 +560,8 @@ fn hit_scene_spheres(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max: 
     }
 
     let inv_dir = safe_inv_dir(unit_dir);
-    var stack_node: array<u32, 32>;
-    var stack_t: array<f32, 32>;
+    var stack_node: array<u32, STACK_SIZE>;
+    var stack_t: array<f32, STACK_SIZE>;
     var sp: u32 = 0u;
     var cur: u32 = params.bvh_root;
 
@@ -587,14 +587,22 @@ fn hit_scene_spheres(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max: 
 
         if (hit_l && hit_r) {
             if (t_l <= t_r) {
-                stack_node[sp] = node.right_child;
-                stack_t[sp] = t_r;
-                sp = sp + 1u;
+                // STACK_SIZE >= the BVH's inner-node depth (set from Rust), so this
+                // guard never drops a node in practice; it only prevents OOB indexing.
+                if (sp < STACK_SIZE) {
+                    stack_node[sp] = node.right_child;
+                    stack_t[sp] = t_r;
+                    sp = sp + 1u;
+                }
                 cur = node.left_child;
             } else {
-                stack_node[sp] = node.left_child;
-                stack_t[sp] = t_l;
-                sp = sp + 1u;
+                // STACK_SIZE >= the BVH's inner-node depth (set from Rust), so this
+                // guard never drops a node in practice; it only prevents OOB indexing.
+                if (sp < STACK_SIZE) {
+                    stack_node[sp] = node.left_child;
+                    stack_t[sp] = t_l;
+                    sp = sp + 1u;
+                }
                 cur = node.right_child;
             }
         } else if (hit_l) {
@@ -641,8 +649,8 @@ fn hit_scene_mixed(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max: f3
     }
 
     let inv_dir = safe_inv_dir(unit_dir);
-    var stack_node: array<u32, 32>;
-    var stack_t: array<f32, 32>;
+    var stack_node: array<u32, STACK_SIZE>;
+    var stack_t: array<f32, STACK_SIZE>;
     var sp: u32 = 0u;
     var cur: u32 = params.bvh_root;
 
@@ -676,14 +684,22 @@ fn hit_scene_mixed(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max: f3
 
         if (hit_l && hit_r) {
             if (t_l <= t_r) {
-                stack_node[sp] = node.right_child;
-                stack_t[sp] = t_r;
-                sp = sp + 1u;
+                // STACK_SIZE >= the BVH's inner-node depth (set from Rust), so this
+                // guard never drops a node in practice; it only prevents OOB indexing.
+                if (sp < STACK_SIZE) {
+                    stack_node[sp] = node.right_child;
+                    stack_t[sp] = t_r;
+                    sp = sp + 1u;
+                }
                 cur = node.left_child;
             } else {
-                stack_node[sp] = node.left_child;
-                stack_t[sp] = t_l;
-                sp = sp + 1u;
+                // STACK_SIZE >= the BVH's inner-node depth (set from Rust), so this
+                // guard never drops a node in practice; it only prevents OOB indexing.
+                if (sp < STACK_SIZE) {
+                    stack_node[sp] = node.left_child;
+                    stack_t[sp] = t_l;
+                    sp = sp + 1u;
+                }
                 cur = node.right_child;
             }
         } else if (hit_l) {
@@ -826,7 +842,7 @@ fn occluded_spheres(
     }
 
     let inv_dir = safe_inv_dir(unit_dir);
-    var stack_node: array<u32, 32>;
+    var stack_node: array<u32, STACK_SIZE>;
     var sp: u32 = 0u;
     var cur: u32 = params.bvh_root;
 
@@ -853,12 +869,16 @@ fn occluded_spheres(
 
         if (hit_l && hit_r) {
             if (t_l <= t_r) {
-                stack_node[sp] = node.right_child;
-                sp = sp + 1u;
+                if (sp < STACK_SIZE) {
+                    stack_node[sp] = node.right_child;
+                    sp = sp + 1u;
+                }
                 cur = node.left_child;
             } else {
-                stack_node[sp] = node.left_child;
-                sp = sp + 1u;
+                if (sp < STACK_SIZE) {
+                    stack_node[sp] = node.left_child;
+                    sp = sp + 1u;
+                }
                 cur = node.right_child;
             }
         } else if (hit_l) {
@@ -893,7 +913,7 @@ fn occluded_mixed(
     }
 
     let inv_dir = safe_inv_dir(unit_dir);
-    var stack_node: array<u32, 32>;
+    var stack_node: array<u32, STACK_SIZE>;
     var sp: u32 = 0u;
     var cur: u32 = params.bvh_root;
 
@@ -920,12 +940,16 @@ fn occluded_mixed(
 
         if (hit_l && hit_r) {
             if (t_l <= t_r) {
-                stack_node[sp] = node.right_child;
-                sp = sp + 1u;
+                if (sp < STACK_SIZE) {
+                    stack_node[sp] = node.right_child;
+                    sp = sp + 1u;
+                }
                 cur = node.left_child;
             } else {
-                stack_node[sp] = node.left_child;
-                sp = sp + 1u;
+                if (sp < STACK_SIZE) {
+                    stack_node[sp] = node.left_child;
+                    sp = sp + 1u;
+                }
                 cur = node.right_child;
             }
         } else if (hit_l) {
