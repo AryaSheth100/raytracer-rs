@@ -78,6 +78,23 @@ struct GpuUniforms {
 /// (WGSL requires directives before declarations; the hardware-RT shader starts with one).
 fn with_fog_const(src: &str, has_fog: bool) -> String {
     let decl = format!("const HAS_FOG: bool = {has_fog};\n");
+    with_decl(src, &decl)
+}
+
+/// `SPECTRAL` switch and the CMF -> RGB weight matrix rows for the WGSL spectral helpers.
+fn spectral_wgsl_consts(spectral: bool) -> String {
+    let m = crate::spectral::xyz_to_rgb_weight_matrix();
+    let row = |r: usize| format!("vec3<f32>({:e}, {:e}, {:e})", m[r][0] as f32, m[r][1] as f32, m[r][2] as f32);
+    format!(
+        "const SPECTRAL: bool = {spectral};\nconst SPEC_M0: vec3<f32> = {};\nconst SPEC_M1: vec3<f32> = {};\nconst SPEC_M2: vec3<f32> = {};\n",
+        row(0),
+        row(1),
+        row(2)
+    )
+}
+
+/// Insert WGSL declarations after any leading `enable` directives.
+fn with_decl(src: &str, decl: &str) -> String {
     let mut split = 0;
     for line in src.split_inclusive('\n') {
         if line.trim_start().starts_with("enable ") {
@@ -109,7 +126,8 @@ struct GpuSphere {
     albedo_param: [f32; 4],
     mat_type: u32,
     param2: f32,
-    _pad1: u32,
+    /// Cauchy dispersion B (dielectrics), else 0.
+    dispersion: f32,
     _pad2: u32,
 }
 
@@ -136,11 +154,18 @@ struct GpuTriAttrib {
     uv12_mat: [f32; 4],
 }
 
+/// Material record (2 vec4). The 4th word of the second vec4 is the packed bump map
+/// (`NO_BUMP` unless `MaterialTable::intern` sets one) or, for dielectrics, the Cauchy
+/// dispersion coefficient as f32.
 fn encode_material(m: Material, tex_id: u32, light_prob: f32) -> [[f32; 4]; 2] {
+    let word4 = match m {
+        Material::Dielectric { dispersion, .. } => dispersion as f32,
+        _ => f32::from_bits(NO_BUMP),
+    };
     let (mat_type, albedo, param1, param2) = match m {
         Material::Lambertian { albedo } => (0u32, albedo, 0.0f32, 0.0f32),
         Material::Metal { albedo, roughness } => (1u32, albedo, roughness as f32, 0.0f32),
-        Material::Dielectric { ior, roughness } => {
+        Material::Dielectric { ior, roughness, .. } => {
             (2u32, Color::new(1.0, 1.0, 1.0), ior as f32, roughness as f32)
         }
         Material::Emissive { color } => (3u32, color, 0.0f32, light_prob),
@@ -151,17 +176,21 @@ fn encode_material(m: Material, tex_id: u32, light_prob: f32) -> [[f32; 4]; 2] {
             f32::from_bits(mat_type),
             f32::from_bits(tex_id),
             param2,
-            0.0,
+            word4,
         ],
     ]
 }
 
 impl From<&Sphere> for GpuSphere {
     fn from(s: &Sphere) -> Self {
+        let dispersion = match s.material {
+            Material::Dielectric { dispersion, .. } => dispersion as f32,
+            _ => 0.0,
+        };
         let (mat_type, albedo, param, param2) = match s.material {
             Material::Lambertian { albedo } => (0, albedo, 0.0, 0.0),
             Material::Metal { albedo, roughness } => (1, albedo, roughness as f32, 0.0),
-            Material::Dielectric { ior, roughness } => {
+            Material::Dielectric { ior, roughness, .. } => {
                 (2, Color::new(1.0, 1.0, 1.0), ior as f32, roughness as f32)
             }
             Material::Emissive { color } => (3, color, 0.0, 0.0),
@@ -176,7 +205,7 @@ impl From<&Sphere> for GpuSphere {
             albedo_param: [albedo.x as f32, albedo.y as f32, albedo.z as f32, param],
             mat_type,
             param2,
-            _pad1: 0,
+            dispersion,
             _pad2: 0,
         }
     }
@@ -303,11 +332,11 @@ fn mat_dedup_key(m: Material, tex_id: u32) -> [u64; 5] {
             (albedo.z as f32).to_bits() as u64,
             (((roughness as f32).to_bits() as u64) << 32) | (tex_id as u64),
         ],
-        Material::Dielectric { ior, roughness } => [
+        Material::Dielectric { ior, roughness, dispersion } => [
             2,
             (ior as f32).to_bits() as u64,
             (roughness as f32).to_bits() as u64,
-            0,
+            (dispersion as f32).to_bits() as u64,
             0,
         ],
         Material::Emissive { color } => [
@@ -365,8 +394,10 @@ impl MaterialTable {
             } else {
                 let id = (self.data.len() / 2) as u32;
                 let mut enc = encode_material(a.material, a.tex_id, 0.0);
-                let bump = self.bumps.get(a.tex_id as usize).copied().unwrap_or(NO_BUMP);
-                enc[1][3] = f32::from_bits(bump);
+                if !matches!(a.material, Material::Dielectric { .. }) {
+                    let bump = self.bumps.get(a.tex_id as usize).copied().unwrap_or(NO_BUMP);
+                    enc[1][3] = f32::from_bits(bump);
+                }
                 self.data.push(enc[0]);
                 self.data.push(enc[1]);
                 self.map.insert(key, id);
@@ -1487,6 +1518,7 @@ impl GpuRenderer {
         // HAS_FOG is a compile-time constant: the fog-free shader contains no medium code at
         // all (a runtime-disabled branch still cost 4-9% from register pressure). The other
         // variant is built lazily when fog is switched on/off (see `set_fog`).
+        let shader_src = with_decl(&shader_src, &spectral_wgsl_consts(scene.spectral));
         let has_fog = scene.fog.is_some();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pathtracer-wgsl"),
@@ -3545,7 +3577,7 @@ mod tests {
             vec![Sphere {
                 center: Vec3::new(0.0, 0.0, -5.0),
                 radius: 1.0,
-                material: Material::Dielectric { ior: 1.5, roughness: 0.0 },
+                material: Material::Dielectric { ior: 1.5, roughness: 0.0, dispersion: 0.0 },
             }],
             true,
             AccelMode::Bvh2,
@@ -4062,6 +4094,26 @@ mod tests {
         toggled.set_fog(None);
         let m_off = mean(&mut toggled);
         assert!((m_off - m_plain).abs() < 0.03 * m_plain, "fog off again: {m_off} vs {m_plain}");
+    }
+
+    /// Spectral transport with dispersive glass (prism showcase) matches the CPU.
+    #[test]
+    fn gpu_spectral_prism_matches_cpu_statistically() {
+        let (w, h) = (96usize, 54usize);
+        let cam = crate::scene::prism_camera(w as f64 / h as f64);
+        let scene = crate::scene::prism_scene(AccelMode::Bvh4).with_spectral(None);
+        assert!(scene.spectral);
+        assert_cpu_gpu_match("spectral-prism", &scene, &cam, (w, h), 1024, 16, 0.02);
+    }
+
+    /// Spectral mode on a non-dispersive scene (all three wavelengths kept) matches the CPU.
+    #[test]
+    fn gpu_spectral_cornell_matches_cpu_statistically() {
+        let (w, h) = (96usize, 54usize);
+        let cam = cornell_camera(w as f64 / h as f64);
+        let scene = cornell_scene(AccelMode::Bvh4).with_spectral(Some(true));
+        // Wavelength sampling adds colour noise; 2048 spp keeps the noise RMSE under the bound.
+        assert_cpu_gpu_match("spectral-cornell", &scene, &cam, (w, h), 2048, 16, 0.02);
     }
 
     #[test]

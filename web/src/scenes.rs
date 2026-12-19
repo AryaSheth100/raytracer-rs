@@ -3,7 +3,7 @@ use raytracer_rs::rtscene::load_rtscene_from_bytes;
 use raytracer_rs::scene::{
     cornell_camera, cornell_mesh_camera, cornell_mesh_scene, cornell_scene, demo_camera,
     demo_scene, load_scene_from_bytes, many_lights_camera, many_lights_scene, materials_camera,
-    materials_scene, AccelMode, Camera, Integrator, Scene,
+    materials_scene, prism_camera, prism_scene, AccelMode, Camera, Integrator, Scene,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -121,7 +121,7 @@ pub fn build_scene(
             _ => hdr_bytes,
         };
         let loaded = load_rtscene_from_bytes(bundle, aspect, accel, pass_hdr)?;
-        let scene = apply_env_override(loaded.scene, env_override, hdr_bytes)?;
+        let scene = apply_env_override(loaded.scene, env_override, hdr_bytes)?.with_spectral(None);
         return Ok(BuiltWebScene {
             scene,
             camera: loaded.camera,
@@ -139,6 +139,7 @@ pub fn build_scene(
             "cornell-mesh".into(),
             0.0,
         ),
+        "prism" => (prism_scene(accel), prism_camera(aspect), "prism".into(), 0.0),
         "many-lights" => (
             many_lights_scene(accel),
             many_lights_camera(aspect),
@@ -196,7 +197,8 @@ pub fn build_scene(
         other => return Err(format!("unknown web scene (missing .rtscene bundle): {other}")),
     };
 
-    let scene = apply_env_override(scene, env_override, hdr_bytes)?;
+    // Spectral transport turns on automatically for scenes with dispersive glass.
+    let scene = apply_env_override(scene, env_override, hdr_bytes)?.with_spectral(None);
     Ok(BuiltWebScene {
         scene,
         camera,

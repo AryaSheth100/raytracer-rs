@@ -152,7 +152,7 @@ function showGpuLostOverlay(message) {
   els.loadingText.replaceWith(box);
 }
 
-const BUILTIN_NO_BUNDLE = new Set(["demo", "cornell", "cornell-mesh", "many-lights", "materials", "bunny"]);
+const BUILTIN_NO_BUNDLE = new Set(["demo", "cornell", "cornell-mesh", "many-lights", "prism", "materials", "bunny"]);
 // A glTF model the user opened or dropped: { name, rtgl } (see packGltfFiles).
 let customModel = null;
 

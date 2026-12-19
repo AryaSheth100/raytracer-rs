@@ -78,7 +78,7 @@ struct Sphere {
     albedo_param: vec4<f32>,
     mat_type: u32,
     param2: f32,
-    _pad1: u32,
+    dispersion: f32,
     _pad2: u32,
 };
 
@@ -785,6 +785,8 @@ struct SurfaceMat {
     albedo_param: vec4<f32>,
     mat_type: u32,
     param2: f32,
+    // Cauchy dispersion B for dielectrics (0 = non-dispersive).
+    dispersion: f32,
 };
 
 fn bsdf_is_delta(sp: SurfaceMat) -> bool {
@@ -1256,7 +1258,7 @@ fn decode_hit_surface(hit: Hit, cur_origin: vec3<f32>, cur_dir: vec3<f32>) -> Hi
         front_face = dot(cur_dir, outward) < 0.0;
         normal = select(-outward, outward, front_face);
         ng = normal;
-        sp = SurfaceMat(gsp.albedo_param, gsp.mat_type, gsp.param2);
+        sp = SurfaceMat(gsp.albedo_param, gsp.mat_type, gsp.param2, gsp.dispersion);
         p_sel = gsp.param2;
         hit_mesh_id = f32(hit.prim_ref + 1u);
     } else {
@@ -1288,7 +1290,7 @@ fn decode_hit_surface(hit: Hit, cur_origin: vec3<f32>, cur_dir: vec3<f32>) -> Hi
         let uv1 = vec2<f32>(ta.n2_u1.w, ta.uv12_mat.x);
         let uv2 = vec2<f32>(ta.uv12_mat.y, ta.uv12_mat.z);
         let uv = uv0 * b0 + uv1 * b1 + uv2 * b2;
-        if (minfo.bump != NO_BUMP) {
+        if (minfo.bump != NO_BUMP && minfo.mat_type != MAT_DIELECTRIC) {
             ns = bump_shading_normal(ns, p0, p1, p2, uv0, uv1, uv2, uv, minfo.bump);
         }
         let wo_dir = -cur_dir;
@@ -1311,7 +1313,9 @@ fn decode_hit_surface(hit: Hit, cur_origin: vec3<f32>, cur_dir: vec3<f32>) -> Hi
             let tc = sample_tex_atlas(minfo.tex_id, uv).xyz;
             alb_param = vec4<f32>(alb_param.xyz * tc, alb_param.w);
         }
-        sp = SurfaceMat(alb_param, minfo.mat_type, minfo.param2);
+        // Dielectric records carry dispersion in the bump word (see encode_material).
+        let disp = select(0.0, bitcast<f32>(minfo.bump), minfo.mat_type == MAT_DIELECTRIC);
+        sp = SurfaceMat(alb_param, minfo.mat_type, minfo.param2, disp);
         p_sel = minfo.param2;
         hit_mesh_id = -f32(mat_id + 1u);
     }
@@ -1422,7 +1426,7 @@ fn medium_nee(p: vec3<f32>, dir: vec3<f32>, rng: ptr<function, u32>, ray_count: 
                     if (params.integrator == INT_MIS) {
                         w = power_heuristic(p_light, phase);
                     }
-                    out = out + le * (phase * fog_transmittance(p, wi, 0.0, t_light) * w / p_light);
+                    out = out + spec_up(le) * (phase * fog_transmittance(p, wi, 0.0, t_light) * w / p_light);
                 }
             }
         }
@@ -1437,11 +1441,125 @@ fn medium_nee(p: vec3<f32>, dir: vec3<f32>, rng: ptr<function, u32>, ray_count: 
                 if (params.integrator == INT_MIS) {
                     w = power_heuristic(es.pdf, phase);
                 }
-                out = out + es.radiance * (phase * fog_transmittance(p, es.dir, 0.0, 1e20) * w / es.pdf);
+                out = out + spec_up(es.radiance) * (phase * fog_transmittance(p, es.dir, 0.0, 1e20) * w / es.pdf);
             }
         }
     }
     return out;
+}
+
+// ---- Hero-wavelength spectral transport (mirrors src/spectral.rs) ----
+// SPECTRAL and SPEC_M0..2 (CMF -> white-balanced linear sRGB rows) are injected from Rust.
+// The three vec3 slots of radiance/throughput hold values at wl_lambda.xyz.
+var<private> wl_lambda: vec3<f32>;
+var<private> wl_pdf: vec3<f32>;
+// Smits basis (white, cyan, magenta, yellow, red, green, blue) at the three wavelengths.
+var<private> wl_basis: array<vec3<f32>, 7>;
+
+const SMITS_TABLE = array<f32, 70>(
+    1.0000, 1.0000, 0.9999, 0.9993, 0.9992, 0.9998, 1.0000, 1.0000, 1.0000, 1.0000,
+    0.9710, 0.9426, 1.0007, 1.0007, 1.0007, 1.0007, 0.1564, 0.0000, 0.0000, 0.0000,
+    1.0000, 1.0000, 0.9685, 0.2229, 0.0000, 0.0458, 0.8369, 1.0000, 1.0000, 0.9959,
+    0.0001, 0.0000, 0.1088, 0.6651, 1.0000, 1.0000, 0.9996, 0.9586, 0.9685, 0.9840,
+    0.1012, 0.0515, 0.0000, 0.0000, 0.0000, 0.0000, 0.8325, 1.0149, 1.0149, 1.0149,
+    0.0000, 0.0000, 0.0273, 0.7937, 1.0000, 0.9418, 0.1719, 0.0000, 0.0000, 0.0025,
+    1.0000, 1.0000, 0.8916, 0.3323, 0.0000, 0.0000, 0.0003, 0.0369, 0.0483, 0.0496,
+);
+
+fn spec_lobe(x: f32, mu: f32, t1: f32, t2: f32) -> f32 {
+    let t = (x - mu) * select(t2, t1, x < mu);
+    return exp(-0.5 * t * t);
+}
+
+fn spec_cie_xyz(l: f32) -> vec3<f32> {
+    let x = 1.056 * spec_lobe(l, 599.8, 0.0264, 0.0323) + 0.362 * spec_lobe(l, 442.0, 0.0624, 0.0374)
+        - 0.065 * spec_lobe(l, 501.1, 0.0490, 0.0382);
+    let y = 0.821 * spec_lobe(l, 568.8, 0.0213, 0.0247) + 0.286 * spec_lobe(l, 530.9, 0.0613, 0.0322);
+    let z = 1.217 * spec_lobe(l, 437.0, 0.0845, 0.0278) + 0.681 * spec_lobe(l, 459.0, 0.0385, 0.0725);
+    return vec3<f32>(x, y, z);
+}
+
+fn spec_rgb_weight(l: f32) -> vec3<f32> {
+    let xyz = spec_cie_xyz(l);
+    return vec3<f32>(dot(SPEC_M0, xyz), dot(SPEC_M1, xyz), dot(SPEC_M2, xyz));
+}
+
+fn spec_visible_pdf(l: f32) -> f32 {
+    let c = cosh(0.0072 * (l - 538.0));
+    return select(0.0, 0.0039398042 / (c * c), l >= 360.0 && l <= 830.0);
+}
+
+// Draw the hero wavelength and its two rotated companions; cache the Smits basis values.
+fn spec_begin(u: f32) {
+    var tbl = SMITS_TABLE;
+    for (var i: u32 = 0u; i < 3u; i = i + 1u) {
+        let ui = fract(u + f32(i) / 3.0);
+        let l = clamp(538.0 - 138.888889 * atanh(0.85691062 - 1.82750197 * ui), 360.0, 830.0);
+        wl_lambda[i] = l;
+        wl_pdf[i] = spec_visible_pdf(l);
+        let x = clamp((l - 380.0) / 34.0 - 0.5, 0.0, 9.0);
+        let i0 = min(u32(floor(x)), 8u);
+        let f = x - f32(i0);
+        for (var k: u32 = 0u; k < 7u; k = k + 1u) {
+            wl_basis[k][i] = mix(tbl[k * 10u + i0], tbl[k * 10u + i0 + 1u], f);
+        }
+    }
+}
+
+// Smits RGB -> spectral values at the three wavelengths (emission scaled into [0, 1]).
+fn spec_up(c_in: vec3<f32>) -> vec3<f32> {
+    if (!SPECTRAL) {
+        return c_in;
+    }
+    let c = max(c_in, vec3<f32>(0.0));
+    let m = max(c.x, max(c.y, c.z));
+    if (m <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let sc = max(m, 1.0);
+    let r = c.x / sc;
+    let g = c.y / sc;
+    let b = c.z / sc;
+    var v: vec3<f32>;
+    if (r <= g && r <= b) {
+        v = r * wl_basis[0];
+        if (g <= b) {
+            v = v + (g - r) * wl_basis[1] + (b - g) * wl_basis[6];
+        } else {
+            v = v + (b - r) * wl_basis[1] + (g - b) * wl_basis[5];
+        }
+    } else if (g <= r && g <= b) {
+        v = g * wl_basis[0];
+        if (r <= b) {
+            v = v + (r - g) * wl_basis[2] + (b - r) * wl_basis[6];
+        } else {
+            v = v + (b - g) * wl_basis[2] + (r - b) * wl_basis[4];
+        }
+    } else {
+        v = b * wl_basis[0];
+        if (r <= g) {
+            v = v + (r - b) * wl_basis[3] + (g - r) * wl_basis[5];
+        } else {
+            v = v + (g - b) * wl_basis[3] + (r - g) * wl_basis[4];
+        }
+    }
+    return max(v * sc, vec3<f32>(0.0));
+}
+
+// Spectral radiance at the three wavelengths -> linear RGB estimate.
+fn spec_to_rgb(l: vec3<f32>) -> vec3<f32> {
+    var out = vec3<f32>(0.0);
+    for (var i: u32 = 0u; i < 3u; i = i + 1u) {
+        if (wl_pdf[i] > 0.0 && l[i] != 0.0) {
+            out = out + spec_rgb_weight(wl_lambda[i]) * (l[i] / (wl_pdf[i] * 3.0));
+        }
+    }
+    return out;
+}
+
+fn spec_cauchy_ior(ior: f32, b: f32, l_nm: f32) -> f32 {
+    let l = l_nm * 1e-3;
+    return ior + b * (1.0 / (l * l) - 1.0 / (0.5876 * 0.5876));
 }
 
 fn trace_path(
@@ -1470,6 +1588,10 @@ fn trace_path(
     var aov_hit_delta = false;
     var aov_throughput = vec3<f32>(1.0);
     var aov_dist: f32 = 0.0;
+    var companions_alive = SPECTRAL;
+    if (SPECTRAL) {
+        spec_begin(rand_f32(rng));
+    }
 
     if (DEBUG_STAGE == 1u) {
         return TraceResult(background(cur_dir), vec3<f32>(0.5), vec3<f32>(0.0, 1.0, 0.0), 1.0, 0.0);
@@ -1502,7 +1624,7 @@ fn trace_path(
                         aov_recorded = true;
                     }
                     aov_dist = aov_dist + ts;
-                    throughput = throughput * params.fog_albedo.xyz;
+                    throughput = throughput * spec_up(params.fog_albedo.xyz);
                     if (params.integrator != INT_NAIVE) {
                         radiance = radiance + throughput * medium_nee(p, cur_dir, rng, ray_count);
                     }
@@ -1548,7 +1670,7 @@ fn trace_path(
                     w = power_heuristic(prev_bsdf_pdf, env_pdf(cur_dir));
                 }
             }
-            radiance = radiance + throughput * bg * w;
+            radiance = radiance + throughput * spec_up(bg) * w;
             break;
         }
 
@@ -1559,7 +1681,7 @@ fn trace_path(
         let normal = hs.normal;
         let ng = hs.ng;
         let front_face = hs.front_face;
-        let sp = hs.sp;
+        var sp = hs.sp;
         let p_sel = hs.p_sel;
         let hit_mesh_id = hs.hit_mesh_id;
 
@@ -1589,8 +1711,25 @@ fn trace_path(
                     }
                 }
             }
-            radiance = radiance + throughput * sp.albedo_param.xyz * w;
+            radiance = radiance + throughput * spec_up(sp.albedo_param.xyz) * w;
             break;
+        }
+
+        // AOV albedo stays RGB; transport uses spectral values.
+        let rgb_albedo = sp.albedo_param.xyz;
+        if (SPECTRAL) {
+            if (sp.mat_type == MAT_DIELECTRIC) {
+                if (sp.dispersion > 0.0) {
+                    // Each wavelength refracts differently: keep only the hero (x3).
+                    if (companions_alive) {
+                        throughput = vec3<f32>(throughput.x * 3.0, 0.0, 0.0);
+                        companions_alive = false;
+                    }
+                    sp.albedo_param.w = spec_cauchy_ior(sp.albedo_param.w, sp.dispersion, wl_lambda.x);
+                }
+            } else {
+                sp.albedo_param = vec4<f32>(spec_up(sp.albedo_param.xyz), sp.albedo_param.w);
+            }
         }
 
         let onb = build_onb(normal);
@@ -1601,7 +1740,7 @@ fn trace_path(
         }
 
         if (!aov_recorded && !is_delta) {
-            aov_albedo = aov_throughput * sp.albedo_param.xyz;
+            aov_albedo = aov_throughput * select(sp.albedo_param.xyz, rgb_albedo, SPECTRAL);
             aov_normal = normal;
             aov_depth = aov_dist;
             aov_mesh_id = select(hit_mesh_id, 0.5, aov_hit_delta);
@@ -1664,7 +1803,7 @@ fn trace_path(
                                     w = power_heuristic(p_light, bsdf_pdf(sp, onb, front_face, wo, wi));
                                 }
                                 let tr = fog_transmittance(shadow_origin, wi, shadow_t_min, t_light);
-                                radiance = radiance + throughput * f * le * (cos_i * w * tr / p_light);
+                                radiance = radiance + throughput * f * spec_up(le) * (cos_i * w * tr / p_light);
                             }
                         }
                     }
@@ -1699,7 +1838,7 @@ fn trace_path(
                                     w = power_heuristic(es.pdf, bsdf_pdf(sp, onb, front_face, wo, wi));
                                 }
                                 let tr = fog_transmittance(shadow_origin, wi, shadow_t_min, 1e20);
-                                radiance = radiance + throughput * f * es.radiance * (cos_i * w * tr / es.pdf);
+                                radiance = radiance + throughput * f * spec_up(es.radiance) * (cos_i * w * tr / es.pdf);
                             }
                         }
                     }
@@ -1721,7 +1860,7 @@ fn trace_path(
         let cos_i = abs(dot(bs.wi, normal));
         let bsdf_weight = bs.f * (cos_i / bs.pdf);
         if (!aov_recorded && sp.mat_type == MAT_METAL) {
-            aov_throughput = aov_throughput * bsdf_weight;
+            aov_throughput = aov_throughput * select(bsdf_weight, rgb_albedo, SPECTRAL);
         }
         throughput = throughput * bsdf_weight;
         if (throughput.x <= 0.0 && throughput.y <= 0.0 && throughput.z <= 0.0) {
@@ -1753,6 +1892,9 @@ fn trace_path(
         cur_dir = bs.wi;
     }
 
+    if (SPECTRAL) {
+        radiance = spec_to_rgb(radiance);
+    }
     return TraceResult(radiance, aov_albedo, aov_normal, aov_depth, aov_mesh_id);
 }
 
@@ -1773,6 +1915,7 @@ fn main(
 
     let restir_active = (params.restir_flags & 1u) != 0u
         && !fog_enabled() // reservoirs don't model fog transmittance
+        && !SPECTRAL
         && params.integrator != INT_NAIVE
         && params.light_count > 0u;
 

@@ -349,6 +349,10 @@ impl Fog {
     }
 }
 
+/// Placeholder wavelengths for the RGB instantiation of `trace_inner` (never read).
+static RGB_WAVELENGTHS: std::sync::LazyLock<crate::spectral::Wavelengths> =
+    std::sync::LazyLock::new(|| crate::spectral::Wavelengths::sample(0.5));
+
 /// Henyey-Greenstein phase function for the angle between the propagation directions
 /// (`cos_theta = dot(incoming propagation dir, outgoing dir)`).
 #[inline]
@@ -574,6 +578,8 @@ pub struct Scene {
     pub texture_bumps: Vec<Option<BumpMap>>,
     /// Optional homogeneous fog box (participating medium).
     pub fog: Option<Fog>,
+    /// Hero-wavelength spectral transport (see `spectral`); needed for dispersive glass.
+    pub spectral: bool,
     pub sky: bool,
     pub env: Option<Arc<EnvMap>>,
     pub env_intensity: f64,
@@ -673,6 +679,7 @@ impl Scene {
             texture_paths,
             texture_bumps: Vec::new(),
             fog: None,
+            spectral: false,
             sky,
             env: None,
             env_intensity: 1.0,
@@ -740,8 +747,10 @@ impl Scene {
 
     /// Bump/normal map attached to a triangle's base texture, if any.
     pub fn bump_for_tri(&self, ti: usize) -> Option<&BumpMap> {
-        let tex = self.tri_attribs.get(ti)?.tex_id;
-        if tex == NO_TEX {
+        let a = self.tri_attribs.get(ti)?;
+        let tex = a.tex_id;
+        // Dielectric records reuse the GPU bump word for dispersion; glass is never bumped.
+        if tex == NO_TEX || matches!(a.material, Material::Dielectric { .. }) {
             return None;
         }
         self.texture_bumps.get(tex as usize)?.as_ref()
@@ -985,7 +994,16 @@ impl Scene {
     /// Next-event estimation from a scattering point inside the fog: one light sample and
     /// one environment sample, each weighted by the phase function, shadow-ray transmittance
     /// and MIS against phase sampling. The caller multiplies by the path throughput.
-    fn medium_nee(&self, p: Point, dir: Vec3, fog: &Fog, rng: &mut Rng, ray_count: &mut u64) -> Color {
+    fn medium_nee<const SPECTRAL: bool>(
+        &self,
+        p: Point,
+        dir: Vec3,
+        fog: &Fog,
+        rng: &mut Rng,
+        ray_count: &mut u64,
+        wl: &crate::spectral::Wavelengths,
+    ) -> Color {
+        let up = |c: Color| if SPECTRAL { wl.upsample(c) } else { c };
         let mut out = Color::default();
         if !self.lights.is_empty() {
             let light = self.sample_light(rng);
@@ -1015,7 +1033,7 @@ impl Scene {
                         let p_light = light.select_prob * light_pdf;
                         let w = if self.integrator == Integrator::Mis { power_heuristic(p_light, phase) } else { 1.0 };
                         let tr = fog.transmittance(p, wi, 0.0, t_l);
-                        out += le * (phase * tr * w / p_light);
+                        out += up(le) * (phase * tr * w / p_light);
                     }
                 }
             }
@@ -1029,11 +1047,24 @@ impl Scene {
                     let phase = hg_phase(dir.dot(wi), fog.g);
                     let w = if self.integrator == Integrator::Mis { power_heuristic(env_pdf, phase) } else { 1.0 };
                     let tr = fog.transmittance(p, wi, 0.0, f64::INFINITY);
-                    out += le_raw * (self.env_intensity * phase * tr * w / env_pdf);
+                    out += up(le_raw * self.env_intensity) * (phase * tr * w / env_pdf);
                 }
             }
         }
         out
+    }
+
+    /// True if any surface is dispersive glass (spectral mode then matters).
+    pub fn has_dispersion(&self) -> bool {
+        let disp = |m: &Material| matches!(m, Material::Dielectric { dispersion, .. } if *dispersion > 0.0);
+        self.spheres.iter().any(|s| disp(&s.material)) || self.tri_attribs.iter().any(|a| disp(&a.material))
+    }
+
+    /// Enable/disable spectral transport. `None` = automatic (on iff the scene has
+    /// dispersive glass, so RGB scenes keep the faster RGB path).
+    pub fn with_spectral(mut self, mode: Option<bool>) -> Self {
+        self.spectral = mode.unwrap_or_else(|| self.has_dispersion());
+        self
     }
 
     pub(crate) fn sample_light(&self, rng: &mut Rng) -> AreaLight {
@@ -1053,10 +1084,20 @@ impl Scene {
         rng: &mut Rng,
         ray_count: &mut u64,
     ) -> (Color, SampleAov) {
+        if self.spectral {
+            let wl = crate::spectral::Wavelengths::sample(rng.next_f64());
+            let (l, aov) = if self.tri_geoms.is_empty() {
+                self.trace_inner::<false, false, true>(ray, depth, rng, ray_count, &wl)
+            } else {
+                self.trace_inner::<true, false, true>(ray, depth, rng, ray_count, &wl)
+            };
+            return (wl.to_rgb(l), aov);
+        }
+        let wl = &RGB_WAVELENGTHS;
         if self.tri_geoms.is_empty() {
-            self.trace_inner::<false, false>(ray, depth, rng, ray_count)
+            self.trace_inner::<false, false, false>(ray, depth, rng, ray_count, wl)
         } else {
-            self.trace_inner::<true, false>(ray, depth, rng, ray_count)
+            self.trace_inner::<true, false, false>(ray, depth, rng, ray_count, wl)
         }
     }
 
@@ -1068,21 +1109,27 @@ impl Scene {
         rng: &mut Rng,
         ray_count: &mut u64,
     ) -> (Color, SampleAov) {
+        let wl = &RGB_WAVELENGTHS;
         if self.tri_geoms.is_empty() {
-            self.trace_inner::<false, true>(ray, depth, rng, ray_count)
+            self.trace_inner::<false, true, false>(ray, depth, rng, ray_count, wl)
         } else {
-            self.trace_inner::<true, true>(ray, depth, rng, ray_count)
+            self.trace_inner::<true, true, false>(ray, depth, rng, ray_count, wl)
         }
     }
 
     #[inline(always)]
-    fn trace_inner<const HAS_TRIS: bool, const RESTIR_SKIP_PRIMARY_NEE: bool>(
+    fn trace_inner<const HAS_TRIS: bool, const RESTIR_SKIP_PRIMARY_NEE: bool, const SPECTRAL: bool>(
         &self,
         ray: &Ray,
         depth: u32,
         rng: &mut Rng,
         ray_count: &mut u64,
+        wl: &crate::spectral::Wavelengths,
     ) -> (Color, SampleAov) {
+        // In spectral mode the three Color slots hold radiance at wl.lambda[0..3]; every
+        // RGB quantity entering the path goes through `up`.
+        let up = |c: Color| if SPECTRAL { wl.upsample(c) } else { c };
+        let mut companions_alive = SPECTRAL;
         let mut cur_ray = Ray {
             origin: ray.origin,
             dir: ray.dir.unit(),
@@ -1121,9 +1168,9 @@ impl Scene {
                             aov_recorded = true;
                         }
                         aov_dist += ts;
-                        throughput = throughput.hadamard(fog.albedo);
+                        throughput = throughput.hadamard(up(fog.albedo));
                         if self.integrator != Integrator::Naive {
-                            radiance += throughput.hadamard(self.medium_nee(p, cur_ray.dir, &fog, rng, ray_count));
+                            radiance += throughput.hadamard(self.medium_nee::<SPECTRAL>(p, cur_ray.dir, &fog, rng, ray_count, wl));
                         }
                         if bounce + 1 == depth {
                             break;
@@ -1172,7 +1219,7 @@ impl Scene {
                 } else {
                     1.0
                 };
-                radiance += throughput.hadamard(bg) * w;
+                radiance += throughput.hadamard(up(bg)) * w;
                 break;
             };
 
@@ -1229,12 +1276,33 @@ impl Scene {
                         }
                     }
                 };
-                radiance += throughput.hadamard(color) * w;
+                radiance += throughput.hadamard(up(color)) * w;
                 break;
             }
 
             let wo = -cur_ray.dir;
-            let bsdf = Bsdf::new(hit.material, hit.normal, hit.front_face);
+            let shade_mat = if SPECTRAL {
+                match hit.material {
+                    Material::Lambertian { albedo } => Material::Lambertian { albedo: up(albedo) },
+                    Material::Metal { albedo, roughness } => Material::Metal { albedo: up(albedo), roughness },
+                    Material::Dielectric { ior, roughness, dispersion } if dispersion > 0.0 => {
+                        // Each wavelength refracts differently: keep only the hero (x3).
+                        if companions_alive {
+                            throughput = Color::new(throughput.x * 3.0, 0.0, 0.0);
+                            companions_alive = false;
+                        }
+                        Material::Dielectric {
+                            ior: crate::spectral::cauchy_ior(ior, dispersion, wl.lambda[0]),
+                            roughness,
+                            dispersion,
+                        }
+                    }
+                    m => m,
+                }
+            } else {
+                hit.material
+            };
+            let bsdf = Bsdf::new(shade_mat, hit.normal, hit.front_face);
             let is_delta = bsdf.is_delta();
 
             if !aov_recorded && !is_delta {
@@ -1328,7 +1396,7 @@ impl Scene {
                                         let tr = self.fog.map_or(1.0, |fg| {
                                             fg.transmittance(shadow.origin, wi, shadow_t_min, t_l)
                                         });
-                                        radiance += throughput.hadamard(f).hadamard(le)
+                                        radiance += throughput.hadamard(f).hadamard(up(le))
                                             * (cos_i * w * tr / p_light);
                                     }
                                 }
@@ -1367,7 +1435,7 @@ impl Scene {
                                 shadow_ignore,
                                 NO_PRIM,
                             ) {
-                                let le = le_raw * self.env_intensity;
+                                let le = up(le_raw * self.env_intensity);
                                 let w = match self.integrator {
                                     Integrator::Mis => power_heuristic(env_pdf, bsdf.pdf(wo, wi)),
                                     Integrator::Nee => 1.0,
@@ -1398,7 +1466,11 @@ impl Scene {
             let cos_i = sample.wi.dot(hit.normal).abs();
             let bsdf_weight = sample.f * (cos_i / sample.pdf);
             if !aov_recorded && matches!(hit.material, Material::Metal { .. }) {
-                aov_throughput = aov_throughput.hadamard(bsdf_weight);
+                // The AOV stays RGB: in spectral mode approximate the mirror tint by the albedo.
+                aov_throughput = match (SPECTRAL, hit.material) {
+                    (true, Material::Metal { albedo, .. }) => aov_throughput.hadamard(albedo),
+                    _ => aov_throughput.hadamard(bsdf_weight),
+                };
             }
             throughput = throughput.hadamard(bsdf_weight);
             if throughput.x <= 0.0 && throughput.y <= 0.0 && throughput.z <= 0.0 {
@@ -1489,7 +1561,7 @@ impl Scene {
                     "{{\"type\": \"metal\", \"albedo\": [{}, {}, {}], \"roughness\": {roughness}{tex_str}}}",
                     albedo.x, albedo.y, albedo.z
                 ),
-                Material::Dielectric { ior, roughness } => {
+                Material::Dielectric { ior, roughness, .. } => {
                     format!("{{\"type\": \"dielectric\", \"ior\": {ior}, \"roughness\": {roughness}}}")
                 }
                 Material::Emissive { color } => format!(
@@ -1929,6 +2001,7 @@ pub fn demo_scene(seed: u64, accel: AccelMode) -> Scene {
                 Material::Dielectric {
                     ior: 1.5,
                     roughness: 0.0,
+                    dispersion: 0.0,
                 }
             } else {
                 Material::Emissive {
@@ -1948,6 +2021,7 @@ pub fn demo_scene(seed: u64, accel: AccelMode) -> Scene {
         material: Material::Dielectric {
             ior: 1.5,
             roughness: 0.0,
+            dispersion: 0.0,
         },
     });
     spheres.push(Sphere {
@@ -2017,6 +2091,7 @@ pub fn field_scene(n: usize, seed: u64, accel: AccelMode) -> Scene {
         material: Material::Dielectric {
             ior: 1.5,
             roughness: 0.0,
+            dispersion: 0.0,
         },
     });
     Scene::with_accel(spheres, true, accel)
@@ -2096,6 +2171,7 @@ pub fn cornell_scene(accel: AccelMode) -> Scene {
         material: Material::Dielectric {
             ior: 1.5,
             roughness: 0.0,
+            dispersion: 0.0,
         },
     });
     Scene::with_accel(spheres, false, accel)
@@ -2209,6 +2285,112 @@ fn push_box(
         Point::new(hi.x, hi.y, hi.z),
         mat,
     );
+}
+
+/// Push triangle (a, b, c) wound so its geometric normal points away from `inside`.
+fn push_tri_outward(
+    geoms: &mut Vec<TriGeom>,
+    attribs: &mut Vec<TriAttrib>,
+    a: Point,
+    b: Point,
+    c: Point,
+    inside: Point,
+    mat: Material,
+) {
+    let n = (b - a).cross(c - a);
+    let (b, c) = if n.dot(a - inside) < 0.0 { (c, b) } else { (b, c) };
+    geoms.push(TriGeom { p0: a, p1: b, p2: c });
+    attribs.push(TriAttrib::flat(mat));
+}
+
+/// Closed upright triangular prism: equilateral cross-section of side `side` in the x-z
+/// plane centred at (`cx`, `cz`) with one apex pointing towards +z (the camera), extruded
+/// over y in [`y0`, `y1`].
+#[allow(clippy::too_many_arguments)]
+fn push_prism(
+    geoms: &mut Vec<TriGeom>,
+    attribs: &mut Vec<TriAttrib>,
+    cx: f64,
+    cz: f64,
+    side: f64,
+    y0: f64,
+    y1: f64,
+    mat: Material,
+) {
+    let r = side / 3f64.sqrt(); // circumradius
+    let xz: [(f64, f64); 3] = std::array::from_fn(|i| {
+        let a = std::f64::consts::FRAC_PI_2 + i as f64 * 2.0 * std::f64::consts::PI / 3.0;
+        (cx + r * a.cos(), cz + r * a.sin())
+    });
+    let inside = Point::new(cx, 0.5 * (y0 + y1), cz);
+    let v = |i: usize, y: f64| Point::new(xz[i].0, y, xz[i].1);
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        push_tri_outward(geoms, attribs, v(i, y0), v(j, y0), v(j, y1), inside, mat);
+        push_tri_outward(geoms, attribs, v(i, y0), v(j, y1), v(i, y1), inside, mat);
+    }
+    push_tri_outward(geoms, attribs, v(0, y0), v(1, y0), v(2, y0), inside, mat);
+    push_tri_outward(geoms, attribs, v(0, y1), v(1, y1), v(2, y1), inside, mat);
+}
+
+/// Dispersion showcase: an upright SF11 flint-glass prism (n_d = 1.785, Cauchy B = 0.016 µm²,
+/// i.e. n_F − n_C ≈ 0.0305 like the real glass) and a glass ball of the same flint in front of
+/// a dark wall with thin, bright light strips. Seen through the glass each white strip is
+/// spread into a spectrum, and the strips cast caustics with coloured fringes. Renders
+/// spectrally (see `spectral`).
+pub fn prism_scene(accel: AccelMode) -> Scene {
+    let mut geoms = Vec::new();
+    let mut attribs = Vec::new();
+    let floor = Material::Lambertian { albedo: Color::new(0.5, 0.5, 0.5) };
+    let wall = Material::Lambertian { albedo: Color::new(0.12, 0.12, 0.13) };
+    let flint = Material::Dielectric { ior: 1.785, roughness: 0.0, dispersion: 0.016 };
+    let strip = Material::Emissive { color: Color::new(8.0, 8.0, 8.0) };
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(-8.0, 0.0, -2.5),
+        Point::new(-8.0, 0.0, 6.0),
+        Point::new(8.0, 0.0, 6.0),
+        Point::new(8.0, 0.0, -2.5),
+        floor,
+    );
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(-8.0, 0.0, -2.5),
+        Point::new(8.0, 0.0, -2.5),
+        Point::new(8.0, 5.0, -2.5),
+        Point::new(-8.0, 5.0, -2.5),
+        wall,
+    );
+    // Seven thin vertical light strips just in front of the back wall.
+    for i in 0..7 {
+        let x = -1.8 + 0.6 * i as f64;
+        push_quad(
+            &mut geoms,
+            &mut attribs,
+            Point::new(x - 0.03, 0.15, -2.45),
+            Point::new(x + 0.03, 0.15, -2.45),
+            Point::new(x + 0.03, 2.6, -2.45),
+            Point::new(x - 0.03, 2.6, -2.45),
+            strip,
+        );
+    }
+    push_prism(&mut geoms, &mut attribs, -0.75, 0.2, 0.9, 0.0, 1.5, flint);
+    let spheres = vec![
+        Sphere { center: Point::new(0.85, 0.55, 0.3), radius: 0.55, material: flint },
+        // Dim fill high above so the floor and objects read.
+        Sphere {
+            center: Point::new(0.0, 9.0, 4.0),
+            radius: 2.0,
+            material: Material::Emissive { color: Color::new(0.25, 0.25, 0.28) },
+        },
+    ];
+    Scene::with_prims(spheres, geoms, attribs, Vec::new(), Vec::new(), false, accel)
+}
+
+pub fn prism_camera(aspect: f64) -> Camera {
+    Camera::new(Vec3::new(0.0, 1.15, 4.3), Vec3::new(0.0, 0.75, 0.0), 38.0, aspect, 0.0)
 }
 
 /// Classic Cornell box built from triangles using the published Cornell Program of
@@ -2483,6 +2665,7 @@ pub fn materials_scene(accel: AccelMode) -> Scene {
             material: Material::Dielectric {
                 ior: 1.5,
                 roughness: r,
+                dispersion: 0.0,
             },
         });
     }
@@ -2613,6 +2796,7 @@ pub fn many_lights_scene(accel: AccelMode) -> Scene {
             1 => Material::Dielectric {
                 ior: 1.5,
                 roughness: 0.02,
+                dispersion: 0.0,
             },
             _ => Material::Lambertian {
                 albedo: Color::new(0.75, 0.73, 0.70),
@@ -2870,7 +3054,8 @@ pub(crate) fn parse_material_json(v: &JsonValue) -> Result<Material, String> {
         "dielectric" | "glass" => {
             let ior = v.get("ior").map_or(Ok(1.5), |x| x.as_f64())?;
             let roughness = v.get("roughness").map_or(Ok(0.0), |r| r.as_f64())?;
-            Ok(Material::Dielectric { ior, roughness })
+            let dispersion = v.get("dispersion").map_or(Ok(0.0), |d| d.as_f64())?.max(0.0);
+            Ok(Material::Dielectric { ior, roughness, dispersion })
         }
         "emissive" => {
             let c = v
@@ -3964,6 +4149,98 @@ mod tests {
         }
     }
 
+    /// Spectral transport of a scene without dispersion reproduces the RGB render
+    /// (Smits upsampling round-trips colours within ~1-3%, interreflections compound it).
+    #[test]
+    fn spectral_matches_rgb_without_dispersion() {
+        let (w, h) = (32, 24);
+        let cam = cornell_camera(w as f64 / h as f64);
+        let rgb = cornell_scene(AccelMode::Bvh4);
+        assert!(!rgb.has_dispersion());
+        let spec = cornell_scene(AccelMode::Bvh4).with_spectral(Some(true));
+        let mean = |sc: &Scene| {
+            let (px, _) = render_cpu(sc, &cam, w, h, 1024, 16, 8);
+            let n = px.len() as f64;
+            px.iter().fold(Color::default(), |a, c| a + *c) / n
+        };
+        let (a, b) = (mean(&rgb), mean(&spec));
+        for (x, y) in [(a.x, b.x), (a.y, b.y), (a.z, b.z)] {
+            assert!((x - y).abs() < 0.04 * x.max(1e-3), "rgb {a:?} vs spectral {b:?}");
+        }
+    }
+
+    /// Albedo-1 diffuse sphere in a uniform white environment stays at 1 in spectral mode.
+    #[test]
+    fn spectral_white_furnace() {
+        let env = Arc::new(EnvMap::from_pixels(16, 8, vec![Color::new(1.0, 1.0, 1.0); 16 * 8]));
+        let cam = Camera::new(Vec3::new(0.0, 0.0, 4.0), Vec3::new(0.0, 0.0, 0.0), 25.0, 1.0, 0.0);
+        let scene = Scene::with_accel(
+            vec![Sphere {
+                center: Vec3::new(0.0, 0.0, 0.0),
+                radius: 1.0,
+                material: Material::Lambertian { albedo: Color::new(1.0, 1.0, 1.0) },
+            }],
+            false,
+            AccelMode::Bvh4,
+        )
+        .with_env(Some(env), 1.0)
+        .with_spectral(Some(true));
+        let (px, _) = render_cpu(&scene, &cam, 8, 8, 2048, 64, 4);
+        let m = px.iter().fold(Color::default(), |a, c| a + *c) / px.len() as f64;
+        for v in [m.x, m.y, m.z] {
+            assert!((v - 1.0).abs() < 0.02, "furnace {m:?}");
+        }
+    }
+
+    /// Dispersive glass splits white light into colour; the same glass without dispersion
+    /// leaves the (all-grey) prism scene grey. Spectral mode turns on automatically.
+    #[test]
+    fn dispersion_creates_colour() {
+        let (w, h) = (64, 36);
+        let cam = prism_camera(w as f64 / h as f64);
+        let disp = prism_scene(AccelMode::Bvh4).with_spectral(None);
+        assert!(disp.spectral && disp.has_dispersion());
+        let mut flat = prism_scene(AccelMode::Bvh4);
+        let undisperse = |m: &mut Material| {
+            if let Material::Dielectric { dispersion, .. } = m {
+                *dispersion = 0.0;
+            }
+        };
+        flat.spheres.iter_mut().for_each(|s| undisperse(&mut s.material));
+        flat.tri_attribs.iter_mut().for_each(|a| undisperse(&mut a.material));
+        let flat = flat.with_spectral(Some(true));
+        assert!(!flat.has_dispersion());
+        // Most saturated 4x4 block average: the rainbow is local, and averaging blocks
+        // cancels most of the per-pixel colour noise of wavelength sampling.
+        let chroma = |sc: &Scene| {
+            let (px, _) = render_cpu(sc, &cam, w, h, 512, 12, 8);
+            let mut best = 0.0f64;
+            for by in 0..h / 4 {
+                for bx in 0..w / 4 {
+                    let mut c = Color::default();
+                    for y in 0..4 {
+                        for x in 0..4 {
+                            let p = px[(by * 4 + y) * w + bx * 4 + x];
+                            c += Color::new(p.x.min(1.0), p.y.min(1.0), p.z.min(1.0)) / 16.0;
+                        }
+                    }
+                    best = best.max(c.x.max(c.y).max(c.z) - c.x.min(c.y).min(c.z));
+                }
+            }
+            best
+        };
+        let (cd, cf) = (chroma(&disp), chroma(&flat));
+        assert!(cd > 4.0 * cf && cd > 0.05, "chroma with dispersion {cd} vs without {cf}");
+    }
+
+    #[test]
+    fn spectral_auto_mode_follows_dispersion() {
+        assert!(!cornell_scene(AccelMode::Bvh4).with_spectral(None).spectral);
+        assert!(prism_scene(AccelMode::Bvh4).with_spectral(None).spectral);
+        assert!(cornell_scene(AccelMode::Bvh4).with_spectral(Some(true)).spectral);
+        assert!(!prism_scene(AccelMode::Bvh4).with_spectral(Some(false)).spectral);
+    }
+
     /// Purely absorbing fog in front of an emitter: radiance = Le * exp(-sigma_t * d)
     /// (Beer-Lambert), for every integrator.
     #[test]
@@ -4184,6 +4461,7 @@ mod tests {
                     material: Material::Dielectric {
                         ior: 1.5,
                         roughness: 0.0,
+                        dispersion: 0.0,
                     },
                 },
                 Sphere {

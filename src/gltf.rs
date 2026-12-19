@@ -263,7 +263,7 @@ pub fn parse_gltf(
         let emission_masked = m.get("emissiveTexture").is_some();
         let material = match emissive {
             Some(e) if !emission_masked && e.x.max(e.y).max(e.z) > 1e-6 => Material::Emissive { color: e },
-            _ if transmission > 0.5 => Material::Dielectric { ior, roughness },
+            _ if transmission > 0.5 => Material::Dielectric { ior, roughness, dispersion: 0.0 },
             _ if metallic >= 0.5 => Material::Metal { albedo: base_color, roughness },
             _ => Material::Lambertian { albedo: base_color },
         };

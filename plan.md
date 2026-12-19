@@ -36,7 +36,7 @@ Constraints that apply to every item:
       vs MIS.
 - [x] B5. **Volumetrics**: homogeneous participating medium (global fog + per-object medium),
       free-flight distance sampling, NEE through media (light shafts); fog density UI.
-- [ ] B6. **Spectral rendering + dispersion**: hero-wavelength spectral mode, Cauchy/Sellmeier
+- [x] B6. **Spectral rendering + dispersion**: hero-wavelength spectral mode, Cauchy/Sellmeier
       IOR for glass, RGB→spectrum upsampling; prism/caustics showcase scene.
 
 ## Phase C: write-up and outreach (Claude)

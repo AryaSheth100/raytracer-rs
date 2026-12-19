@@ -14,7 +14,7 @@ use raytracer_rs::scene::{
     cornell_camera, cornell_diffuse_scene, cornell_mesh_camera, cornell_mesh_scene,
     cornell_scene, demo_camera, demo_scene, diffuse_env_camera, diffuse_env_scene, field_camera,
     field_scene, load_scene_file, many_lights_camera, many_lights_scene, materials_camera,
-    materials_scene, render_cpu, render_cpu_with_aovs, Accel, AccelMode, Camera, ExportConfig,
+    materials_scene, prism_camera, prism_scene, render_cpu, render_cpu_with_aovs, Accel, AccelMode, Camera, ExportConfig,
     Integrator, Scene,
 };
 use raytracer_rs::vec3::Color;
@@ -156,6 +156,18 @@ fn set_gpu_traversal(val: &str) {
 /// commands and applied when the scene is loaded.
 static FOG_ARGS: std::sync::Mutex<(f64, f64, f64)> = std::sync::Mutex::new((0.0, 0.3, 0.9));
 
+/// `--spectral on|off|auto` (auto = on iff the scene has dispersive glass).
+static SPECTRAL_ARG: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+fn set_spectral_arg(val: &str) {
+    *SPECTRAL_ARG.lock().unwrap() = match val {
+        "on" | "true" | "1" => Some(true),
+        "off" | "false" | "0" => Some(false),
+        "auto" => None,
+        other => panic!("unknown spectral mode {other} (use on/off/auto)"),
+    };
+}
+
 fn set_fog_arg(flag: &str, val: &str) {
     let v: f64 = val.parse().unwrap_or_else(|_| panic!("{flag} needs a number"));
     let mut f = FOG_ARGS.lock().unwrap();
@@ -258,6 +270,7 @@ fn parse_args() -> Args {
             "--denoise" => denoise = parse_denoise(val),
             "--restir" => restir = parse_on_off("--restir", val),
             "--fog" | "--fog-g" | "--fog-albedo" => set_fog_arg(argv[i].as_str(), val),
+            "--spectral" => set_spectral_arg(val),
             "--aov-out" => aov_out = Some(val.clone()),
             "--firefly-threshold" => {
                 let k: f64 = val.parse().expect("firefly-threshold must be a number");
@@ -484,8 +497,9 @@ fn load_configured_scene(
                 "materials" => (materials_scene(scene_accel), materials_camera(aspect)),
                 "many-lights" => (many_lights_scene(scene_accel), many_lights_camera(aspect)),
                 "diffuse-env" => (diffuse_env_scene(scene_accel), diffuse_env_camera(aspect)),
+                "prism" => (prism_scene(scene_accel), prism_camera(aspect)),
                 other => panic!(
-                    "unknown scene {other} (use demo, field, cornell, cornell-diffuse, cornell-mesh, materials, many-lights, or diffuse-env)"
+                    "unknown scene {other} (use demo, field, cornell, cornell-diffuse, cornell-mesh, materials, many-lights, diffuse-env, or prism)"
                 ),
             };
             (sc, cm, None, 1.0, scene_name.to_string(), None)
@@ -521,6 +535,10 @@ fn load_configured_scene(
     } else {
         scene
     };
+    let scene = scene.with_spectral(*SPECTRAL_ARG.lock().unwrap());
+    if scene.spectral {
+        eprintln!("spectral rendering: on (hero wavelength, 3 wavelengths per path)");
+    }
     (scene, cam, effective_env_path, scene_label, scene_exposure)
 }
 
@@ -609,6 +627,7 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
             }
             "--restir" => restir = parse_on_off("--restir", val),
             "--fog" | "--fog-g" | "--fog-albedo" => set_fog_arg(argv[i].as_str(), val),
+            "--spectral" => set_spectral_arg(val),
             "--exposure" => exposure_ev = Some(val.parse().expect("exposure must be a number")),
             "--tonemap" => {
                 #[cfg(feature = "gpu")]

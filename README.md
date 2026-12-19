@@ -520,6 +520,20 @@ A homogeneous **participating medium** confined to a box (by default the bounds 
 - **Controls:** `--fog τ` (optical depth across the fog box, so it means the same at any scene scale), `--fog-g g`, `--fog-albedo a`; in the web demo an *Atmosphere* group with Fog and Anisotropy sliders (also in share links). ReSTIR is bypassed while fog is on (its reservoirs don't model transmittance). The fog code is a compile-time specialisation (`HAS_FOG`): with fog off the shader contains no medium code (a runtime-disabled branch alone cost 4–9% throughput from register pressure), and the fog variant is compiled on first use.
 - **Tests:** box overlap and Beer–Lambert transmittance; HG normalisation, sampled pdf = phase value and mean cosine = g; a **medium white furnace** (albedo-1 fog under uniform light stays at 1 for every integrator, CPU and GPU); absorbing fog in front of an emitter matches Le·e^(−σt·d); CPU/GPU statistical parity on a foggy Cornell box (mean difference ≤ 3·10⁻⁴, ray counts within 0.01%).
 
+## Spectral rendering and dispersion (`spectral.rs`, `pathtracer.wgsl`)
+
+![SF11 flint-glass prism and ball splitting white light strips into spectra](docs/dispersion.jpg)
+
+*`--scene prism` on the GPU (1600×900, 16384 spp, no denoiser, 40 s). Through the prism each white strip spreads into a full spectrum; the ball shows coloured fringes.*
+
+Glass can be **dispersive**: `Dielectric { ior, roughness, dispersion }` uses Cauchy's law n(λ) = ior + B·(1/λ² − 1/λ_d²), with `ior` at the sodium d-line. The showcase uses SF11 flint (n_d = 1.785, B = 0.016 µm², giving n_F − n_C ≈ 0.0305 like the real glass). In JSON scenes it's `"dispersion": 0.016`. Light of different wavelengths then takes different paths, which an RGB renderer can't represent, so these scenes render **spectrally**:
+
+- **Hero-wavelength sampling** (Wilkie et al. 2014) with 3 wavelengths per path: a hero λ₀ from pbrt-v4's visible-light distribution and two companions at rotated positions. The three spectral values travel in the same slots as RGB, so NEE, MIS, fog and Russian roulette are shared unchanged. At a dispersive surface the companions are dropped and the hero continues with weight 3, which keeps the estimate unbiased.
+- **RGB → spectrum**: Smits' (1999) seven-basis upsampling for albedos, emission (scaled), environment and fog. **Spectrum → RGB**: CIE 1931 matching functions (Wyman et al. 2013 analytic fit) and the sRGB matrix, white-balanced so a flat spectrum is exactly RGB white (white lights stay white).
+- **Automatic**: on only when the scene contains dispersive glass. Override with `--spectral on|off|auto`; `off` renders the same glass without colour. All other scenes keep the RGB path, which compiles the spectral code out (CPU const generic, GPU `const SPECTRAL`), so measured throughput is unchanged. The web demo has the scene as *Prism — spectral dispersion*.
+- **Tests:** the CIE fit (∫ȳ within 1% of 106.86 nm, equal-energy white), the wavelength pdf (normalised, matches its inverse CDF), RGB → spectrum → RGB round trip (greys < 0.1%, typical colours < 2%, pure primaries < 4%), unbiasedness of the hero estimator, Cauchy ordering and BK7's n_F − n_C, a spectral white furnace, spectral vs RGB on the Cornell box (no dispersion: means within 4%), dispersion creates colour while the same glass without it stays grey, and CPU/GPU parity on the prism and on a spectral Cornell box (mean differences ≤ 3.5·10⁻⁴).
+- **Limits:** caustics from small lights through glass converge slowly in a unidirectional path tracer, so the showcase lights the glass with large emissive strips. Smits' basis can't reproduce the most saturated colours exactly (the up-to-4% primary error above).
+
 ## ReSTIR DI (`src/gpu/restir.rs`, `src/restir.rs`)
 
 Spatiotemporal reservoir resampling (Bitterli et al. 2020) for **direct lighting at the primary hit** (`--restir on`, the `L` key in the viewer, and the *ReSTIR* switch in the web demo; **off by default**). Indirect bounces and the environment map keep the existing NEE + MIS.

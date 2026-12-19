@@ -14,5 +14,6 @@ pub mod restir;
 pub mod rng;
 pub mod rtscene;
 pub mod scene;
+pub mod spectral;
 pub mod vec3;
 pub mod viewer;

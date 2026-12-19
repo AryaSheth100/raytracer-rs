@@ -11,7 +11,10 @@ pub enum Material {
     /// Microfacet conductor (GGX + Schlick Fresnel with `F0 = albedo`); roughness = 0 is a mirror.
     Metal { albedo: Color, roughness: f64 },
     /// Microfacet dielectric (Walter et al. 2007 GGX); roughness = 0 is perfect glass.
-    Dielectric { ior: f64, roughness: f64 },
+    /// `ior` is the index at the sodium d-line (587.6 nm). `dispersion` is Cauchy's B
+    /// coefficient in µm² (0 = non-dispersive; BK7 ≈ 0.0042, dense flint ≈ 0.012):
+    /// n(λ) = ior + B·(1/λ² − 1/λ_d²). Dispersive glass makes paths spectral (see `spectral`).
+    Dielectric { ior: f64, roughness: f64, dispersion: f64 },
     /// Light source emitting constant radiance.
     Emissive { color: Color },
 }
@@ -145,7 +148,7 @@ impl Bsdf {
                     is_specular: false,
                 }
             }
-            Material::Dielectric { ior, roughness } => {
+            Material::Dielectric { ior, roughness, .. } => {
                 let (eta_o, eta_i) = if self.front_face {
                     (1.0, ior)
                 } else {
@@ -267,7 +270,7 @@ impl Bsdf {
                 }
                 eval_ggx_metal_local(wo_l, wi_l, albedo, roughness * roughness)
             }
-            Material::Dielectric { ior, roughness } => {
+            Material::Dielectric { ior, roughness, .. } => {
                 if roughness < DELTA_ROUGHNESS {
                     return Color::default();
                 }
@@ -303,7 +306,7 @@ impl Bsdf {
                 }
                 pdf_ggx_metal_local(wo_l, wi_l, roughness * roughness)
             }
-            Material::Dielectric { ior, roughness } => {
+            Material::Dielectric { ior, roughness, .. } => {
                 if roughness < DELTA_ROUGHNESS {
                     return 0.0;
                 }
@@ -612,6 +615,7 @@ mod tests {
             Material::Dielectric {
                 ior: 1.5,
                 roughness: 0.3,
+                dispersion: 0.0,
             },
         ];
         for &mat in &materials {
@@ -654,6 +658,7 @@ mod tests {
             Material::Dielectric {
                 ior: 1.5,
                 roughness: 0.4,
+                dispersion: 0.0,
             },
         ];
         for &mat in &mats {
@@ -689,6 +694,7 @@ mod tests {
                 Material::Dielectric {
                     ior: 1.5,
                     roughness: 0.35,
+                    dispersion: 0.0,
                 },
                 n,
                 front,
@@ -735,6 +741,7 @@ mod tests {
             Material::Dielectric {
                 ior: 1.5,
                 roughness: 0.0,
+                dispersion: 0.0,
             },
             n,
             true,

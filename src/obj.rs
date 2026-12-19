@@ -104,7 +104,7 @@ fn mtl_to_material(m: &MtlEntry) -> (Material, Option<String>, Option<String>) {
         } else {
             ns_to_roughness(m.ns)
         };
-        return (Material::Dielectric { ior, roughness }, None, None);
+        return (Material::Dielectric { ior, roughness, dispersion: 0.0 }, None, None);
     }
     let ks_max = m.ks.x.max(m.ks.y).max(m.ks.z);
     if m.map_kd.is_none()
