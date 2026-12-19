@@ -382,12 +382,17 @@ pub fn run_headless(
     if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
         required_features |= wgpu::Features::TIMESTAMP_QUERY;
     }
+    let experimental_features = crate::gpu::configure_device_for_traversal(
+        &adapter,
+        &mut required_features,
+        &mut required_limits,
+    )?;
 
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("viewer-headless-device"),
         required_features,
         required_limits,
-        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        experimental_features,
         memory_hints: wgpu::MemoryHints::Performance,
         trace: wgpu::Trace::Off,
         ..Default::default()

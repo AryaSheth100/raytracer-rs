@@ -98,16 +98,18 @@ cargo run --release --features gpu -- --backend gpu --scene materials --env asse
 cargo run --release --features gpu -- --backend gpu --scene cornell --width 1280 --samples 4 --denoise atrous --out cornell_denoised.ppm
 cargo run --release -- --scene cornell --width 640 --samples 16 --denoise atrous --aov-out out/cornell --out out/cornell.pfm
 cargo run --release -- --bench
+cargo run --release --features gpu -- --backend gpu --gpu-traversal hwrt --scene-file scenes/sponza.json --width 1280 --samples 512 --denoise atrous --out sponza_hwrt.ppm
 cargo run --release --features gpu -- --bench --backend gpu
 ./scripts/bench_scaling.sh
 cargo run --release --features viewer -- view --scene-file scenes/sponza.json
+cargo run --release --features viewer -- view --gpu-traversal hwrt --scene-file scenes/sponza.json
 cargo run --release --features viewer -- view --headless --scene-file scenes/breakfast_room.json --frames 42 --flythrough --denoise atrous --temporal on --out-dir frames
 cargo test --release
 cargo test --release --features gpu
 cargo test --release --features viewer
 ```
 
-Flags: `--width` (default height is 16:9), `--height` (explicit pixel height), `--aspect` (aspect ratio as decimal like `1.0` or `W:H` like `4:3`, ignored if `--height` is set), `--samples` per pixel, `--depth` (max bounces), `--out` (`.ppm` for gamma-2 8-bit PPM, or `.pfm` for linear float32 Portable Float Map), `--scene demo|field|cornell|cornell-diffuse|cornell-mesh|materials|diffuse-env`, `--scene-file path.json` (load a JSON scene placing `.obj` meshes with transforms, material overrides, spheres, camera, HDRI, and optional `sun` light), `--spheres N` (size of the `field` scene), `--integrator naive|nee|mis` (default `mis`), `--env path.hdr` (Radiance `.hdr` equirectangular environment map), `--env-intensity F` (default `1.0`), `--no-dof` (force pinhole camera), `--export-scene scene.json` (export scene/camera/materials/OBJ meshes as JSON and exit), `--accel bvh4|bvh2|none` (default `bvh4`), `--no-bvh` (alias for `--accel none`), `--threads N`, `--backend cpu|gpu` (default `cpu`; requires `--features gpu` for `gpu`), `--denoise none|atrous` (default `none`), `--aov-out prefix` (write `{prefix}_albedo.pfm`, `{prefix}_normal.pfm`, `{prefix}_depth.pfm`, `{prefix}_variance.pfm` in linear 3-channel PFM), `--firefly-suppress` (enable optional 3×3 neighbor outlier clamp at `mean_8 + 4·std_8 + 0.05` in demodulated space; or `--firefly-threshold K`), `--bench` (or `bench` subcommand — renders a fixed benchmark scene without writing an image and reports total primary + bounce + shadow rays and Mrays/s), `--compare a b` (compares two binary PPMs or two linear PFMs and prints RMSE and per-channel bias/difference). Output defaults to binary PPM (`.ppm`), or linear float32 PFM when `--out` ends with `.pfm`.
+Flags: `--width` (default height is 16:9), `--height` (explicit pixel height), `--aspect` (aspect ratio as decimal like `1.0` or `W:H` like `4:3`, ignored if `--height` is set), `--samples` per pixel, `--depth` (max bounces), `--out` (`.ppm` for gamma-2 8-bit PPM, or `.pfm` for linear float32 Portable Float Map), `--scene demo|field|cornell|cornell-diffuse|cornell-mesh|materials|diffuse-env`, `--scene-file path.json` (load a JSON scene placing `.obj` meshes with transforms, material overrides, spheres, camera, HDRI, and optional `sun` light), `--spheres N` (size of the `field` scene), `--integrator naive|nee|mis` (default `mis`), `--env path.hdr` (Radiance `.hdr` equirectangular environment map), `--env-intensity F` (default `1.0`), `--no-dof` (force pinhole camera), `--export-scene scene.json` (export scene/camera/materials/OBJ meshes as JSON and exit), `--accel bvh4|bvh2|none` (default `bvh4`), `--no-bvh` (alias for `--accel none`), `--threads N`, `--backend cpu|gpu` (default `cpu`; requires `--features gpu` for `gpu`), `--gpu-traversal stack|flat|threaded|hwrt` (default `flat` on native; `hwrt` uses native experimental hardware ray queries on Vulkan/DX12 when supported), `--denoise none|atrous` (default `none`), `--aov-out prefix` (write `{prefix}_albedo.pfm`, `{prefix}_normal.pfm`, `{prefix}_depth.pfm`, `{prefix}_variance.pfm` in linear 3-channel PFM), `--firefly-suppress` (enable optional 3×3 neighbor outlier clamp at `mean_8 + 4·std_8 + 0.05` in demodulated space; or `--firefly-threshold K`), `--bench` (or `bench` subcommand — renders a fixed benchmark scene without writing an image and reports total primary + bounce + shadow rays and Mrays/s), `--compare a b` (compares two binary PPMs or two linear PFMs and prints RMSE and per-channel bias/difference). Output defaults to binary PPM (`.ppm`), or linear float32 PFM when `--out` ends with `.pfm`.
 
 ## How it works
 
@@ -256,6 +258,31 @@ Behind the optional `gpu` Cargo feature (`wgpu`, `pollster`, `bytemuck` — keep
 - **Per-pixel/sample PCG RNG.** Each sample initializes a 32-bit PCG hash from `(pixel_index, sample_index)` and uses branchless analytical sampling (`cos`/`sin` on the unit disk and sphere) to avoid warp divergence from rejection loops.
 - **`f32` precision notes.** All GPU math runs in `f32`. Two numerical safeguards keep `f32` accurate against the `f64` CPU reference: (1) `hit_sphere` uses the *Ray Tracing Gems* Ch. 7 formulation (`disc = r² − |oc − half_b·dir|²` plus Citardauq's `c / q`, `q` roots) so distant small spheres don't lose mantissa bits to `half_b² − c`; and (2) `hit_scene` tracks `ignore_idx` to skip the sphere just exited on outward bounces (reflection/Lambertian or exiting refraction, while still allowing internal dielectric hits), preventing `dot(oc, oc) − r²` quantization (~`0.0625` ULP around `10⁶` on the `r = 1000` floor) from causing grazing self-intersections. At 640×360 @ 256 spp, GPU and CPU total ray counts match within **0.003%** on `demo` (`176,596,620` vs `176,592,876`) and **0.001%** on `field` (`136,637,916` vs `136,638,640`), with `RMSE = 0.01087` (`demo`) and `0.01299` (`field`).
 - **Ray counting.** Threads accumulate their ray count in a register, reduce once per 8×4 workgroup via shared `workgroup` memory, and update a 64-bit emulated (`rays_lo`/`rays_hi`) global atomic counter so multi-billion-ray renders never overflow `u32` or contend on a single global atomic.
+
+### Hardware ray tracing (`--gpu-traversal hwrt`)
+
+On native builds where the GPU adapter exposes `wgpu::Features::EXPERIMENTAL_RAY_QUERY` (Vulkan `VK_KHR_ray_query` + `VK_KHR_acceleration_structure` on RADV), `--gpu-traversal hwrt` replaces software BVH traversal in both the CLI renderer and `raytracer-rs view` with hardware ray queries in a separate WGSL specialization (`enable wgpu_ray_query` + [`src/gpu/traversal_hwrt.wgsl`](src/gpu/traversal_hwrt.wgsl)), leaving the default software shaders completely feature-free:
+
+- **BLAS & TLAS layout.** Triangles go into a triangle BLAS referencing `tri_geoms` directly (stride 12 bytes, `Float32x3` vertices). Opaque non-emissive triangles are flagged `OPAQUE` so hardware intersection commits them without shader intervention; alpha-cutout triangles (`map_d`) and emissive triangles (whose NEE shadow rays pass `ignore2 = light.prim_ref`) are placed in a non-opaque geometry (`NO_DUPLICATE_ANY_HIT_INVOCATION`) so the candidate loop can run `alpha_pass` and `ignore` checks. Spheres go into a procedural AABB BLAS (conservatively rounded `f32` bounds). A single-level TLAS places both BLASes with identity transforms.
+- **Ray queries (`hit_scene` / `occluded_scene`).** Closest-hit rays initialize a `ray_query` with flags `0`, loop `while (rayQueryProceed(&rq))` to test candidate sphere AABBs (running the exact existing *Ray Tracing Gems* Ch. 7 `hit_sphere` test and committing via `rayQueryGenerateIntersection`) and candidate non-opaque triangles (`alpha_pass` + `rayQueryConfirmIntersection`), and convert Vulkan's `(1 - b.x - b.y, b.x, b.y)` barycentrics to our `(b0, b1, 1 - b0 - b1)` convention. Shadow rays pass `TERMINATE_ON_FIRST_HIT` (`0x4`) and call `rayQueryTerminate(&rq)` on the first un-ignored hit.
+- **Self-intersection behavior.** Procedural spheres and non-opaque triangles honor `ignore_idx` / `(ignore1, ignore2)` identically to software BVH. Opaque triangles skip candidate callbacks in hardware and rely on `offset_ray` (RTG Ch. 6) + `t_min = 1e-6`—which keeps `demo`, `cornell-mesh`, `alpha-cutout`, and `sponza` within `0.00000–0.00015` RMSE and `0.99999–1.00000` ray-count ratio vs. `flat`.
+- **Why WebGPU can't use it yet.** WebGPU 1.0 has no standardized acceleration-structure or `ray_query` API; `wgpu::Features::EXPERIMENTAL_RAY_QUERY` is a native-only extension requiring `ExperimentalFeatures::enabled()`, so `TraversalMode::HardwareRt` is gated out on `wasm32-unknown-unknown` at compile time.
+
+#### Software BVH (`flat` / `threaded`) vs. Hardware RT (`hwrt`) on RX 9070 XT
+
+Measured on **AMD Radeon RX 9070 XT (Vulkan RADV)** via `--bench --backend gpu --gpu-traversal <mode>`:
+
+| Scene | Primitives | `flat` Mrays/s | `threaded` Mrays/s | `hwrt` Mrays/s | `hwrt` vs `flat` | Accel build: `flat` / `hwrt` | Accel mem: `flat` / `hwrt` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `demo` (1920×1080 @ 256 spp) | 144 spheres | 3186.46 | 3186.36 | **4175.16** | **1.31×** | 0.31 ms / **2.65 ms** | 0.01 MiB / 0.03 MiB |
+| `field` (1920×1080 @ 256 spp) | 10,002 spheres | 2118.47 | 1482.68 | **2899.71** | **1.37×** | 9.59 ms / **2.76 ms** | 0.61 MiB / 2.10 MiB |
+| `cornell-mesh` (1280×720 @ 256 spp) | 38 tris | 2381.00 | 2530.83 | **3780.86** | **1.59×** | 0.09 ms / **2.21 ms** | 0.00 MiB / 0.01 MiB |
+| `bunny` (1280×720 @ 128 spp) | 144,046 tris + 1 sphere | 551.51 | 589.77 | **1285.42** | **2.33×** | 82.46 ms / **5.65 ms** | 7.75 MiB / 21.08 MiB |
+| `dragon` (1280×720 @ 128 spp) | 871,198 tris + 1 sphere | 721.31 | 626.49 | **1477.98** | **2.05×** | 539.70 ms / **9.27 ms** | 42.17 MiB / 137.58 MiB |
+| `sponza` (1280×720 @ 128 spp) | 262,266 tris (`map_d`) + 1 sphere | 379.02 | 393.40 | **1127.73** | **2.98×** | 197.77 ms / **7.56 ms** | 11.46 MiB / 40.02 MiB |
+| `breakfast_room` (1280×720 @ 128 spp) | 269,764 tris + 1 sphere | 259.33 | 273.08 | **349.74** | **1.35×** | 142.53 ms / **7.39 ms** | 9.54 MiB / 41.22 MiB |
+
+Hardware RT cuts BVH build times on large meshes from **143–540 ms** (CPU SAH + upload) down to **5.7–9.3 ms** on the GPU while using **~3.3–3.6×** more BVH memory (uncompacted RADV BVH) and delivering **2.05×–2.98×** higher ray throughput on `bunny`, `dragon`, and `sponza`. Even on `field` (10,002 procedural sphere AABBs), RDNA 4's hardware BVH traversal outweighs candidate callback overhead (**1.37×** over `flat`), though the gain is smaller than on opaque triangle meshes; `breakfast_room` sees a **1.35×** gain because indoor diffuse interreflection spends a larger share of time in shading and MIS sampling rather than traversal. In the interactive viewer (`1280×720`, 1 spp/frame + À-trous denoiser), `--gpu-traversal hwrt` boosts `dragon` to **261.8 fps** (`3.82 ms/frame`) and `sponza` to **122.7 fps** (`8.15 ms/frame`).
 
 ### Making it look right
 The renderer works in *linear* light, but monitors expect gamma-encoded values. Taking the square root of each channel (gamma 2) before converting to 0–255 is what keeps the image from looking too dark.
@@ -569,8 +596,10 @@ src/hdr.rs              # zero-dependency Radiance .hdr loader & 2D CDF env-map 
 src/bvh.rs              # AABB, parallel binned SAH BVH2 over spheres+triangles, collapsed SoA BVH4 + SSE/scalar 4-box test
 src/vec3.rs             # vector math, reflect/refract
 src/rng.rs              # xorshift64* PRNG + sampling helpers
-src/gpu/mod.rs          # wgpu GpuRenderer (from_device, non-blocking encode_samples/encode_reset/resize, BVH2/texture-atlas/env-CDF)
-src/gpu/pathtracer.wgsl # WGSL compute path tracer (8x4 wave32, BVH2 + any-hit shadow rays, Woop triangles, alpha cutouts, GGX VNDF, NEE+MIS, AOVs)
+src/gpu/mod.rs          # wgpu GpuRenderer (from_device, non-blocking encode_samples/encode_reset/resize, BVH2/BLAS+TLAS/texture-atlas/env-CDF)
+src/gpu/pathtracer.wgsl # WGSL compute path tracer (8x4 wave32, Woop triangles, alpha cutouts, GGX VNDF, NEE+MIS, AOVs)
+src/gpu/traversal_sw.wgsl # WGSL software BVH2 traversal specializations (stack, flat, threaded)
+src/gpu/traversal_hwrt.wgsl # WGSL experimental ray-query traversal specialization (native hardware RT)
 src/gpu/denoise.rs      # reusable wgpu GpuDenoiser callable directly on GpuRenderer's accumulation buffer
 src/gpu/denoise.wgsl    # WGSL compute À-trous denoiser (demodulate, 3x3 variance prefilter, 5-pass À-trous, remodulate)
 src/gpu/temporal.rs     # reusable wgpu GpuTemporal SVGF-style reprojection + EMA accumulation + reprojection unit tests
@@ -596,4 +625,4 @@ scripts/bench_scaling.sh # thread-scaling benchmark (1..32 threads, markdown tab
 - Normal maps (`map_bump`) for surface micro-detail in Sponza and other `.obj` assets
 - Optional `oidn` feature flag integrating Intel Open Image Denoise alongside the built-in À-trous denoiser
 - ReSTIR DI / spatial-temporal reservoir resampling for many-light scenes
-- Hardware ray-tracing (`ray_query` / Vulkan RT pipelines) or wave-cooperative BVH traversal to compare against compute BVH2
+- BLAS compaction (`Blas::prepare_compaction_async` / `Queue::compact_blas`) and dynamic TLAS instance transforms alongside `ray_query` / Vulkan RT pipelines
