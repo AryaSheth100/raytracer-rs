@@ -76,16 +76,33 @@
         </div>
 
         <div class="control-group">
+          <label for="res-select">Resolution</label>
+          <select id="res-select">
+            <option value="fit">Fit window (sharp on HiDPI)</option>
+            <option value="640x360">640 × 360</option>
+            <option value="960x540">960 × 540</option>
+            <option value="1280x720">1280 × 720 (HD)</option>
+            <option value="1600x900">1600 × 900</option>
+            <option value="1920x1080">1920 × 1080 (Full HD)</option>
+            <option value="2560x1440">2560 × 1440 (QHD)</option>
+            <option value="3840x2160">3840 × 2160 (4K UHD)</option>
+          </select>
+        </div>
+
+        <div class="control-group" id="scale-group">
           <div class="slider-header">
-            <label for="scale-slider">Resolution Scale</label>
+            <label for="scale-slider">Render Scale (Fit window)</label>
             <span id="scale-value">100%</span>
           </div>
-          <input type="range" id="scale-slider" min="0.25" max="1.0" step="0.05" value="1.0" />
+          <input type="range" id="scale-slider" min="0.25" max="2.0" step="0.05" value="1.0" />
         </div>
 
         <div class="button-row">
           <button id="save-png-btn" class="btn btn-primary" type="button">Save PNG</button>
           <button id="reset-btn" class="btn btn-secondary" type="button">Reset (R)</button>
+        </div>
+        <div class="button-row">
+          <button id="fullscreen-btn" class="btn btn-secondary" type="button">Fullscreen</button>
         </div>
 
         <div class="controls-help">

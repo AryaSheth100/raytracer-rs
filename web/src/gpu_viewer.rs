@@ -212,6 +212,17 @@ impl WebGpuViewer {
             .unwrap_or_default()
     }
 
+    /// Largest render resolution (in pixels) whose per-pixel GPU buffers fit this device's
+    /// limits. The page uses it to disable resolution presets the GPU cannot hold.
+    pub fn max_render_pixels(&self) -> f64 {
+        raytracer_rs::gpu::max_render_pixels(&self.device.limits()) as f64
+    }
+
+    /// Largest canvas/texture side length supported by this device.
+    pub fn max_texture_dimension(&self) -> u32 {
+        self.device.limits().max_texture_dimension_2d
+    }
+
     /// Diagnostics: enable/disable the path-tracing dispatches (display/denoise only).
     pub fn set_trace_enabled(&mut self, enabled: bool) {
         self.app.set_trace_enabled(enabled);

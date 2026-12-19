@@ -51,7 +51,9 @@ struct Uniforms {
     env_width: u32,
     env_height: u32,
     env_intensity: f32,
-    _pad_u0: u32,
+    // First image row of this dispatch: large frames are split into horizontal bands so
+    // no single dispatch gets long enough to trip an OS GPU watchdog (Windows TDR).
+    row_offset: u32,
 };
 
 struct Sphere {
@@ -2318,7 +2320,7 @@ fn main(
 
     var local_rays: u32 = 0u;
     let px = gid.x;
-    let py = gid.y;
+    let py = gid.y + params.row_offset;
 
     if (px < params.width && py < params.height) {
         let pixel_idx = py * params.width + px;

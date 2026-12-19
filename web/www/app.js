@@ -26,6 +26,9 @@ const els = {
   exposureSlider: document.getElementById("exposure-slider"),
   exposureValue: document.getElementById("exposure-value"),
   scaleSlider: document.getElementById("scale-slider"),
+  resSelect: document.getElementById("res-select"),
+  scaleGroup: document.getElementById("scale-group"),
+  fullscreenBtn: document.getElementById("fullscreen-btn"),
   scaleValue: document.getElementById("scale-value"),
   savePngBtn: document.getElementById("save-png-btn"),
   resetBtn: document.getElementById("reset-btn"),
@@ -154,13 +157,52 @@ function setLoading(show, text = "Loading…") {
   els.loadingOverlay.classList.toggle("hidden", !show);
 }
 
+// --- Resolution ---------------------------------------------------------------------
+// "fit" renders at the viewport's size in *device* pixels (sharp on HiDPI screens) times
+// the render-scale slider; presets render at a fixed 16:9 size and the canvas is scaled
+// to fit on screen. Everything is clamped to what the backend can hold: the GPU's
+// per-pixel buffer limits (queried from the device) or 1080p on the CPU fallback.
+const RES_KEY = "raytracer-rs:resolution";
+const MAX_FIT_WIDTH = 3840;
+const CPU_MAX_PIXELS = 1920 * 1080;
+const resLimits = { maxPixels: 1280 * 720, maxDim: 8192 }; // conservative until known
+
+function parsePreset(value) {
+  const m = /^(\d+)x(\d+)$/.exec(value || "");
+  return m ? { w: parseInt(m[1], 10), h: parseInt(m[2], 10) } : null;
+}
+
+function clampToLimits(w, h) {
+  let f = 1;
+  if (w * h > resLimits.maxPixels) f = Math.min(f, Math.sqrt(resLimits.maxPixels / (w * h)));
+  if (w > resLimits.maxDim) f = Math.min(f, resLimits.maxDim / w);
+  if (h > resLimits.maxDim) f = Math.min(f, resLimits.maxDim / h);
+  return { w: Math.max(160, Math.floor(w * f)), h: Math.max(90, Math.floor(h * f)) };
+}
+
 function computeCanvasSize(scale) {
+  const preset = parsePreset(els.resSelect.value);
+  if (preset) return clampToLimits(preset.w, preset.h);
   const rect = els.viewportWrap.getBoundingClientRect();
-  const baseW = Math.max(320, Math.min(1280, Math.round(rect.width || 960)));
-  const baseH = Math.max(180, Math.round((baseW * 9) / 16));
-  const w = Math.max(160, Math.round(baseW * scale));
-  const h = Math.max(90, Math.round(baseH * scale));
-  return { w, h };
+  const dpr = Math.max(1, window.devicePixelRatio || 1);
+  const cssW = Math.max(320, Math.round(rect.width || 960));
+  const baseW = Math.min(MAX_FIT_WIDTH, Math.round(cssW * dpr * scale));
+  return clampToLimits(Math.max(160, baseW), Math.max(90, Math.round((baseW * 9) / 16)));
+}
+
+/// Grey out presets the active backend cannot hold.
+function refreshResolutionOptions(backendLabel) {
+  for (const opt of els.resSelect.options) {
+    const p = parsePreset(opt.value);
+    if (!p) continue;
+    if (!opt.dataset.label) opt.dataset.label = opt.textContent;
+    const tooBig = p.w * p.h > resLimits.maxPixels || p.w > resLimits.maxDim;
+    opt.disabled = tooBig;
+    opt.textContent = tooBig ? `${opt.dataset.label} (exceeds ${backendLabel} limit)` : opt.dataset.label;
+  }
+  if (els.resSelect.selectedOptions[0]?.disabled) els.resSelect.value = "fit";
+  els.scaleGroup.classList.toggle("disabled", els.resSelect.value !== "fit");
+  els.scaleSlider.disabled = els.resSelect.value !== "fit";
 }
 
 function saveCanvasPng(canvas, sceneId, spp) {
@@ -209,6 +251,15 @@ async function main() {
   const tryGpuOnce = consumeTryGpuOnce(); // consumed before any GPU work
   const gpuPaused = gpuLostBefore() && !tryGpuOnce && !forceCpu;
   const safeMode = gpuLostBefore() && tryGpuOnce && !forceCpu;
+
+  // Initial resolution: ?res=WxH|fit, else the last choice, else "fit".
+  const savedRes = params.get("res") || (() => {
+    try { return localStorage.getItem(RES_KEY); } catch (_) { return null; }
+  })();
+  if (savedRes && [...els.resSelect.options].some((o) => o.value === savedRes)) {
+    els.resSelect.value = savedRes;
+  }
+  if (safeMode) els.resSelect.value = "fit";
   if (safeMode) {
     els.scaleSlider.value = String(Math.min(parseFloat(els.scaleSlider.value), SAFE_MODE_SCALE));
     els.scaleValue.textContent = `${Math.round(parseFloat(els.scaleSlider.value) * 100)}%`;
@@ -541,6 +592,16 @@ async function main() {
     activeController().on_key(e.code, false);
   });
 
+  // Now that the backend is known, apply its real limits and the chosen resolution.
+  if (backendMode === "webgpu") {
+    resLimits.maxPixels = gpuViewer.max_render_pixels();
+    resLimits.maxDim = gpuViewer.max_texture_dimension();
+    refreshResolutionOptions("GPU");
+  } else {
+    resLimits.maxPixels = CPU_MAX_PIXELS;
+    refreshResolutionOptions("CPU");
+  }
+
   function applyResize() {
     const sz = computeCanvasSize(scale);
     if (sz.w === els.canvas.width && sz.h === els.canvas.height) return;
@@ -555,6 +616,25 @@ async function main() {
   }
 
   window.addEventListener("resize", applyResize);
+  applyResize();
+
+  els.resSelect.addEventListener("change", () => {
+    if (!safeMode) {
+      try { localStorage.setItem(RES_KEY, els.resSelect.value); } catch (_) { /* ignore */ }
+    }
+    els.scaleGroup.classList.toggle("disabled", els.resSelect.value !== "fit");
+    els.scaleSlider.disabled = els.resSelect.value !== "fit";
+    applyResize();
+  });
+
+  els.fullscreenBtn.addEventListener("click", () => {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else els.viewportWrap.requestFullscreen?.();
+  });
+  document.addEventListener("fullscreenchange", () => {
+    els.fullscreenBtn.textContent = document.fullscreenElement ? "Exit fullscreen" : "Fullscreen";
+    applyResize(); // "fit" follows the new viewport size
+  });
 
   els.scaleSlider.addEventListener("input", () => {
     scale = parseFloat(els.scaleSlider.value);

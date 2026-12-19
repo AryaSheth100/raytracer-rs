@@ -339,8 +339,10 @@ The [`web/`](web/) workspace crate compiles the exact same `ViewerApp`, `GpuRend
   - `assets/bunny.rtmesh` (72,027 vertices, 144,046 triangles): **3.30 MiB** raw (**1.69 MiB** gzipped)
   - `assets/venice_sunset_1k.hdr`: **1.37 MiB** raw (**1.07 MiB** gzipped)
   - Total static bundle (`web/dist/`): **5.46 MiB** raw (**3.01 MiB** gzipped)
+- **Resolution up to 4K**: a *Resolution* picker offers *Fit window*, which renders at the viewport size in device pixels (sharp on HiDPI, with a 25–200% render-scale slider, capped at 3840 wide), or fixed presets from 640×360 to 3840×2160, plus a *Fullscreen* button. Presets are checked against the device's real limits: the accumulation buffer needs 48 bytes per pixel, so `maxStorageBufferBindingSize / 48` pixels. Presets that don't fit are greyed out, and the CPU fallback is capped at 1080p. The choice is remembered (`?res=1920x1080` also works). In headless Chrome on the RX 9070 XT, the glass bunny accumulates at 60 fps up to 4K.
 - **GPU watchdog safety (Windows TDR)**: Windows resets the GPU driver if one piece of GPU work runs for more than ~2 s, and browsers then block WebGPU for the site until restarted. The viewer avoids this and recovers if it happens anyway:
   - Every sample is its **own short dispatch** (per-dispatch `sample_offset` is copied into the uniform buffer between passes), so no single dispatch grows with samples-per-frame.
+  - Frames above ~1M pixels are split into **horizontal bands** (a `row_offset` uniform copied per dispatch), so even a 4K sample is a series of short dispatches. Per-pixel RNG depends only on (pixel, sample), so banded renders are bit-identical to unbanded ones (tested).
   - The `FramePacer` only raises samples-per-frame on **real GPU timings**. Zeroed timestamps and browser frame intervals (which don't wait for the GPU) keep it at 1 spp. The web build caps it at 4.
   - **Backpressure**: at most 2 frames in flight (tracked with `Queue::on_submitted_work_done`); slower GPUs skip frames instead of queueing work.
   - The traversal stack is sized from the BVH's actual depth, and every push is bounds-checked.

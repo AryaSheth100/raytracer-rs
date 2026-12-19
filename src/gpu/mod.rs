@@ -51,7 +51,8 @@ struct GpuUniforms {
     env_width: u32,
     env_height: u32,
     env_intensity: f32,
-    _pad_u0: u32,
+    /// First image row of the current dispatch band (see `encode_samples`).
+    row_offset: u32,
 }
 
 #[repr(C)]
@@ -557,6 +558,9 @@ pub struct GpuRenderer {
     /// Per-dispatch `(sample_offset, batch_samples)` pairs, copied into the uniform
     /// buffer before each dispatch so every sample gets its own short dispatch.
     sample_params_buf: wgpu::Buffer,
+    /// Row offset of every band (u32 each), copied into `row_offset` before each dispatch.
+    band_offsets_buf: wgpu::Buffer,
+    max_pixels_per_dispatch: u32,
     width: u32,
     height: u32,
     total_samples: u32,
@@ -754,8 +758,29 @@ fn current_ray_count_mode() -> RayCountMode {
     }
 }
 
-/// Upper bound on dispatches (= samples) encoded per `encode_samples` call.
+/// Upper bound on samples encoded per `encode_samples` call.
 const MAX_DISPATCHES_PER_ENCODE: u32 = 64;
+/// Pixels per path-tracing dispatch. Bigger frames (e.g. 4K = 8.3M px) are split into
+/// horizontal bands of at most this many pixels, so one dispatch stays short even on slow
+/// GPUs (Windows resets the driver if one piece of GPU work runs for more than ~2 s).
+const MAX_PIXELS_PER_DISPATCH: u32 = 1 << 20;
+/// Maximum number of bands (16384 rows / 4-row workgroups).
+const MAX_BANDS: u32 = 4096;
+/// Bytes per pixel of the largest per-pixel buffer (the accumulation buffer: 3 x vec4<f32>).
+pub const BYTES_PER_PIXEL_MAX_BUFFER: u64 = 48;
+
+/// Rows per band for a given width: a multiple of the workgroup height (4) covering at
+/// most `MAX_PIXELS_PER_DISPATCH` pixels (at least one workgroup row).
+fn band_rows(width: u32, height: u32, max_pixels: u32) -> u32 {
+    let rows = (max_pixels / width.max(1)).max(4) / 4 * 4;
+    rows.min(height.div_ceil(4) * 4).max(4)
+}
+
+/// Largest pixel count whose per-pixel buffers fit this device's limits.
+pub fn max_render_pixels(limits: &wgpu::Limits) -> u64 {
+    let binding = limits.max_storage_buffer_binding_size;
+    binding.min(limits.max_buffer_size) / BYTES_PER_PIXEL_MAX_BUFFER
+}
 /// Byte size of one `(sample_offset, batch_samples)` entry.
 const SAMPLE_PARAMS_STRIDE: u64 = 8;
 /// Smallest / largest traversal stack compiled into the shader.
@@ -1013,7 +1038,7 @@ impl GpuRenderer {
             env_width,
             env_height,
             env_intensity: scene.env_intensity as f32,
-            _pad_u0: 0,
+            row_offset: 0,
         };
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1027,6 +1052,12 @@ impl GpuRenderer {
         let sample_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sample-params"),
             size: MAX_DISPATCHES_PER_ENCODE as u64 * SAMPLE_PARAMS_STRIDE,
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let band_offsets_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("band-offsets"),
+            size: MAX_BANDS as u64 * 4,
             usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1308,6 +1339,8 @@ impl GpuRenderer {
             readback_stats_buf,
             uniforms,
             sample_params_buf,
+            band_offsets_buf,
+            max_pixels_per_dispatch: MAX_PIXELS_PER_DISPATCH,
             width,
             height,
             total_samples: 0,
@@ -1319,6 +1352,13 @@ impl GpuRenderer {
 
     pub fn device(&self) -> &wgpu::Device {
         &self.device
+    }
+
+    /// Override the per-dispatch pixel budget used to split large frames into bands
+    /// (default `MAX_PIXELS_PER_DISPATCH`). Mainly for tests and tuning.
+    #[allow(dead_code)]
+    pub fn set_max_pixels_per_dispatch(&mut self, pixels: u32) {
+        self.max_pixels_per_dispatch = pixels.max(4);
     }
 
     /// Traversal stack size compiled into the shader for this scene's BVH.
@@ -1503,8 +1543,16 @@ impl GpuRenderer {
             .write_buffer(&self.sample_params_buf, 0, bytemuck::cast_slice(&params));
         let params_dst_offset = std::mem::offset_of!(GpuUniforms, sample_offset) as u64;
 
+        // Split the frame into horizontal bands (one band unless the frame exceeds
+        // MAX_PIXELS_PER_DISPATCH pixels).
+        let rows = band_rows(self.width, self.height, self.max_pixels_per_dispatch);
+        let bands = self.height.div_ceil(rows).min(MAX_BANDS);
+        let offsets: Vec<u32> = (0..bands).map(|b| b * rows).collect();
+        self.queue
+            .write_buffer(&self.band_offsets_buf, 0, bytemuck::cast_slice(&offsets));
+        let row_dst_offset = std::mem::offset_of!(GpuUniforms, row_offset) as u64;
+
         let wg_x = self.width.div_ceil(8);
-        let wg_y = self.height.div_ceil(4);
         for i in 0..cur_batch {
             encoder.copy_buffer_to_buffer(
                 &self.sample_params_buf,
@@ -1513,23 +1561,35 @@ impl GpuRenderer {
                 params_dst_offset,
                 SAMPLE_PARAMS_STRIDE,
             );
-            // Timestamps bracket the whole frame: begin on the first pass, end on the last.
-            let ts = timestamp_writes.as_ref().and_then(|t| {
-                let begin = if i == 0 { t.beginning_of_pass_write_index } else { None };
-                let end = if i + 1 == cur_batch { t.end_of_pass_write_index } else { None };
-                (begin.is_some() || end.is_some()).then_some(wgpu::ComputePassTimestampWrites {
-                    query_set: t.query_set,
-                    beginning_of_pass_write_index: begin,
-                    end_of_pass_write_index: end,
-                })
-            });
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("pathtracer-pass"),
-                timestamp_writes: ts,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
+            for b in 0..bands {
+                encoder.copy_buffer_to_buffer(
+                    &self.band_offsets_buf,
+                    b as u64 * 4,
+                    &self.uniform_buf,
+                    row_dst_offset,
+                    4,
+                );
+                let band_h = rows.min(self.height - b * rows);
+                // Timestamps bracket the whole frame: begin on the first pass, end on the last.
+                let first = i == 0 && b == 0;
+                let last = i + 1 == cur_batch && b + 1 == bands;
+                let ts = timestamp_writes.as_ref().and_then(|t| {
+                    let begin = if first { t.beginning_of_pass_write_index } else { None };
+                    let end = if last { t.end_of_pass_write_index } else { None };
+                    (begin.is_some() || end.is_some()).then_some(wgpu::ComputePassTimestampWrites {
+                        query_set: t.query_set,
+                        beginning_of_pass_write_index: begin,
+                        end_of_pass_write_index: end,
+                    })
+                });
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("pathtracer-pass"),
+                    timestamp_writes: ts,
+                });
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.dispatch_workgroups(wg_x, band_h.div_ceil(4), 1);
+            }
         }
 
         self.total_samples += cur_batch;
@@ -1561,35 +1621,44 @@ impl GpuRenderer {
     pub fn render_samples(&mut self, samples: u32) {
         let mut remaining = samples;
         let wg_x = self.width.div_ceil(8);
-        let wg_y = self.height.div_ceil(4);
+        // Big frames are split into horizontal bands (separate submissions) so no single
+        // dispatch runs long enough to trip an OS GPU watchdog.
+        let rows = band_rows(self.width, self.height, self.max_pixels_per_dispatch);
+        let bands = self.height.div_ceil(rows);
+        // Keep the work per submission bounded: fewer samples per batch when banding.
+        let batch = if bands > 1 { 1 } else { self.batch_size };
 
         while remaining > 0 {
-            let cur_batch = remaining.min(self.batch_size);
+            let cur_batch = remaining.min(batch);
             self.uniforms.sample_offset = self.total_samples;
             self.uniforms.batch_samples = cur_batch;
-            self.queue
-                .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&self.uniforms));
-
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("pathtracer-encoder"),
-                });
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("pathtracer-pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &self.bind_group, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            for b in 0..bands {
+                self.uniforms.row_offset = b * rows;
+                self.queue
+                    .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&self.uniforms));
+                let band_h = rows.min(self.height - b * rows);
+                let mut encoder = self
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("pathtracer-encoder"),
+                    });
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("pathtracer-pass"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.pipeline);
+                    pass.set_bind_group(0, &self.bind_group, &[]);
+                    pass.dispatch_workgroups(wg_x, band_h.div_ceil(4), 1);
+                }
+                self.queue.submit(Some(encoder.finish()));
+                let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
             }
-            self.queue.submit(Some(encoder.finish()));
-            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
 
             self.total_samples += cur_batch;
             remaining -= cur_batch;
         }
+        self.uniforms.row_offset = 0;
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2462,6 +2531,29 @@ mod tests {
                 assert!((0.999..=1.001).contains(&ratio), "{name} {mode:?} ray ratio {ratio}");
             }
         }
+    }
+
+    /// Splitting frames into bands must not change the image: per-pixel RNG depends only
+    /// on (pixel, sample), so banded and unbanded renders are bit-identical.
+    #[test]
+    fn banded_dispatch_matches_single_dispatch() {
+        let (w, h) = (200u32, 150u32);
+        let cam = demo_camera(w as f64 / h as f64);
+        let scene = demo_scene(2026, AccelMode::Bvh2);
+        let Ok(mut one) = GpuRenderer::new(&scene, &cam, w, h) else {
+            eprintln!("skipping banded_dispatch_matches_single_dispatch: no GPU adapter");
+            return;
+        };
+        one.render_samples(8);
+        let mut banded = GpuRenderer::new(&scene, &cam, w, h).unwrap();
+        banded.set_max_pixels_per_dispatch(w * 12); // 12-row bands: 13 bands, last partial
+        assert!(h.div_ceil(band_rows(w, h, w * 12)) > 1);
+        banded.render_samples(8);
+        assert_eq!(one.read_image(), banded.read_image());
+        assert_eq!(one.total_rays(), banded.total_rays());
+        assert_eq!(band_rows(3840, 2160, MAX_PIXELS_PER_DISPATCH) % 4, 0);
+        assert!(band_rows(3840, 2160, MAX_PIXELS_PER_DISPATCH) * 3840 <= MAX_PIXELS_PER_DISPATCH);
+        assert_eq!(band_rows(1280, 720, MAX_PIXELS_PER_DISPATCH), 720, "720p stays one band");
     }
 
     #[test]
