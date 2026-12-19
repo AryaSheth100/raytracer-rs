@@ -671,7 +671,10 @@ input.switch:checked::after {
   }
 }
 
-/* Sliders: thin track, white knob */
+/* Sliders: thin track, white knob.
+ * The knob is --thumb wide, so its centre travels from thumb/2 to 100% - thumb/2.
+ * The blue fill and the tick marks are positioned on that same range, so the fill ends
+ * exactly under the knob's centre and each tick sits exactly where the knob snaps. */
 .slider-header {
   display: flex;
   align-items: baseline;
@@ -685,20 +688,23 @@ input.switch:checked::after {
 }
 
 input[type="range"] {
+  --thumb: 18px;
+  --p: 0.5; /* value as a 0..1 fraction, set by ui.js */
+  --fill-end: calc(var(--thumb) / 2 + (100% - var(--thumb)) * var(--p));
   -webkit-appearance: none;
   appearance: none;
+  display: block;
   width: 100%;
   height: 22px;
   margin: 0;
   background: transparent;
   cursor: pointer;
-  --pct: 50%;
 }
 
 input[type="range"]::-webkit-slider-runnable-track {
   height: 4px;
   border-radius: 999px;
-  background: linear-gradient(to right, var(--blue) var(--pct), var(--fill-strong) var(--pct));
+  background: linear-gradient(to right, var(--blue) var(--fill-end), var(--fill-strong) var(--fill-end));
 }
 
 input[type="range"]::-moz-range-track {
@@ -715,51 +721,86 @@ input[type="range"]::-moz-range-progress {
 
 input[type="range"]::-webkit-slider-thumb {
   -webkit-appearance: none;
-  width: 20px;
-  height: 20px;
-  margin-top: -8px;
+  width: var(--thumb);
+  height: var(--thumb);
+  margin-top: calc((4px - var(--thumb)) / 2); /* centre the knob on the 4px track */
   border-radius: 50%;
   background: #fff;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
+  box-shadow: 0 0.5px 2px rgba(0, 0, 0, 0.3), 0 2px 6px rgba(0, 0, 0, 0.12), 0 0 0 0.5px rgba(0, 0, 0, 0.12);
   transition: transform 0.15s var(--ease);
 }
 
 input[type="range"]::-moz-range-thumb {
-  width: 20px;
-  height: 20px;
+  width: var(--thumb);
+  height: var(--thumb);
   border: none;
   border-radius: 50%;
   background: #fff;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
+  box-shadow: 0 0.5px 2px rgba(0, 0, 0, 0.3), 0 2px 6px rgba(0, 0, 0, 0.12), 0 0 0 0.5px rgba(0, 0, 0, 0.12);
 }
 
 input[type="range"]:active::-webkit-slider-thumb {
-  transform: scale(1.12);
+  transform: scale(1.1);
+}
+
+input[type="range"]:focus-visible {
+  box-shadow: none;
+}
+
+input[type="range"]:focus-visible::-webkit-slider-thumb {
+  box-shadow: var(--focus), 0 0.5px 2px rgba(0, 0, 0, 0.3);
 }
 
 input[type="range"]:disabled {
   cursor: default;
 }
 
-#scale-group.disabled {
-  opacity: 0.4;
-}
-
-/* Tick labels under a stepped slider (Rays per Pixel). */
+/* Stepped slider tick marks + labels (macOS style): one tick per stop, centred exactly on
+ * the knob positions, with the selected stop's label highlighted. */
 .slider-ticks {
-  display: flex;
-  justify-content: space-between;
-  margin: -2px 2px 0;
-  font-size: 10px;
-  color: var(--label-3);
-  font-variant-numeric: tabular-nums;
+  --thumb: 18px;
+  position: relative;
+  height: 20px;
+  margin: -3px calc(var(--thumb) / 2) 0; /* tick range == knob-centre range */
 }
 
 .slider-ticks span {
-  width: 0;
+  position: absolute;
+  top: 0;
+  left: calc(var(--i) / (var(--n) - 1) * 100%);
+  transform: translateX(-50%);
   display: flex;
-  justify-content: center;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  color: var(--label-3);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  transition: color 0.15s var(--ease);
+}
+
+.slider-ticks span::before {
+  content: "";
+  width: 1.5px;
+  height: 5px;
+  border-radius: 1px;
+  background: var(--separator-strong);
+}
+
+.slider-ticks span.active {
+  color: var(--label);
+  font-weight: 600;
+}
+
+.slider-ticks span.active::before {
+  background: var(--blue);
+}
+
+#scale-group.disabled {
+  opacity: 0.4;
 }
 
 /* Buttons */

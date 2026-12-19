@@ -6,11 +6,18 @@
 //   app.js, so the segment highlight is re-synced on a short timer.
 // - Range sliders: blue fill up to the knob (CSS custom property --pct), also re-synced every
 //   tick because app.js sets some values programmatically (e.g. exposure via +/-).
+//   CSS positions the fill using --p (the value as a 0..1 fraction).
+// - Stepped sliders: highlight the tick label of the selected stop.
 
 const select = document.getElementById("integrator-select");
 const segmented = document.getElementById("integrator-segmented");
 const segments = segmented ? [...segmented.querySelectorAll("button[data-value]")] : [];
 const ranges = [...document.querySelectorAll('input[type="range"]')];
+// Tick label rows for stepped sliders: <div class="slider-ticks" data-for="<slider id>">.
+const tickRows = [...document.querySelectorAll(".slider-ticks[data-for]")].map((row) => ({
+  input: document.getElementById(row.dataset.for),
+  ticks: [...row.children],
+}));
 
 if (select && segments.length) {
   for (const seg of segments) {
@@ -34,7 +41,7 @@ if (select && segments.length) {
 }
 
 let lastIntegrator = null;
-const lastPct = new Map();
+const lastFrac = new Map();
 
 function sync() {
   if (select && select.value !== lastIntegrator) {
@@ -48,11 +55,16 @@ function sync() {
   for (const r of ranges) {
     const min = parseFloat(r.min || "0");
     const max = parseFloat(r.max || "100");
-    const pct = `${(((parseFloat(r.value) - min) / (max - min || 1)) * 100).toFixed(2)}%`;
-    if (lastPct.get(r) !== pct) {
-      lastPct.set(r, pct);
-      r.style.setProperty("--pct", pct);
+    const frac = Math.min(1, Math.max(0, (parseFloat(r.value) - min) / (max - min || 1))).toFixed(4);
+    if (lastFrac.get(r) !== frac) {
+      lastFrac.set(r, frac);
+      r.style.setProperty("--p", frac);
     }
+  }
+  for (const { input, ticks } of tickRows) {
+    if (!input) continue;
+    const idx = Math.round(parseFloat(input.value) - parseFloat(input.min || "0"));
+    ticks.forEach((t, i) => t.classList.toggle("active", i === idx));
   }
 }
 
