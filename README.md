@@ -505,6 +505,30 @@ python3 -m http.server 8080 --directory web/dist
 
 > **Repository setup note**: GitHub Pages must be enabled once by the repository admin under **Settings → Pages → Source: GitHub Actions** for `https://aryasheth100.github.io/raytracer-rs/` to go live. Until then, `pages.yml` still builds the site on every push (so the web build stays tested) but skips the deploy job with a notice instead of failing.
 
+## ReSTIR DI (`src/gpu/restir.rs`, `src/restir.rs`)
+
+Spatiotemporal reservoir resampling (Bitterli et al. 2020) for **direct lighting at the primary hit** (`--restir on`, the `L` key in the viewer, and the *ReSTIR* switch in the web demo; **off by default**). Indirect bounces and the environment map keep the existing NEE + MIS.
+
+- **Initial candidates:** streaming RIS over 32 light samples drawn from the power-proportional light distribution; target function = unshadowed contribution (BSDF × Le × G).
+- **Temporal reuse:** the previous frame's reservoir, found with the temporal-denoising reprojection (depth / normal / mesh-id disocclusion tests), with M capped; combined with Talbot MIS.
+- **Spatial reuse:** k = 4 neighbours with normal/depth similarity, combined with pairwise MIS. One shadow ray for the final sample.
+- **Correctness:** CPU and GPU implementations; unit tests show the streaming-RIS selection probabilities and the Talbot / pairwise / 1/Z combinations are unbiased (Monte Carlo), and ReSTIR converges to the MIS result on `cornell-mesh` and the new `many-lights` scene. Verified independently at 4096 spp on `many-lights`: per-channel mean difference ≤ 1.5·10⁻⁴ (no bias), with the remaining difference shrinking like 1/√N.
+- **New scene:** `--scene many-lights` (also in the web picker): a pillared hall lit by hundreds of small coloured spheres and quads.
+
+![MIS vs ReSTIR vs reference](docs/restir_compare.jpg)
+
+*Left to right: MIS, ReSTIR, high-spp reference on `many-lights`.*
+
+**Measured honestly** (RX 9070 XT, `many-lights`, 640×360, interactive viewer at 1 spp/frame with a still camera, error on lit surfaces only, i.e. excluding visible emitters, vs an 8192-spp reference):
+
+| Samples per pixel | MIS relMSE | ReSTIR relMSE |
+|---:|---:|---:|
+| 1 | 7.55 | **4.23** |
+| 4 | 1.77 | **1.00** |
+| 16 | 0.45 | **0.24** |
+
+ReSTIR **roughly halves the error per sample**, but its extra passes (G-buffer, temporal and spatial reuse, an extra shadow ray) make a frame about **2× more expensive** (5.4 vs 2.7 ms at 4 spp). Reducing the candidate count from 32 to 8 barely changes the cost, so the overhead is in the fixed passes. **At equal time it currently breaks even with MIS on this GPU** (e.g. ReSTIR 16 spp relMSE 0.24 vs MIS 32 spp 0.23), and in the offline accumulator, where correlated reused samples matter more, MIS wins (equal-time RMSE 0.105 MIS vs 0.148 ReSTIR on `many-lights`). That is why it is off by default. Fusing the ReSTIR passes and reusing visibility are the next steps to make it pay off.
+
 ## Validation
 
 Both CPU and GPU backends are validated in **linear HDR space** (`.pfm`, 32-bit float per channel) against **Mitsuba 3** (`3.9.1`, `scalar_rgb` variant).

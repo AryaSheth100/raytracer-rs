@@ -2,8 +2,8 @@ use raytracer_rs::hdr::EnvMap;
 use raytracer_rs::rtscene::load_rtscene_from_bytes;
 use raytracer_rs::scene::{
     cornell_camera, cornell_mesh_camera, cornell_mesh_scene, cornell_scene, demo_camera,
-    demo_scene, load_scene_from_bytes, materials_camera, materials_scene, AccelMode, Camera,
-    Integrator, Scene,
+    demo_scene, load_scene_from_bytes, many_lights_camera, many_lights_scene, materials_camera,
+    materials_scene, AccelMode, Camera, Integrator, Scene,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -137,6 +137,12 @@ pub fn build_scene(
             cornell_mesh_scene(accel),
             cornell_mesh_camera(aspect),
             "cornell-mesh".into(),
+            0.0,
+        ),
+        "many-lights" => (
+            many_lights_scene(accel),
+            many_lights_camera(aspect),
+            "many-lights".into(),
             0.0,
         ),
         "materials" => {

@@ -348,6 +348,7 @@ impl WebGpuViewer {
             integrator: self.app.integrator(),
             denoiser: self.app.denoiser_enabled(),
             temporal: self.app.temporal_enabled(),
+            restir: self.app.restir_enabled(),
             exposure_ev,
             max_spp_per_frame: self.max_spp_per_frame,
             fixed_spp: self.fixed_spp,
@@ -432,6 +433,7 @@ impl WebGpuViewer {
             total_rays: report.total_rays as f64,
             denoiser_enabled: report.denoiser_enabled,
             temporal_enabled: report.temporal_enabled,
+            restir_enabled: report.restir_enabled,
             integrator: integrator_name(report.integrator).to_string(),
             orbit_mode: report.orbit_mode,
             exposure_ev: self.app.exposure_ev(),
@@ -472,6 +474,10 @@ impl WebGpuViewer {
 
     pub fn set_temporal(&mut self, enabled: bool) {
         self.app.set_temporal(enabled);
+    }
+
+    pub fn set_restir(&mut self, enabled: bool) {
+        self.app.set_restir(enabled);
     }
 
     pub fn set_integrator(&mut self, name: &str) -> Result<(), JsValue> {

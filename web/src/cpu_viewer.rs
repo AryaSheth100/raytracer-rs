@@ -218,6 +218,7 @@ impl CpuCoordinator {
             cam.aspect,
             cam.aperture,
             self.max_depth as f64,
+            if self.logic.restir_enabled { 1.0 } else { 0.0 },
         ]
     }
 
@@ -482,6 +483,7 @@ impl CpuCoordinator {
             total_rays: self.total_rays as f64,
             denoiser_enabled: self.logic.denoiser_enabled,
             temporal_enabled: self.logic.temporal_enabled,
+            restir_enabled: self.logic.restir_enabled,
             integrator: integrator_name(self.logic.integrator).to_string(),
             orbit_mode: self.logic.camera.orbit_mode,
             exposure_ev: self.logic.exposure_ev,
@@ -531,6 +533,14 @@ impl CpuCoordinator {
 
     pub fn set_temporal(&mut self, enabled: bool) {
         self.logic.temporal_enabled = enabled;
+    }
+
+    pub fn set_restir(&mut self, enabled: bool) {
+        if self.logic.restir_enabled != enabled {
+            self.logic.restir_enabled = enabled;
+            self.logic.needs_reset = true;
+            self.logic.hard_reset = true;
+        }
     }
 
     pub fn set_integrator(&mut self, name: &str) -> Result<(), JsValue> {
@@ -658,6 +668,7 @@ impl CpuWorker {
             .copied()
             .filter(|d| d.is_finite() && *d >= 1.0)
             .map_or(30, |d| (d as u32).min(64));
+        let use_restir = cam_params.get(10).copied().is_some_and(|v| v > 0.5);
         let spp = spp.max(1);
 
         let mut out_row = 0usize;
@@ -678,12 +689,18 @@ impl CpuWorker {
                 for s in 0..spp {
                     let u = (i as f64 + rng.next_f64()) / w as f64;
                     let v = ((h - 1 - j) as f64 + rng.next_f64()) / h as f64;
-                    let (c, aov) = scene.trace_counted_with_aov(
-                        &cam.ray(u, v, &mut rng),
-                        depth,
-                        &mut rng,
-                        &mut local_rays,
-                    );
+                    let ray = cam.ray(u, v, &mut rng);
+                    let (c, aov) = if use_restir {
+                        raytracer_rs::restir::trace_pixel_ris_restir(
+                            scene,
+                            &ray,
+                            depth,
+                            &mut rng,
+                            &mut local_rays,
+                        )
+                    } else {
+                        scene.trace_counted_with_aov(&ray, depth, &mut rng, &mut local_rays)
+                    };
                     c_sum += c;
                     a_sum += aov.albedo;
                     n_sum += aov.normal;
