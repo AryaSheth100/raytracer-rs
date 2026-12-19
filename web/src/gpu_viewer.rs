@@ -429,6 +429,7 @@ impl WebGpuViewer {
             ms_per_frame: report.ms_per_frame,
             spp: report.spp_accumulated,
             mrays_per_sec: report.mrays_per_sec,
+            total_rays: report.total_rays as f64,
             denoiser_enabled: report.denoiser_enabled,
             temporal_enabled: report.temporal_enabled,
             integrator: integrator_name(report.integrator).to_string(),

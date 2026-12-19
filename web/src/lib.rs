@@ -14,6 +14,8 @@ pub struct FrameStats {
     pub ms_per_frame: f64,
     pub spp: u32,
     pub mrays_per_sec: f64,
+    /// Rays traced since the last accumulation reset (as f64 for JS; exact below 2^53).
+    pub total_rays: f64,
     pub denoiser_enabled: bool,
     pub temporal_enabled: bool,
     pub integrator: String,

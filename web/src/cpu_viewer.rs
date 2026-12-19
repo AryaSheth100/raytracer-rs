@@ -479,6 +479,7 @@ impl CpuCoordinator {
             ms_per_frame: ms,
             spp,
             mrays_per_sec: self.ema_mrays,
+            total_rays: self.total_rays as f64,
             denoiser_enabled: self.logic.denoiser_enabled,
             temporal_enabled: self.logic.temporal_enabled,
             integrator: integrator_name(self.logic.integrator).to_string(),

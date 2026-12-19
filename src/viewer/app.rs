@@ -68,6 +68,8 @@ struct ReadbackSlot {
     denoise_pair: Option<usize>,
     dt_secs: f64,
     generation: u64,
+    /// Submission order of the snapshot in this slot (stats slots only).
+    seq: u64,
 }
 
 impl ReadbackSlot {
@@ -87,6 +89,7 @@ impl ReadbackSlot {
             denoise_pair: None,
             dt_secs: 0.0,
             generation: 0,
+            seq: 0,
         }
     }
 
@@ -175,6 +178,16 @@ pub struct ViewerApp {
     /// (its readback slot may still be in flight), so the ray delta between two snapshots
     /// spans several frames and must be divided by all of their time, not one frame's.
     stats_dt_pending_ms: f64,
+    /// Sequence number of the last ray-counter snapshot (orders the readback slots).
+    stats_seq: u64,
+    /// Throughput window: rays and seconds accumulated since the last Mrays/s update. The
+    /// copy of the counter is recorded when a frame is encoded but executes later, so single
+    /// snapshot deltas are noisy (especially at low frame rates); a >= 0.5 s window is stable.
+    win_rays: u64,
+    win_secs: f64,
+    /// True when the caller waits for the GPU every frame (headless/benchmark): then each
+    /// snapshot is exact and no window is needed.
+    sync_timing: bool,
     /// Render-to-target: stop tracing once this many samples per pixel are accumulated.
     target_spp: Option<u32>,
     /// Click-to-focus: pixel whose primary-hit depth should become the focus distance.
@@ -291,6 +304,10 @@ impl ViewerApp {
             frames_in_flight: Arc::new(AtomicU32::new(0)),
             trace_enabled: true,
             stats_dt_pending_ms: 0.0,
+            stats_seq: 0,
+            win_rays: 0,
+            win_secs: 0.0,
+            sync_timing: false,
             target_spp: None,
             focus_pick: None,
             focus_slot: ReadbackSlot::new(renderer_device_for_focus, "viewer-focus", 16),
@@ -624,8 +641,19 @@ impl ViewerApp {
             }
         }
 
-        for slot in &mut self.stats_slots {
-            if slot.in_flight && slot.ready.load(Ordering::Acquire) {
+        // Process ray-counter snapshots oldest first. When frames are slow, both slots can
+        // complete within one poll; taking the newer one first would divide two frames of
+        // rays by one frame's time (and then drop the older one), inflating Mrays/s.
+        let mut ready: Vec<usize> = (0..self.stats_slots.len())
+            .filter(|&i| {
+                let s = &self.stats_slots[i];
+                s.in_flight && s.ready.load(Ordering::Acquire)
+            })
+            .collect();
+        ready.sort_by_key(|&i| self.stats_slots[i].seq);
+        for i in ready {
+            let (total, slot_gen, slot_dt) = {
+                let slot = &mut self.stats_slots[i];
                 slot.in_flight = false;
                 slot.ready.store(false, Ordering::Release);
                 let Ok(view) = slot.buf.slice(..).get_mapped_range() else {
@@ -636,18 +664,27 @@ impl ViewerApp {
                     ((words[1] as u64) << 32) | (words[0] as u64)
                 };
                 drop(view);
-                let slot_gen = slot.generation;
                 slot.buf.unmap();
-
+                (total, slot.generation, slot.dt_secs)
+            };
+            {
                 if slot_gen == self.generation {
-                    if total >= self.prev_total_rays && slot.dt_secs > 1e-5 {
-                        let delta_rays = total - self.prev_total_rays;
-                        let inst_mrays = delta_rays as f64 / (slot.dt_secs * 1e6);
-                        self.ema_mrays = if self.ema_mrays > 0.0 {
-                            self.ema_mrays * 0.75 + inst_mrays * 0.25
-                        } else {
-                            inst_mrays
-                        };
+                    if total >= self.prev_total_rays && slot_dt > 1e-5 {
+                        self.win_rays += total - self.prev_total_rays;
+                        self.win_secs += slot_dt;
+                        // Synchronous timing: every snapshot is exact (per-frame smoothing).
+                        // Asynchronous: first estimate immediately, then >= 0.5 s windows.
+                        let (min_window, keep) = if self.sync_timing { (0.0, 0.75) } else { (0.5, 0.5) };
+                        if self.win_secs >= min_window || self.ema_mrays == 0.0 {
+                            let window_mrays = self.win_rays as f64 / (self.win_secs * 1e6);
+                            self.ema_mrays = if self.ema_mrays > 0.0 {
+                                self.ema_mrays * keep + window_mrays * (1.0 - keep)
+                            } else {
+                                window_mrays
+                            };
+                            self.win_rays = 0;
+                            self.win_secs = 0.0;
+                        }
                     }
                     self.prev_total_rays = total;
                     self.last_total_rays = total;
@@ -662,6 +699,7 @@ impl ViewerApp {
         frame_dt_ms: f64,
         wait_for_gpu: bool,
     ) -> FrameReport {
+        self.sync_timing = wait_for_gpu && cfg!(not(target_arch = "wasm32"));
         self.harvest_ready_readbacks();
 
         let slot_idx = self.frame_index % 2;
@@ -695,6 +733,8 @@ impl ViewerApp {
             self.generation += 1;
             self.stats_dt_pending_ms = 0.0;
             self.prev_total_rays = 0;
+            self.win_rays = 0;
+            self.win_secs = 0.0;
             self.last_total_rays = 0;
         } else if just_reset {
             if temporal_active && (self.history_valid || prev_samples > 0) {
@@ -719,6 +759,8 @@ impl ViewerApp {
             self.generation += 1;
             self.stats_dt_pending_ms = 0.0;
             self.prev_total_rays = 0;
+            self.win_rays = 0;
+            self.win_secs = 0.0;
             self.last_total_rays = 0;
         }
         self.logic.needs_reset = false;
@@ -910,6 +952,8 @@ impl ViewerApp {
             );
             self.stats_slots[slot_idx].dt_secs = (self.stats_dt_pending_ms * 1e-3).max(1e-5);
             self.stats_dt_pending_ms = 0.0;
+            self.stats_seq += 1;
+            self.stats_slots[slot_idx].seq = self.stats_seq;
             self.stats_slots[slot_idx].generation = self.generation;
             copy_stats = true;
         }

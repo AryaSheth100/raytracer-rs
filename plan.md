@@ -24,7 +24,7 @@ Constraints that apply to every item:
       accumulated history with depth/normal disocclusion tests, temporal variance (SVGF-style),
       feeding the existing À-trous filter; image stays clean while the camera moves. Native +
       web; measured before/after (RMSE vs reference during a scripted camera move).
-- [ ] B2. **Hardware ray tracing backend (native)**: wgpu `EXPERIMENTAL_RAY_QUERY` with
+- [x] B2. **Hardware ray tracing backend (native)**: wgpu `EXPERIMENTAL_RAY_QUERY` with
       BLAS/TLAS on Vulkan; `--gpu-traversal hwrt`; same shading code; image-equivalence test
       vs the software BVH; benchmark table software BVH vs hardware RT on the RX 9070 XT.
 - [ ] B3. **glTF 2.0 import + drag-and-drop**: zero-dependency `.glb`/`.gltf` loader (meshes,

@@ -517,6 +517,7 @@ function updateStatsUi(stats) {
   els.hud.classList.toggle("done", done);
   els.statFps.textContent = stats.fps.toFixed(1);
   els.statMrays.textContent = `${stats.mrays_per_sec.toFixed(2)} Mrays/s`;
+  els.statMrays.dataset.totalRays = String(stats.total_rays); // exposed for verification
   els.statMode.textContent = stats.orbit_mode ? "orbit" : "fly";
   els.denoiseToggle.checked = stats.denoiser_enabled;
   if (els.temporalToggle && typeof stats.temporal_enabled === "boolean") {
