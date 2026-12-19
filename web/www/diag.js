@@ -5,40 +5,31 @@
 // Nothing runs on page load. A GPU hang can freeze the whole browser, which may then
 // restore or reload this tab; auto-running the next step would hang it again in a loop.
 // Every step therefore needs an explicit click.
-import init, { WebGpuViewer, init_panic_hook, set_gpu_kernel_variant } from "./pkg/raytracer_web.js";
+import init, { WebGpuViewer, init_panic_hook, set_gpu_kernel_variant, set_gpu_traversal } from "./pkg/raytracer_web.js";
 
-const KEY = "raytracer-rs:diag:v3";
+const KEY = "raytracer-rs:diag:v4";
 const FRAMES = 90;
 const SETTLE_TIMEOUT_MS = 15000;
 
 // Ordered from "almost nothing" to "the full demo configuration".
+// traversal: "threaded" (web default), "flat" or "stack" (original; hung Chrome/D3D12 on
+// AMD RDNA4 in the v3 diagnostics).
 const STEPS = [
   { id: "display", label: "Display pass only (no path tracing)", scene: "demo", w: 320, h: 180, trace: false, denoise: false },
   { id: "denoise", label: "Denoiser only (no path tracing)", scene: "demo", w: 320, h: 180, trace: false, denoise: true },
-  // Kernel variants (rayCount: 0 = workgroup-barrier reduction, 1 = per-thread atomics
-  // (default), 2 = none; traceInKernel: false = everything except the path tracing).
-  { id: "kernel-noop", label: "Path-tracer kernel, tracing skipped (no barrier)", scene: "demo", w: 320, h: 180, rayCount: 1, traceInKernel: false },
-  // Bisect inside trace_path (cumulative). debugStage: 1 = sky only, 2 = brute-force
-  // primary hit (no BVH, no stack array), 3 = BVH primary hit, 4 = full 1-bounce shading
-  // with brute-force intersection (no traversal code compiled in at all).
-  { id: "stage-sky", label: "Trace: sky colour only", scene: "demo", w: 320, h: 180, depth: 1, integrator: "naive", debugStage: 1 },
-  { id: "stage-brute-hit", label: "Trace: brute-force sphere hit (no BVH/stack)", scene: "demo", w: 320, h: 180, depth: 1, integrator: "naive", debugStage: 2 },
-  { id: "stage-brute-full", label: "Trace: full 1-bounce shading, brute-force hit", scene: "demo", w: 320, h: 180, depth: 1, integrator: "naive", debugStage: 4 },
-  { id: "stage-bvh-hit", label: "Trace: BVH traversal hit only (stack array)", scene: "demo", w: 320, h: 180, depth: 1, integrator: "naive", debugStage: 3 },
-  { id: "stage-brute-mis", label: "Trace: full MIS, all bounces, brute-force hit", scene: "demo", w: 320, h: 180, debugStage: 4 },
-  { id: "pt-d1", label: "Path tracer, spheres, 1 bounce, naive", scene: "demo", w: 320, h: 180, depth: 1, integrator: "naive" },
-  { id: "pt-d1-nocount", label: "Same, no ray counting at all", scene: "demo", w: 320, h: 180, depth: 1, integrator: "naive", rayCount: 2 },
-  { id: "pt-demo", label: "Path tracer, spheres, full depth, MIS", scene: "demo", w: 320, h: 180 },
-  { id: "pt-cornell", label: "Sphere area light (NEE/MIS)", scene: "cornell", w: 320, h: 180 },
-  { id: "pt-materials", label: "HDR environment + GGX materials", scene: "materials", w: 320, h: 180 },
-  { id: "pt-cornell-mesh", label: "Triangles + quad area light", scene: "cornell-mesh", w: 320, h: 180 },
-  { id: "pt-bunny", label: "144k-triangle glass bunny", scene: "bunny", w: 320, h: 180 },
-  { id: "full-demo", label: "Full size demo + denoiser", scene: "demo", w: 948, h: 533, denoise: true },
-  { id: "full-bunny", label: "Full size bunny + denoiser", scene: "bunny", w: 948, h: 533, denoise: true },
-  // Old kernel (workgroupBarrier ray counting) last: expected to hang on the affected
-  // AMD/D3D12 setups. Confirms the root cause without blocking the steps above.
-  { id: "old-barrier-noop", label: "OLD kernel: workgroup barrier, tracing skipped", scene: "demo", w: 320, h: 180, rayCount: 0, traceInKernel: false },
-  { id: "old-barrier-pt-d1", label: "OLD kernel: workgroup barrier + 1-bounce tracing", scene: "demo", w: 320, h: 180, depth: 1, integrator: "naive", rayCount: 0 },
+  { id: "stage-brute-mis", label: "Full MIS path tracing, brute-force hit (no BVH)", scene: "demo", w: 320, h: 180, debugStage: 4 },
+  // Threaded (stackless) traversal: expected to work.
+  { id: "thr-bvh-hit", label: "THREADED BVH: primary hit only", scene: "demo", w: 320, h: 180, depth: 1, integrator: "naive", debugStage: 3, traversal: "threaded" },
+  { id: "thr-demo", label: "THREADED BVH: demo, full MIS", scene: "demo", w: 320, h: 180, traversal: "threaded" },
+  { id: "thr-cornell", label: "THREADED BVH: cornell (sphere light, shadow rays)", scene: "cornell", w: 320, h: 180, traversal: "threaded" },
+  { id: "thr-materials", label: "THREADED BVH: HDRI + GGX materials", scene: "materials", w: 320, h: 180, traversal: "threaded" },
+  { id: "thr-cornell-mesh", label: "THREADED BVH: triangles + area light", scene: "cornell-mesh", w: 320, h: 180, traversal: "threaded" },
+  { id: "thr-bunny", label: "THREADED BVH: 144k-triangle glass bunny", scene: "bunny", w: 320, h: 180, traversal: "threaded" },
+  { id: "thr-full-bunny", label: "THREADED BVH: full size bunny + denoiser", scene: "bunny", w: 948, h: 533, denoise: true, traversal: "threaded" },
+  // Flat single-loop stack traversal (native default, faster on huge meshes).
+  { id: "flat-bvh-hit", label: "FLAT stack BVH: primary hit only", scene: "demo", w: 320, h: 180, depth: 1, integrator: "naive", debugStage: 3, traversal: "flat" },
+  { id: "flat-demo", label: "FLAT stack BVH: demo, full MIS", scene: "demo", w: 320, h: 180, traversal: "flat" },
+  { id: "flat-bunny", label: "FLAT stack BVH: bunny", scene: "bunny", w: 320, h: 180, traversal: "flat" },
 ];
 
 const els = {
@@ -115,6 +106,7 @@ async function runStep(step) {
   const { hdr, bunny } = await assetsFor(step.scene);
   // Kernel variant is baked in when the viewer compiles its shader.
   set_gpu_kernel_variant(step.rayCount ?? 1, step.traceInKernel ?? true, step.debugStage ?? 0);
+  set_gpu_traversal({ stack: 0, flat: 1, threaded: 2 }[step.traversal ?? "threaded"]);
   const viewer = await WebGpuViewer.create(canvas, step.scene, step.w, step.h, hdr, bunny);
   try {
     viewer.set_max_spp_per_frame(1);
@@ -157,6 +149,7 @@ async function runStep(step) {
   } finally {
     viewer.free();
     set_gpu_kernel_variant(1, true, 0);
+    set_gpu_traversal(2);
   }
 }
 
@@ -246,6 +239,14 @@ document.getElementById("copy-btn").addEventListener("click", async () => {
     await navigator.clipboard.writeText(els.report.value);
   } catch (_) {
     document.execCommand("copy");
+  }
+});
+document.getElementById("all-btn").addEventListener("click", async () => {
+  // Explicit click only. Stops at the first failure. Nothing resumes on reload.
+  for (const s of STEPS) {
+    if (state.results[s.id]) continue;
+    await runOne(s);
+    if (!state.results[s.id].ok) break;
   }
 });
 document.getElementById("next-btn").addEventListener("click", () => {

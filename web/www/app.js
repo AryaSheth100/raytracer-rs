@@ -2,7 +2,14 @@ import init, {
   CpuCoordinator,
   WebGpuViewer,
   init_panic_hook,
+  set_gpu_traversal,
 } from "./pkg/raytracer_web.js";
+
+// GPU BVH traversal: threaded (stackless) by default on the web. The stack traversal hung
+// AMD RDNA4 GPUs under Chrome's D3D12 backend; threaded has no arrays and a loop that
+// terminates by construction, and is also the fastest on the web scenes.
+// Override with ?traversal=flat|stack|threaded.
+const TRAVERSAL_MODES = { stack: 0, flat: 1, threaded: 2 };
 
 const WASM_URL = "./pkg/raytracer_web_bg.wasm";
 
@@ -196,6 +203,8 @@ async function main() {
 
   await init(WASM_URL);
   init_panic_hook();
+  const traversalName = params.get("traversal") in TRAVERSAL_MODES ? params.get("traversal") : "threaded";
+  set_gpu_traversal(TRAVERSAL_MODES[traversalName]);
 
   const tryGpuOnce = consumeTryGpuOnce(); // consumed before any GPU work
   const gpuPaused = gpuLostBefore() && !tryGpuOnce && !forceCpu;

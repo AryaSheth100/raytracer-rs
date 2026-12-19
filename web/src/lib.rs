@@ -44,3 +44,11 @@ pub fn set_gpu_kernel_variant(ray_count_mode: u32, trace_in_kernel: bool, debug_
     };
     set_kernel_variant(mode, trace_in_kernel, debug_stage);
 }
+
+/// GPU BVH traversal for viewers created afterwards: 0 = stack (original), 1 = flat,
+/// 2 = threaded (stackless). The web build defaults to threaded (see `WebGpuViewer::create`
+/// callers in app.js): the stack traversal hangs AMD RDNA4 under Chrome's D3D12 backend.
+#[wasm_bindgen]
+pub fn set_gpu_traversal(mode: u32) {
+    raytracer_rs::gpu::set_traversal_mode(raytracer_rs::gpu::TraversalMode::from_u32(mode));
+}

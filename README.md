@@ -344,6 +344,21 @@ The [`web/`](web/) workspace crate compiles the exact same `ViewerApp`, `GpuRend
   - The `FramePacer` only raises samples-per-frame on **real GPU timings**. Zeroed timestamps and browser frame intervals (which don't wait for the GPU) keep it at 1 spp. The web build caps it at 4.
   - **Backpressure**: at most 2 frames in flight (tracked with `Queue::on_submitted_work_done`); slower GPUs skip frames instead of queueing work.
   - The traversal stack is sized from the BVH's actual depth, and every push is bounds-checked.
+  - **Chrome + D3D12 + AMD RDNA4 hang, root-caused with the diagnostics page**: on an RX 9070 (driver 26.1.1), every step that traversed the BVH hung (`DXGI_ERROR_DEVICE_HUNG`). That included primary rays alone at 320×180. Full multi-bounce MIS path tracing with brute-force intersection ran fine. The same shader ran fine in Firefox (also D3D12, different shader compiler) and in Chrome on Vulkan. So the problem is in Chrome's D3D12 compilation of the stack traversal (per-thread arrays and a nested pop loop), not in the renderer logic. The fix is two alternative traversals selected when the shader is built (`--gpu-traversal`, `?traversal=` on the web):
+    - **flat**: same near-child-first order, one `u32` stack and a single loop. **Native default.**
+    - **threaded**: a stackless skip-pointer BVH. Each depth-first entry stores its box, a leaf reference and a "miss" index, so traversal is one loop over a strictly increasing index with no arrays and guaranteed termination. **Web default.**
+
+    Both render pixel-identical images to the original (tested on GPU, plus a CPU test that the skip-pointer list reaches exactly the leaves a recursive descent reaches). On RX 9070 XT/Vulkan both are also faster:
+
+    | Mrays/s | stack (original) | flat | threaded |
+    |---|---:|---:|---:|
+    | demo 1080p | 3112 | 3408 | **3458** |
+    | cornell-mesh | 2265 | 2368 | **2471** |
+    | bunny (144k tris) | 507 | 538 | **568** |
+    | dragon (871k tris) | 662 | **699** | 606 |
+    | Sponza (262k tris) | 304 | 362 | **384** |
+
+    Threaded doubles BVH memory and loses near-child-first ordering on huge meshes, so native builds use flat. Real-time viewer at 720p, 1 spp + denoiser: Sponza 41 → 49 fps, dragon 178 → 190 fps. Other performance tables in this README were measured with the original stack traversal.
   - **Barrier-free kernel**: ray counting (for Mrays/s) used to reduce per workgroup with two `workgroupBarrier()`s placed after the long, divergent traversal loops. On an AMD RX 9070 under Chrome's D3D12 backend this hung the GPU (`DXGI_ERROR_DEVICE_HUNG`) even at 1 spp with 1 bounce, while display and denoiser passes ran fine. The kernel now uses one global atomic per invocation and has no barriers or workgroup memory, with the same measured throughput. A unit test keeps it that way, and the old variant stays available to the diagnostics page to confirm the cause.
   - **Loop watchdog**: a correct traversal visits each BVH node at most once, so every traversal loop is capped at `NODE_COUNT` iterations (compiled into the shader). Corrupt data or a backend miscompile can no longer spin until the driver resets. Cost: ~0.6% throughput.
   - **GPU diagnostics page** ([`diag.html`](https://aryasheth100.github.io/raytracer-rs/diag.html)): runs each GPU stage in isolation (display, denoiser, path tracer with spheres/area lights/HDRI/triangles/big mesh, full size). It saves progress before each step, so after a driver reset and a browser restart it records the step that hung and continues. It ends with a copyable report.

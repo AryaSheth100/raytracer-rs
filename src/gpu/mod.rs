@@ -581,6 +581,126 @@ pub enum RayCountMode {
 static RAY_COUNT_MODE: AtomicU32 = AtomicU32::new(RayCountMode::PerThreadAtomic as u32);
 static TRACE_IN_KERNEL: AtomicBool = AtomicBool::new(true);
 static DEBUG_STAGE: AtomicU32 = AtomicU32::new(0);
+static TRAVERSAL_MODE: AtomicU32 = AtomicU32::new(TraversalMode::Flat as u32);
+
+/// GPU BVH traversal algorithm baked into the shader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraversalMode {
+    /// Near-child-first traversal with a (node, t) stack and a nested pop loop. The
+    /// original version: kept for diagnostics/benchmarks. It hung AMD RDNA4 under Chrome's
+    /// D3D12 backend, and is also the slowest of the three on RDNA4/Vulkan.
+    Stack = 0,
+    /// Same near-child-first ordering with a single u32 stack and one flat loop (no nested
+    /// loop). Default: 5-20% faster than `Stack` on every benchmark scene.
+    Flat = 1,
+    /// Stackless skip-pointer ("threaded") traversal: no arrays, one loop with a strictly
+    /// increasing index, so it terminates by construction. Children are visited in fixed
+    /// order. Fastest on small/medium scenes, ~9% slower than `Flat` on the 871k-triangle
+    /// dragon, and doubles BVH memory. Default for the web build.
+    Threaded = 2,
+}
+
+impl TraversalMode {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => TraversalMode::Flat,
+            2 => TraversalMode::Threaded,
+            _ => TraversalMode::Stack,
+        }
+    }
+}
+
+/// Select the traversal used by renderers created after this call.
+pub fn set_traversal_mode(mode: TraversalMode) {
+    TRAVERSAL_MODE.store(mode as u32, Ordering::Relaxed);
+}
+
+pub fn traversal_mode() -> TraversalMode {
+    TraversalMode::from_u32(TRAVERSAL_MODE.load(Ordering::Relaxed))
+}
+
+/// One entry of the threaded (skip-pointer) BVH: box, leaf ref (0 = inner) and the index
+/// of the first entry after this entry's subtree.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ThreadEntry {
+    bmin: [f32; 3],
+    leaf: u32,
+    bmax: [f32; 3],
+    miss: u32,
+}
+
+/// Depth-first skip-pointer list built from the flattened BVH2 (whose nodes store their
+/// children's boxes). Entry 0 is the root's box. Left subtree precedes right subtree.
+fn build_threaded(nodes: &[GpuBvhNode], root: u32) -> Vec<ThreadEntry> {
+    let mut out = Vec::new();
+    if root == EMPTY_CHILD || (root & LEAF_BIT) != 0 || nodes.is_empty() {
+        return out;
+    }
+    let r = &nodes[root as usize];
+    let root_min = [
+        r.left_min[0].min(r.right_min[0]),
+        r.left_min[1].min(r.right_min[1]),
+        r.left_min[2].min(r.right_min[2]),
+    ];
+    let root_max = [
+        r.left_max[0].max(r.right_max[0]),
+        r.left_max[1].max(r.right_max[1]),
+        r.left_max[2].max(r.right_max[2]),
+    ];
+    // Iterative DFS; `miss` is patched when a subtree is finished.
+    enum Work {
+        Visit(u32, [f32; 3], [f32; 3]),
+        Close(usize),
+    }
+    let mut work = vec![Work::Visit(root, root_min, root_max)];
+    while let Some(w) = work.pop() {
+        match w {
+            Work::Visit(child, bmin, bmax) => {
+                let idx = out.len();
+                if (child & LEAF_BIT) != 0 {
+                    out.push(ThreadEntry { bmin, leaf: child, bmax, miss: idx as u32 + 1 });
+                } else {
+                    out.push(ThreadEntry { bmin, leaf: 0, bmax, miss: 0 });
+                    let n = &nodes[child as usize];
+                    // Stack order: left is visited first, then right, then close.
+                    work.push(Work::Close(idx));
+                    work.push(Work::Visit(n.right_child, n.right_min, n.right_max));
+                    work.push(Work::Visit(n.left_child, n.left_min, n.left_max));
+                }
+            }
+            Work::Close(idx) => {
+                out[idx].miss = out.len() as u32;
+            }
+        }
+    }
+    out
+}
+
+/// Pack threaded entries two per 64-byte `GpuBvhNode` (matches `threaded_entry` in WGSL).
+fn pack_threaded(entries: &[ThreadEntry]) -> Vec<GpuBvhNode> {
+    entries
+        .chunks(2)
+        .map(|c| {
+            let a = c[0];
+            let b = c.get(1).copied().unwrap_or(ThreadEntry {
+                bmin: [0.0; 3],
+                leaf: 0,
+                bmax: [0.0; 3],
+                miss: u32::MAX,
+            });
+            GpuBvhNode {
+                left_min: a.bmin,
+                left_child: a.leaf,
+                left_max: a.bmax,
+                right_child: a.miss,
+                right_min: b.bmin,
+                _pad0: b.leaf,
+                right_max: b.bmax,
+                _pad1: b.miss,
+            }
+        })
+        .collect()
+}
 
 /// Select the kernel variant used by renderers created *after* this call. Diagnostics use
 /// this to isolate driver/compiler problems; normal code never needs to call it.
@@ -761,14 +881,26 @@ impl GpuRenderer {
         // Exact upper bound on inner-node visits per traversal (each node at most once);
         // the shader uses it as a loop watchdog and as an index bound.
         let node_count = flat.nodes.len().max(1) as u32;
+        // Threaded entries are only built (and appended to the node buffer) when used.
+        let traversal = traversal_mode();
+        let threaded = if traversal == TraversalMode::Threaded {
+            build_threaded(&flat.nodes, flat.root)
+        } else {
+            Vec::new()
+        };
+        let threaded_count = threaded.len() as u32;
+        let threaded_base = node_count;
         let wgsl_src = format!(
-            "const HAS_TRIS: bool = {};\nconst HAS_ALPHA: bool = {};\nconst STACK_SIZE: u32 = {}u;\nconst NODE_COUNT: u32 = {}u;\nconst TRACE_IN_KERNEL: bool = {};\nconst DEBUG_STAGE: u32 = {}u;\n{}\n{}",
+            "const HAS_TRIS: bool = {};\nconst HAS_ALPHA: bool = {};\nconst STACK_SIZE: u32 = {}u;\nconst NODE_COUNT: u32 = {}u;\nconst TRACE_IN_KERNEL: bool = {};\nconst DEBUG_STAGE: u32 = {}u;\nconst TRAVERSAL_MODE: u32 = {}u;\nconst THREADED_BASE: u32 = {}u;\nconst THREADED_COUNT: u32 = {}u;\n{}\n{}",
             !scene.tri_geoms.is_empty(),
             has_alpha,
             stack_size,
             node_count,
             TRACE_IN_KERNEL.load(Ordering::Relaxed),
             DEBUG_STAGE.load(Ordering::Relaxed),
+            traversal as u32,
+            threaded_base,
+            threaded_count,
             include_str!("pathtracer.wgsl"),
             ray_count_wgsl(current_ray_count_mode())
         );
@@ -795,11 +927,13 @@ impl GpuRenderer {
         } else {
             flat.tri_attribs
         };
-        let nodes_upload = if flat.nodes.is_empty() {
+        let mut nodes_upload = if flat.nodes.is_empty() {
             vec![GpuBvhNode::zeroed()]
         } else {
             flat.nodes
         };
+        debug_assert_eq!(nodes_upload.len() as u32, threaded_base);
+        nodes_upload.extend(pack_threaded(&threaded));
         let bvh_indices_upload = if flat.bvh_indices.is_empty() {
             vec![0u32; 2]
         } else {
@@ -1898,8 +2032,128 @@ mod tests {
             assert!(!src.contains("var<workgroup>"), "{name} uses workgroup memory");
         }
         assert_eq!(current_ray_count_mode(), RayCountMode::PerThreadAtomic);
+        assert_eq!(traversal_mode(), TraversalMode::Flat, "native default traversal");
         // The diagnostics-only variant still has it, so it can confirm the root cause.
         assert!(ray_count_wgsl(RayCountMode::WorkgroupReduce).contains("workgroupBarrier"));
+    }
+
+    /// The threaded (skip-pointer) list must be an exact re-encoding of the BVH:
+    /// structurally (miss pointers, leaves once, nested boxes) and functionally (for any
+    /// ray it reaches exactly the leaves a recursive descent reaches).
+    #[test]
+    fn threaded_bvh_matches_tree_traversal() {
+        fn slab(bmin: [f32; 3], bmax: [f32; 3], o: [f32; 3], inv: [f32; 3]) -> bool {
+            let mut t0 = 0.0f32;
+            let mut t1 = f32::INFINITY;
+            for a in 0..3 {
+                let (mut lo, mut hi) = ((bmin[a] - o[a]) * inv[a], (bmax[a] - o[a]) * inv[a]);
+                if lo > hi {
+                    std::mem::swap(&mut lo, &mut hi);
+                }
+                t0 = t0.max(lo);
+                t1 = t1.min(hi);
+            }
+            t0 <= t1
+        }
+        fn descend(
+            nodes: &[GpuBvhNode],
+            r: u32,
+            o: [f32; 3],
+            inv: [f32; 3],
+            out: &mut Vec<u32>,
+        ) {
+            if (r & LEAF_BIT) != 0 {
+                out.push(r);
+                return;
+            }
+            let n = &nodes[r as usize];
+            if slab(n.left_min, n.left_max, o, inv) {
+                descend(nodes, n.left_child, o, inv, out);
+            }
+            if slab(n.right_min, n.right_max, o, inv) {
+                descend(nodes, n.right_child, o, inv, out);
+            }
+        }
+
+        let mut scene = field_scene(800, 3, AccelMode::Bvh2);
+        let mut rng_t = Rng::new(42);
+        let mat = Material::Lambertian { albedo: Color::new(0.5, 0.5, 0.5) };
+        let (mut geoms, mut attribs) = (Vec::new(), Vec::new());
+        for _ in 0..1500 {
+            let c = Point::new(rng_t.range(-12.0, 12.0), rng_t.range(0.1, 6.0), rng_t.range(-12.0, 12.0));
+            let e1 = Vec3::new(rng_t.range(-1.0, 1.0), rng_t.range(-1.0, 1.0), rng_t.range(-1.0, 1.0));
+            let e2 = Vec3::new(rng_t.range(-1.0, 1.0), rng_t.range(-1.0, 1.0), rng_t.range(-1.0, 1.0));
+            geoms.push(TriGeom { p0: c, p1: c + e1, p2: c + e2 });
+            attribs.push(TriAttrib::flat(mat));
+        }
+        scene = Scene::with_prims(scene.spheres, geoms, attribs, Vec::new(), Vec::new(), true, AccelMode::Bvh2);
+        let flat = flatten_scene_bvh(&scene);
+        let th = build_threaded(&flat.nodes, flat.root);
+
+        // Structure: one entry per inner node + one per leaf; miss pointers move forward
+        // and equal the end of the subtree; root miss is the end of the list.
+        assert_eq!(th.len(), 2 * flat.nodes.len() + 1);
+        assert_eq!(th[0].miss as usize, th.len());
+        let mut leaves_tree = Vec::new();
+        fn all_leaves(nodes: &[GpuBvhNode], r: u32, out: &mut Vec<u32>) {
+            if (r & LEAF_BIT) != 0 {
+                out.push(r);
+            } else {
+                all_leaves(nodes, nodes[r as usize].left_child, out);
+                all_leaves(nodes, nodes[r as usize].right_child, out);
+            }
+        }
+        all_leaves(&flat.nodes, flat.root, &mut leaves_tree);
+        let leaves_th: Vec<u32> = th.iter().filter(|e| e.leaf != 0).map(|e| e.leaf).collect();
+        assert_eq!(leaves_th, leaves_tree, "same leaves, same depth-first order");
+        for (i, e) in th.iter().enumerate() {
+            assert!(e.miss as usize > i && e.miss as usize <= th.len());
+            if e.leaf == 0 {
+                // Children of an inner entry start at i+1 and lie inside its box.
+                let c = th[i + 1];
+                for a in 0..3 {
+                    assert!(c.bmin[a] >= e.bmin[a] && c.bmax[a] <= e.bmax[a]);
+                }
+            }
+        }
+
+        // Function: threaded walk reaches exactly the leaves a recursive descent reaches.
+        let mut rng = Rng::new(9);
+        for _ in 0..3000 {
+            let o = [rng.range(-15.0, 15.0) as f32, rng.range(0.0, 8.0) as f32, rng.range(-15.0, 15.0) as f32];
+            let d = rng.unit_vector();
+            let inv = [1.0 / d.x as f32, 1.0 / d.y as f32, 1.0 / d.z as f32];
+            let mut want = Vec::new();
+            let root = &flat.nodes[flat.root as usize];
+            let rmin = [0, 1, 2].map(|a| root.left_min[a].min(root.right_min[a]));
+            let rmax = [0, 1, 2].map(|a| root.left_max[a].max(root.right_max[a]));
+            if slab(rmin, rmax, o, inv) {
+                descend(&flat.nodes, flat.root, o, inv, &mut want);
+            }
+            let mut got = Vec::new();
+            let mut i = 0usize;
+            while i < th.len() {
+                let e = th[i];
+                let mut next = e.miss as usize;
+                if slab(e.bmin, e.bmax, o, inv) {
+                    if e.leaf != 0 {
+                        got.push(e.leaf);
+                    } else {
+                        next = i + 1;
+                    }
+                }
+                i = next.max(i + 1);
+            }
+            assert_eq!(got, want);
+        }
+
+        // Packing round-trips (odd count gets a padding entry).
+        let packed = pack_threaded(&th);
+        assert_eq!(packed.len(), th.len().div_ceil(2));
+        let e = th[th.len() - 1];
+        let p = packed[(th.len() - 1) / 2];
+        let (leaf, miss) = if (th.len() - 1).is_multiple_of(2) { (p.left_child, p.right_child) } else { (p._pad0, p._pad1) };
+        assert_eq!((leaf, miss), (e.leaf, e.miss));
     }
 
     #[test]
@@ -2160,6 +2414,53 @@ mod tests {
             let (img, _) = render(stage).unwrap();
             let m = mean(&img);
             assert!(m.is_finite() && m > 0.05, "stage {stage} mean {m}");
+        }
+    }
+
+    /// All traversal modes must render the same image (closest hit is order-independent),
+    /// for spheres (demo) and triangles + area light with shadow rays (cornell-mesh).
+    /// Mutates the global traversal mode, so it is ignored by default; run alone with
+    /// `cargo test --features gpu -- --ignored --test-threads=1 traversal_modes`.
+    #[test]
+    #[ignore]
+    fn traversal_modes_render_identically() {
+        let (w, h) = (160u32, 90u32);
+        let aspect = w as f64 / h as f64;
+        let scenes = [
+            ("demo", demo_scene(2026, AccelMode::Bvh2), demo_camera(aspect)),
+            ("cornell-mesh", cornell_mesh_scene(AccelMode::Bvh2), cornell_mesh_camera(aspect)),
+        ];
+        for (name, scene, cam) in &scenes {
+            let render = |mode: TraversalMode| -> Option<(Vec<Color>, u64)> {
+                set_traversal_mode(mode);
+                let r = GpuRenderer::new(scene, cam, w, h);
+                set_traversal_mode(TraversalMode::Flat);
+                let mut gpu = r.ok()?;
+                gpu.render_samples(128);
+                Some((gpu.read_image(), gpu.total_rays()))
+            };
+            let Some((base, base_rays)) = render(TraversalMode::Stack) else {
+                eprintln!("skipping traversal_modes_render_identically: no GPU adapter");
+                return;
+            };
+            for mode in [TraversalMode::Flat, TraversalMode::Threaded] {
+                let (img, rays) = render(mode).unwrap();
+                let n = img.len() as f64;
+                let rmse = (img
+                    .iter()
+                    .zip(&base)
+                    .map(|(a, b)| {
+                        let d = *a - *b;
+                        (d.x * d.x + d.y * d.y + d.z * d.z) / 3.0
+                    })
+                    .sum::<f64>()
+                    / n)
+                    .sqrt();
+                let ratio = rays as f64 / base_rays as f64;
+                eprintln!("{name} {mode:?}: rmse={rmse:.5} ray_ratio={ratio:.5}");
+                assert!(rmse < 0.01, "{name} {mode:?} rmse {rmse}");
+                assert!((0.999..=1.001).contains(&ratio), "{name} {mode:?} ray ratio {ratio}");
+            }
         }
     }
 

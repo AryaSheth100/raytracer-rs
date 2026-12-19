@@ -120,6 +120,25 @@ fn parse_backend(val: &str) -> Backend {
     }
 }
 
+/// `--gpu-traversal stack|flat|threaded`: GPU BVH traversal baked into the shader.
+fn set_gpu_traversal(val: &str) {
+    #[cfg(feature = "gpu")]
+    {
+        use raytracer_rs::gpu::{set_traversal_mode, TraversalMode};
+        set_traversal_mode(match val {
+            "stack" => TraversalMode::Stack,
+            "flat" => TraversalMode::Flat,
+            "threaded" => TraversalMode::Threaded,
+            other => panic!("unknown --gpu-traversal {other} (use stack, flat or threaded)"),
+        });
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        let _ = val;
+        eprintln!("--gpu-traversal ignored: built without the `gpu` feature");
+    }
+}
+
 fn parse_args() -> Args {
     let default_threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -200,6 +219,7 @@ fn parse_args() -> Args {
             "--scene-file" => scene_file = Some(val.clone()),
             "--spheres" => spheres = Some(val.parse().expect("spheres must be a number")),
             "--accel" => accel = parse_accel(val),
+            "--gpu-traversal" => set_gpu_traversal(val),
             "--backend" => backend = parse_backend(val),
             "--integrator" => integrator = parse_integrator(val),
             "--env" => env = Some(val.clone()),
@@ -500,6 +520,7 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
                 max_spp = val.parse::<u32>().expect("max-spp must be a number").max(1);
             }
             "--frames" => frames = val.parse().expect("frames must be a number"),
+            "--gpu-traversal" => set_gpu_traversal(val),
             "--script" => script = Some(PathBuf::from(val)),
             "--out-dir" => out_dir_opt = Some(val.clone()),
             "--pfm-out" => pfm_out = Some(PathBuf::from(val)),
