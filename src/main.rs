@@ -120,7 +120,7 @@ fn parse_backend(val: &str) -> Backend {
     }
 }
 
-/// `--gpu-traversal stack|flat|threaded`: GPU BVH traversal baked into the shader.
+/// `--gpu-traversal stack|flat|threaded|hwrt`: GPU BVH traversal baked into the shader.
 fn set_gpu_traversal(val: &str) {
     #[cfg(feature = "gpu")]
     {
@@ -129,7 +129,9 @@ fn set_gpu_traversal(val: &str) {
             "stack" => TraversalMode::Stack,
             "flat" => TraversalMode::Flat,
             "threaded" => TraversalMode::Threaded,
-            other => panic!("unknown --gpu-traversal {other} (use stack, flat or threaded)"),
+            #[cfg(not(target_arch = "wasm32"))]
+            "hwrt" => TraversalMode::HardwareRt,
+            other => panic!("unknown --gpu-traversal {other} (use stack, flat, threaded, or hwrt)"),
         });
     }
     #[cfg(not(feature = "gpu"))]
@@ -629,12 +631,17 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
 
     #[cfg(feature = "gpu")]
     {
+        let view_accel = if gpu::traversal_mode() == gpu::TraversalMode::HardwareRt {
+            AccelMode::None
+        } else {
+            AccelMode::Bvh2
+        };
         let (scene, cam, _env_path, scene_label, scene_exposure) = load_configured_scene(
             &scene_name,
             scene_file.as_deref(),
             spheres,
             aspect_ratio,
-            AccelMode::Bvh2,
+            view_accel,
             env.as_deref(),
             env_intensity,
             no_dof,
@@ -710,7 +717,13 @@ fn main() -> std::io::Result<()> {
                 std::process::exit(1);
             }
             #[cfg(feature = "gpu")]
-            AccelMode::Bvh2
+            {
+                if gpu::traversal_mode() == gpu::TraversalMode::HardwareRt {
+                    AccelMode::None
+                } else {
+                    AccelMode::Bvh2
+                }
+            }
         }
     };
 
@@ -752,35 +765,62 @@ fn main() -> std::io::Result<()> {
         scene.textures.len()
     );
     let bvh_dur = std::time::Duration::from_secs_f64(scene.bvh_build_secs);
-    let accel_name = match scene.accel() {
-        Accel::Bvh4(b) => {
-            let bvh_mb = b.memory_bytes() as f64 / (1024.0 * 1024.0);
-            eprintln!(
-                "{prim_summary}, BVH4 with {} nodes ({} leaves), depth {}, {:.2} MiB (BVH4 built in {:.2?}, total load+BVH {:.2?})",
-                b.node_count(),
-                b.leaf_count(),
-                b.depth(),
-                bvh_mb,
-                bvh_dur,
-                t_build.elapsed()
-            );
-            "bvh4"
-        }
-        Accel::Bvh2(b) => {
-            let bvh_mb = b.memory_bytes() as f64 / (1024.0 * 1024.0);
-            eprintln!(
-                "{prim_summary}, BVH2 with {} nodes, depth {}, {:.2} MiB (BVH2 built in {:.2?}, total load+BVH {:.2?})",
-                b.node_count(),
-                b.depth(),
-                bvh_mb,
-                bvh_dur,
-                t_build.elapsed()
-            );
-            "bvh2"
-        }
-        Accel::None => {
-            eprintln!("{prim_summary}, brute-force intersection (no BVH)");
-            "none"
+    let accel_name = match args.backend {
+        Backend::Cpu => match scene.accel() {
+            Accel::Bvh4(b) => {
+                let bvh_mb = b.memory_bytes() as f64 / (1024.0 * 1024.0);
+                eprintln!(
+                    "{prim_summary}, BVH4 with {} nodes ({} leaves), depth {}, {:.2} MiB (BVH4 built in {:.2?}, total load+BVH {:.2?})",
+                    b.node_count(),
+                    b.leaf_count(),
+                    b.depth(),
+                    bvh_mb,
+                    bvh_dur,
+                    t_build.elapsed()
+                );
+                "bvh4"
+            }
+            Accel::Bvh2(b) => {
+                let bvh_mb = b.memory_bytes() as f64 / (1024.0 * 1024.0);
+                eprintln!(
+                    "{prim_summary}, BVH2 with {} nodes, depth {}, {:.2} MiB (BVH2 built in {:.2?}, total load+BVH {:.2?})",
+                    b.node_count(),
+                    b.depth(),
+                    bvh_mb,
+                    bvh_dur,
+                    t_build.elapsed()
+                );
+                "bvh2"
+            }
+            Accel::None => {
+                eprintln!("{prim_summary}, brute-force intersection (no BVH)");
+                "none"
+            }
+        },
+        Backend::Gpu => {
+            #[cfg(feature = "gpu")]
+            {
+                match gpu::traversal_mode() {
+                    gpu::TraversalMode::HardwareRt => {
+                        eprintln!("{prim_summary}, hardware RT (BLAS/TLAS)");
+                        "hwrt"
+                    }
+                    gpu::TraversalMode::Threaded => {
+                        eprintln!("{prim_summary}, GPU threaded BVH2 (CPU build {:.2?})", bvh_dur);
+                        "threaded"
+                    }
+                    gpu::TraversalMode::Flat => {
+                        eprintln!("{prim_summary}, GPU flat BVH2 (CPU build {:.2?})", bvh_dur);
+                        "flat"
+                    }
+                    gpu::TraversalMode::Stack => {
+                        eprintln!("{prim_summary}, GPU stack BVH2 (CPU build {:.2?})", bvh_dur);
+                        "stack"
+                    }
+                }
+            }
+            #[cfg(not(feature = "gpu"))]
+            unreachable!()
         }
     };
 
@@ -838,10 +878,13 @@ fn main() -> std::io::Result<()> {
                     });
                 gpu.set_depth(args.depth);
                 let setup_elapsed = t_setup.elapsed();
+                let accel_mb = gpu.accel_memory_bytes() as f64 / (1024.0 * 1024.0);
                 eprintln!(
-                    "GPU adapter: {} (device init, shader compile, BVH upload in {:.2?})",
+                    "GPU adapter: {} (setup {:.2?}, accel build {:.2?}, accel mem {:.2} MiB)",
                     gpu.adapter_name(),
-                    setup_elapsed
+                    setup_elapsed,
+                    std::time::Duration::from_secs_f64(gpu.accel_build_secs()),
+                    accel_mb
                 );
 
                 let t0 = Instant::now();

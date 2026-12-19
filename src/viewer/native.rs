@@ -54,6 +54,7 @@ struct NativeViewerHandler {
     height: u32,
     config: ViewerConfig,
     state: Option<NativeWindowState<'static>>,
+    error: Option<String>,
 }
 
 impl NativeViewerHandler {
@@ -141,17 +142,35 @@ impl ApplicationHandler for NativeViewerHandler {
         if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
             required_features |= wgpu::Features::TIMESTAMP_QUERY;
         }
+        let experimental_features = match crate::gpu::configure_device_for_traversal(
+            &adapter,
+            &mut required_features,
+            &mut required_limits,
+        ) {
+            Ok(ef) => ef,
+            Err(e) => {
+                self.error = Some(e);
+                event_loop.exit();
+                return;
+            }
+        };
 
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let (device, queue) = match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("viewer-native-device"),
             required_features,
             required_limits,
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            experimental_features,
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
             ..Default::default()
-        }))
-        .expect("failed to request GPU device");
+        })) {
+            Ok(dq) => dq,
+            Err(e) => {
+                self.error = Some(format!("failed to request GPU device: {e}"));
+                event_loop.exit();
+                return;
+            }
+        };
 
         let size = window.inner_size();
         let w = size.width.max(1);
@@ -331,8 +350,13 @@ pub fn run_windowed(
         height,
         config,
         state: None,
+        error: None,
     };
     event_loop
         .run_app(&mut handler)
-        .map_err(|e| format!("event loop error: {e}"))
+        .map_err(|e| format!("event loop error: {e}"))?;
+    if let Some(err) = handler.error {
+        return Err(err);
+    }
+    Ok(())
 }
