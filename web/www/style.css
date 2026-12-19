@@ -745,6 +745,23 @@ input[type="range"]:disabled {
   opacity: 0.4;
 }
 
+/* Tick labels under a stepped slider (Rays per Pixel). */
+.slider-ticks {
+  display: flex;
+  justify-content: space-between;
+  margin: -2px 2px 0;
+  font-size: 10px;
+  color: var(--label-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.slider-ticks span {
+  width: 0;
+  display: flex;
+  justify-content: center;
+  white-space: nowrap;
+}
+
 /* Buttons */
 .button-row {
   display: grid;

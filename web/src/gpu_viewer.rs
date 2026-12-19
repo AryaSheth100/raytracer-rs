@@ -23,6 +23,11 @@ pub struct WebGpuViewer {
     width: u32,
     height: u32,
     max_spp_per_frame: u32,
+    /// User-selected rays per pixel per frame (None = adaptive). Kept across scene switches.
+    fixed_spp: Option<u32>,
+    /// Time of frames skipped because the GPU was busy; added to the next rendered frame so
+    /// FPS and Mrays/s are measured over real elapsed time.
+    skipped_dt_ms: f64,
     device_lost: Arc<AtomicBool>,
     device_lost_message: Arc<Mutex<String>>,
 }
@@ -200,6 +205,8 @@ impl WebGpuViewer {
             width: w,
             height: h,
             max_spp_per_frame: WEB_MAX_SPP_PER_FRAME,
+            fixed_spp: None,
+            skipped_dt_ms: 0.0,
             device_lost,
             device_lost_message,
         })
@@ -242,6 +249,20 @@ impl WebGpuViewer {
     /// Submitted frames the GPU has not finished yet.
     pub fn gpu_frames_in_flight(&self) -> u32 {
         self.app.gpu_frames_in_flight()
+    }
+
+    /// Rays (samples) per pixel per frame: 0 = adaptive ("Auto"), otherwise fixed and
+    /// clamped to 1..=32. In safe mode (after a GPU reset) the fixed value is capped at 1.
+    /// Returns the value actually applied (0 for Auto).
+    pub fn set_rays_per_pixel(&mut self, rays: u32) -> u32 {
+        let cap = if self.max_spp_per_frame <= 1 {
+            1
+        } else {
+            raytracer_rs::viewer::app::MAX_FIXED_SPP
+        };
+        self.fixed_spp = (rays > 0).then(|| rays.min(cap));
+        self.app.set_fixed_spp(self.fixed_spp);
+        self.fixed_spp.unwrap_or(0)
     }
 
     /// Cap adaptive samples per frame (1 = safe mode after a GPU reset).
@@ -287,6 +308,7 @@ impl WebGpuViewer {
             denoiser: self.app.denoiser_enabled(),
             exposure_ev,
             max_spp_per_frame: self.max_spp_per_frame,
+            fixed_spp: self.fixed_spp,
             ..Default::default()
         };
 
@@ -329,8 +351,10 @@ impl WebGpuViewer {
         // Backpressure: if the GPU is still working on earlier frames, don't queue more
         // path tracing. The canvas keeps showing the last presented frame.
         if self.app.gpu_busy() {
+            self.skipped_dt_ms += dt_ms.max(0.0);
             return None;
         }
+        let dt_ms = dt_ms + std::mem::take(&mut self.skipped_dt_ms);
 
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) => f,

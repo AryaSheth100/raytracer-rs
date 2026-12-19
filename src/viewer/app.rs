@@ -156,7 +156,16 @@ pub struct ViewerApp {
     /// When false, frames skip the path-tracing dispatches (display/denoise only).
     /// Used by the web diagnostics to isolate which GPU stage misbehaves.
     trace_enabled: bool,
+    /// Wall time since the last ray-counter snapshot. A snapshot can't be taken every frame
+    /// (its readback slot may still be in flight), so the ray delta between two snapshots
+    /// spans several frames and must be divided by all of their time, not one frame's.
+    stats_dt_pending_ms: f64,
 }
+
+/// Largest user-selectable fixed samples (camera rays) per pixel per frame. Every sample is
+/// its own short dispatch (and large frames are split into bands), so this only trades frame
+/// rate for convergence speed; it cannot create one long GPU job.
+pub const MAX_FIXED_SPP: u32 = 32;
 
 /// Frames allowed in flight before the viewer stops submitting new path-tracing work.
 pub const MAX_FRAMES_IN_FLIGHT: u32 = 2;
@@ -178,7 +187,13 @@ impl ViewerApp {
             GpuRenderer::from_device(device, queue, adapter_name, scene, initial_camera, width, height)?;
         renderer.set_depth(config.max_depth);
         renderer.set_integrator(config.integrator);
-        renderer.set_batch_size(config.max_spp_per_frame.max(1));
+        // Per-frame sample cap: the adaptive maximum, or a larger fixed rays-per-pixel value.
+        renderer.set_batch_size(
+            config
+                .max_spp_per_frame
+                .max(config.fixed_spp.unwrap_or(1))
+                .clamp(1, MAX_FIXED_SPP),
+        );
 
         let denoiser = GpuDenoiser::new(renderer.device(), width, height);
         let denoise_target = denoiser.create_target(renderer.device(), renderer.accum_buffer());
@@ -225,6 +240,7 @@ impl ViewerApp {
             ema_mrays: 0.0,
             frames_in_flight: Arc::new(AtomicU32::new(0)),
             trace_enabled: true,
+            stats_dt_pending_ms: 0.0,
             last_gpu_trace_ms: None,
             last_gpu_denoise_ms: None,
         })
@@ -250,6 +266,21 @@ impl ViewerApp {
     /// True when the host should skip this frame (GPU still busy with earlier frames).
     pub fn gpu_busy(&self) -> bool {
         self.gpu_frames_in_flight() >= MAX_FRAMES_IN_FLIGHT
+    }
+
+    /// Fixed samples (camera rays) per pixel per frame, or `None` for adaptive pacing.
+    /// Values are clamped to `1..=MAX_FIXED_SPP`. Accumulation continues (the image is the
+    /// same estimator either way; this only changes how fast it converges per frame).
+    pub fn set_fixed_spp(&mut self, spp: Option<u32>) {
+        let spp = spp.map(|n| n.clamp(1, MAX_FIXED_SPP));
+        self.logic.pacer.fixed_spp = spp;
+        let batch = self.logic.pacer.max_spp_per_frame.max(spp.unwrap_or(1));
+        self.renderer.set_batch_size(batch);
+    }
+
+    /// Current fixed samples per frame (`None` = adaptive).
+    pub fn fixed_spp(&self) -> Option<u32> {
+        self.logic.pacer.fixed_spp
     }
 
     /// Cap the adaptive samples-per-frame (e.g. lower on the web or in safe mode).
@@ -467,6 +498,7 @@ impl ViewerApp {
             self.renderer.set_integrator(self.logic.integrator);
             self.renderer.encode_reset(&mut encoder);
             self.generation += 1;
+            self.stats_dt_pending_ms = 0.0;
             self.prev_total_rays = 0;
             self.last_total_rays = 0;
             self.logic.needs_reset = false;
@@ -545,6 +577,7 @@ impl ViewerApp {
         }
 
         let mut copy_stats = false;
+        self.stats_dt_pending_ms += frame_dt_ms.max(0.0);
         if !self.stats_slots[slot_idx].in_flight {
             encoder.copy_buffer_to_buffer(
                 self.renderer.stats_buffer(),
@@ -553,7 +586,8 @@ impl ViewerApp {
                 0,
                 8,
             );
-            self.stats_slots[slot_idx].dt_secs = (frame_dt_ms * 1e-3).max(1e-5);
+            self.stats_slots[slot_idx].dt_secs = (self.stats_dt_pending_ms * 1e-3).max(1e-5);
+            self.stats_dt_pending_ms = 0.0;
             self.stats_slots[slot_idx].generation = self.generation;
             copy_stats = true;
         }

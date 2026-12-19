@@ -112,12 +112,28 @@
                 <option value="naive">Naive Path Tracing</option>
               </select>
             </div>
+            <div class="row row-stacked" id="rays-group">
+              <div class="slider-header">
+                <label for="rays-slider">Rays per Pixel</label>
+                <span id="rays-value">Auto</span>
+              </div>
+              <input type="range" id="rays-slider" min="0" max="6" step="1" value="0"
+                     list="rays-ticks" aria-valuetext="Auto" />
+              <datalist id="rays-ticks">
+                <option value="0"></option><option value="1"></option><option value="2"></option>
+                <option value="3"></option><option value="4"></option><option value="5"></option>
+                <option value="6"></option>
+              </datalist>
+              <div class="slider-ticks" aria-hidden="true">
+                <span>Auto</span><span>1</span><span>2</span><span>4</span><span>8</span><span>16</span><span>32</span>
+              </div>
+            </div>
             <div class="row">
               <label for="denoise-toggle">Denoiser</label>
               <input type="checkbox" id="denoise-toggle" class="switch" role="switch" />
             </div>
           </div>
-          <p class="group-footer">MIS combines light and material sampling. The À-trous denoiser cleans up low sample counts.</p>
+          <p class="group-footer">Rays per pixel sets how many light paths each pixel traces every frame: more rays clean up the image faster at a lower frame rate. Auto adapts to your GPU. MIS combines light and material sampling; the denoiser cleans up low sample counts.</p>
         </section>
 
         <section class="group">

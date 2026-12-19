@@ -29,6 +29,8 @@ const els = {
   exposureSlider: document.getElementById("exposure-slider"),
   exposureValue: document.getElementById("exposure-value"),
   scaleSlider: document.getElementById("scale-slider"),
+  raysSlider: document.getElementById("rays-slider"),
+  raysValue: document.getElementById("rays-value"),
   resSelect: document.getElementById("res-select"),
   scaleGroup: document.getElementById("scale-group"),
   fullscreenBtn: document.getElementById("fullscreen-btn"),
@@ -274,6 +276,13 @@ function setLoading(show, text = "Loading…", progressPct = null) {
 // to fit on screen. Everything is clamped to what the backend can hold: the GPU's
 // per-pixel buffer limits (queried from the device) or 1080p on the CPU fallback.
 const RES_KEY = "raytracer-rs:resolution";
+
+// --- Rays per pixel ---------------------------------------------------------------------
+// Slider positions map to samples (camera rays / light paths) per pixel per frame;
+// 0 = Auto (adaptive pacing). The CPU fallback is capped lower because it is far slower.
+const RAYS_KEY = "raytracer-rs:rays-per-pixel";
+const RAYS_STEPS = [0, 1, 2, 4, 8, 16, 32];
+const CPU_MAX_RAYS = 8;
 const MAX_FIT_WIDTH = 3840;
 const CPU_MAX_PIXELS = 1920 * 1080;
 const resLimits = { maxPixels: 1280 * 720, maxDim: 8192 }; // conservative until known
@@ -386,6 +395,7 @@ async function main() {
   els.statRes.textContent = `${w}×${h}`;
 
   let backendMode = "cpu";
+  let cpuRaysPerPass = 1;
   let gpuViewer = null;
   let cpuCoord = null;
   let cpuCtx2d = null;
@@ -576,7 +586,7 @@ async function main() {
           height: ch,
           generation,
           passIdx,
-          spp: 1,
+          spp: cpuRaysPerPass,
           integratorId,
           camParams,
         });
@@ -741,6 +751,32 @@ async function main() {
 
   window.addEventListener("resize", applyResize);
   applyResize();
+
+  // Rays per pixel: restore the saved choice, apply to the active backend.
+  function applyRays(fromUser) {
+    const requested = RAYS_STEPS[parseInt(els.raysSlider.value, 10)] ?? 0;
+    let applied;
+    if (backendMode === "webgpu") {
+      applied = gpuViewer.set_rays_per_pixel(requested);
+    } else {
+      applied = requested === 0 ? 0 : Math.min(requested, CPU_MAX_RAYS);
+      cpuRaysPerPass = applied || 1;
+    }
+    const label = applied === 0 ? "Auto" : `${applied} / frame`;
+    els.raysValue.textContent = label;
+    els.raysSlider.setAttribute("aria-valuetext", label);
+    if (fromUser && !safeMode) {
+      try { localStorage.setItem(RAYS_KEY, String(requested)); } catch (_) { /* ignore */ }
+    }
+  }
+  {
+    let saved = null;
+    try { saved = localStorage.getItem(RAYS_KEY); } catch (_) { /* ignore */ }
+    const idx = RAYS_STEPS.indexOf(parseInt(saved ?? "0", 10));
+    els.raysSlider.value = String(Math.max(0, idx));
+  }
+  applyRays(false);
+  els.raysSlider.addEventListener("input", () => applyRays(true));
 
   els.resSelect.addEventListener("change", () => {
     if (!safeMode) {
