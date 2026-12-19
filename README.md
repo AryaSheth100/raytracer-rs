@@ -344,6 +344,8 @@ The [`web/`](web/) workspace crate compiles the exact same `ViewerApp`, `GpuRend
   - The `FramePacer` only raises samples-per-frame on **real GPU timings**. Zeroed timestamps and browser frame intervals (which don't wait for the GPU) keep it at 1 spp. The web build caps it at 4.
   - **Backpressure**: at most 2 frames in flight (tracked with `Queue::on_submitted_work_done`); slower GPUs skip frames instead of queueing work.
   - The traversal stack is sized from the BVH's actual depth, and every push is bounds-checked.
+  - **Loop watchdog**: a correct traversal visits each BVH node at most once, so every traversal loop is capped at `NODE_COUNT` iterations (compiled into the shader). Corrupt data or a backend miscompile can no longer spin until the driver resets. Cost: ~0.6% throughput.
+  - **GPU diagnostics page** ([`diag.html`](https://aryasheth100.github.io/raytracer-rs/diag.html)): runs each GPU stage in isolation (display, denoiser, path tracer with spheres/area lights/HDRI/triangles/big mesh, full size). It saves progress before each step, so after a driver reset and a browser restart it records the step that hung and continues. It ends with a copyable report.
   - **Device loss** is detected (`set_device_lost_callback`). Readbacks fail gracefully instead of panicking, and the page explains what happened and offers a reload into **safe mode** (half resolution, 1 spp/frame). If the browser has blocked WebGPU, the CPU fallback banner says to restart the browser.
 
 ### Headless Chrome WebGPU vs. Native (`1280×720`, RX 9070 XT)

@@ -1,9 +1,9 @@
 // GPU diagnostics: run each GPU stage in isolation to find which one hangs on a given
 // GPU/driver/browser. Progress is saved to localStorage *before* each step, so if a step
 // hangs the GPU (OS driver reset) the next page load records that step as the culprit.
-import init, { WebGpuViewer, init_panic_hook } from "./pkg/raytracer_web.js";
+import init, { WebGpuViewer, init_panic_hook, set_gpu_kernel_variant } from "./pkg/raytracer_web.js";
 
-const KEY = "raytracer-rs:diag:v1";
+const KEY = "raytracer-rs:diag:v2";
 const FRAMES = 90;
 const SETTLE_TIMEOUT_MS = 15000;
 
@@ -11,7 +11,11 @@ const SETTLE_TIMEOUT_MS = 15000;
 const STEPS = [
   { id: "display", label: "Display pass only (no path tracing)", scene: "demo", w: 320, h: 180, trace: false, denoise: false },
   { id: "denoise", label: "Denoiser only (no path tracing)", scene: "demo", w: 320, h: 180, trace: false, denoise: true },
+  // Kernel variants (rayCount: 0 = workgroup-barrier reduction, 1 = per-thread atomics
+  // (default), 2 = none; traceInKernel: false = everything except the path tracing).
+  { id: "kernel-noop", label: "Path-tracer kernel, tracing skipped (no barrier)", scene: "demo", w: 320, h: 180, rayCount: 1, traceInKernel: false },
   { id: "pt-d1", label: "Path tracer, spheres, 1 bounce, naive", scene: "demo", w: 320, h: 180, depth: 1, integrator: "naive" },
+  { id: "pt-d1-nocount", label: "Same, no ray counting at all", scene: "demo", w: 320, h: 180, depth: 1, integrator: "naive", rayCount: 2 },
   { id: "pt-demo", label: "Path tracer, spheres, full depth, MIS", scene: "demo", w: 320, h: 180 },
   { id: "pt-cornell", label: "Sphere area light (NEE/MIS)", scene: "cornell", w: 320, h: 180 },
   { id: "pt-materials", label: "HDR environment + GGX materials", scene: "materials", w: 320, h: 180 },
@@ -19,6 +23,10 @@ const STEPS = [
   { id: "pt-bunny", label: "144k-triangle glass bunny", scene: "bunny", w: 320, h: 180 },
   { id: "full-demo", label: "Full size demo + denoiser", scene: "demo", w: 948, h: 533, denoise: true },
   { id: "full-bunny", label: "Full size bunny + denoiser", scene: "bunny", w: 948, h: 533, denoise: true },
+  // Old kernel (workgroupBarrier ray counting) last: expected to hang on the affected
+  // AMD/D3D12 setups. Confirms the root cause without blocking the steps above.
+  { id: "old-barrier-noop", label: "OLD kernel: workgroup barrier, tracing skipped", scene: "demo", w: 320, h: 180, rayCount: 0, traceInKernel: false },
+  { id: "old-barrier-pt-d1", label: "OLD kernel: workgroup barrier + 1-bounce tracing", scene: "demo", w: 320, h: 180, depth: 1, integrator: "naive", rayCount: 0 },
 ];
 
 const els = {
@@ -87,6 +95,8 @@ async function runStep(step) {
   els.canvas = canvas;
 
   const { hdr, bunny } = await assetsFor(step.scene);
+  // Kernel variant is baked in when the viewer compiles its shader.
+  set_gpu_kernel_variant(step.rayCount ?? 1, step.traceInKernel ?? true);
   const viewer = await WebGpuViewer.create(canvas, step.scene, step.w, step.h, hdr, bunny);
   try {
     viewer.set_max_spp_per_frame(1);
@@ -128,6 +138,7 @@ async function runStep(step) {
     return { ok: true, text: `OK (${frames} frames, ${ms.toFixed(1)} ms/frame)` };
   } finally {
     viewer.free();
+    set_gpu_kernel_variant(1, true);
   }
 }
 

@@ -27,3 +27,18 @@ pub fn init_panic_hook() {
         web_sys::console::error_1(&JsValue::from_str(&info.to_string()));
     }));
 }
+
+/// Diagnostics: choose the path-tracing kernel variant for viewers created afterwards.
+/// `ray_count_mode`: 0 = workgroup reduction (uses workgroupBarrier), 1 = per-thread
+/// atomics (default, barrier-free), 2 = no ray counting. `trace_in_kernel = false`
+/// skips the path tracing itself while keeping bindings, accumulation and counting.
+#[wasm_bindgen]
+pub fn set_gpu_kernel_variant(ray_count_mode: u32, trace_in_kernel: bool) {
+    use raytracer_rs::gpu::{set_kernel_variant, RayCountMode};
+    let mode = match ray_count_mode {
+        0 => RayCountMode::WorkgroupReduce,
+        2 => RayCountMode::Off,
+        _ => RayCountMode::PerThreadAtomic,
+    };
+    set_kernel_variant(mode, trace_in_kernel);
+}

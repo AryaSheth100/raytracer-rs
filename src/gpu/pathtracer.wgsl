@@ -129,7 +129,18 @@ struct Light {
 @group(0) @binding(9) var env_tex: texture_2d<f32>;
 @group(0) @binding(10) var tex_atlas: texture_2d<f32>;
 
-var<workgroup> wg_rays: atomic<u32>;
+// Ray counting is injected from Rust (`ray_count_begin` / `ray_count_end`, plus the
+// `wg_rays` workgroup variable for the reduction variant). See `RayCountMode` in mod.rs.
+
+/// Add `n` rays to the 64-bit (lo, hi) global counter.
+fn add_rays_global(n: u32) {
+    if (n > 0u) {
+        let old = atomicAdd(&stats.rays_lo, n);
+        if (old > 0xffffffffu - n) {
+            atomicAdd(&stats.rays_hi, 1u);
+        }
+    }
+}
 
 fn read_material(mat_id: u32) -> MatInfo {
     let base = mat_id * 2u;
@@ -1997,10 +2008,7 @@ fn main(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_index) local_idx: u32,
 ) {
-    if (local_idx == 0u) {
-        atomicStore(&wg_rays, 0u);
-    }
-    workgroupBarrier();
+    ray_count_begin(local_idx);
 
     var local_rays: u32 = 0u;
     let px = gid.x;
@@ -2035,7 +2043,14 @@ fn main(
                 + params.cam_vertical.xyz * v
                 - ray_origin;
 
-            let tr = trace_path(ray_origin, ray_dir, &rng, &local_rays);
+            // TRACE_IN_KERNEL=false is a diagnostics variant that keeps everything except
+            // the path tracing itself (bindings, accumulation, ray counting).
+            var tr = TraceResult(vec3<f32>(0.5), vec3<f32>(0.5), vec3<f32>(0.0, 1.0, 0.0), 1.0);
+            if (TRACE_IN_KERNEL) {
+                tr = trace_path(ray_origin, ray_dir, &rng, &local_rays);
+            } else {
+                local_rays = local_rays + 1u;
+            }
             let y = luma(tr.radiance);
             let old_mean = select(0.0, luma(color_sum) / f32(sample_idx), sample_idx > 0u);
             color_sum = color_sum + tr.radiance;
@@ -2051,16 +2066,5 @@ fn main(
         accum[acc_base + 2u] = vec4<f32>(normal_sum, 0.0);
     }
 
-    atomicAdd(&wg_rays, local_rays);
-    workgroupBarrier();
-
-    if (local_idx == 0u) {
-        let total_wg = atomicLoad(&wg_rays);
-        if (total_wg > 0u) {
-            let old = atomicAdd(&stats.rays_lo, total_wg);
-            if (old > 0xffffffffu - total_wg) {
-                atomicAdd(&stats.rays_hi, 1u);
-            }
-        }
-    }
+    ray_count_end(local_idx, local_rays);
 }

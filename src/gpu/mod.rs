@@ -18,6 +18,7 @@ use crate::vec3::Color;
 use crate::vec3::Vec3;
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 #[allow(unused_imports)]
 pub use denoise::{DenoiseTarget, GpuDenoiser};
@@ -564,6 +565,69 @@ pub struct GpuRenderer {
     adapter_name: String,
 }
 
+/// How the path-tracing kernel counts traced rays (for Mrays/s).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RayCountMode {
+    /// Sum per workgroup in shared memory, then one global atomic per workgroup.
+    /// Needs two `workgroupBarrier()`s placed after long divergent loops. That pattern hung
+    /// AMD RDNA4 under Chrome's D3D12 backend (DXGI_ERROR_DEVICE_HUNG) even at 1 spp/1 bounce.
+    WorkgroupReduce = 0,
+    /// One global atomic per invocation: no barriers, no workgroup memory (default).
+    PerThreadAtomic = 1,
+    /// No counting at all (diagnostics only; Mrays/s reads 0).
+    Off = 2,
+}
+
+static RAY_COUNT_MODE: AtomicU32 = AtomicU32::new(RayCountMode::PerThreadAtomic as u32);
+static TRACE_IN_KERNEL: AtomicBool = AtomicBool::new(true);
+
+/// Select the kernel variant used by renderers created *after* this call. Diagnostics use
+/// this to isolate driver/compiler problems; normal code never needs to call it.
+pub fn set_kernel_variant(mode: RayCountMode, trace_in_kernel: bool) {
+    RAY_COUNT_MODE.store(mode as u32, Ordering::Relaxed);
+    TRACE_IN_KERNEL.store(trace_in_kernel, Ordering::Relaxed);
+}
+
+/// WGSL for the injected ray-counting hooks. The workgroup variable only exists in the
+/// reduction variant: Chrome's WGSL compiler zero-initializes any workgroup variable an
+/// entry point references and inserts a barrier for it, so the other variants must not
+/// declare it at all to be truly barrier-free.
+fn ray_count_wgsl(mode: RayCountMode) -> &'static str {
+    match mode {
+        RayCountMode::WorkgroupReduce => {
+            "var<workgroup> wg_rays: atomic<u32>;
+             fn ray_count_begin(local_idx: u32) {
+                 if (local_idx == 0u) { atomicStore(&wg_rays, 0u); }
+                 workgroupBarrier();
+             }
+             fn ray_count_end(local_idx: u32, local_rays: u32) {
+                 atomicAdd(&wg_rays, local_rays);
+                 workgroupBarrier();
+                 if (local_idx == 0u) { add_rays_global(atomicLoad(&wg_rays)); }
+             }
+"
+        }
+        RayCountMode::PerThreadAtomic => {
+            "fn ray_count_begin(local_idx: u32) {}
+             fn ray_count_end(local_idx: u32, local_rays: u32) { add_rays_global(local_rays); }
+"
+        }
+        RayCountMode::Off => {
+            "fn ray_count_begin(local_idx: u32) {}
+             fn ray_count_end(local_idx: u32, local_rays: u32) {}
+"
+        }
+    }
+}
+
+fn current_ray_count_mode() -> RayCountMode {
+    match RAY_COUNT_MODE.load(Ordering::Relaxed) {
+        0 => RayCountMode::WorkgroupReduce,
+        2 => RayCountMode::Off,
+        _ => RayCountMode::PerThreadAtomic,
+    }
+}
+
 /// Upper bound on dispatches (= samples) encoded per `encode_samples` call.
 const MAX_DISPATCHES_PER_ENCODE: u32 = 64;
 /// Byte size of one `(sample_offset, batch_samples)` entry.
@@ -692,12 +756,14 @@ impl GpuRenderer {
         // the shader uses it as a loop watchdog and as an index bound.
         let node_count = flat.nodes.len().max(1) as u32;
         let wgsl_src = format!(
-            "const HAS_TRIS: bool = {};\nconst HAS_ALPHA: bool = {};\nconst STACK_SIZE: u32 = {}u;\nconst NODE_COUNT: u32 = {}u;\n{}",
+            "const HAS_TRIS: bool = {};\nconst HAS_ALPHA: bool = {};\nconst STACK_SIZE: u32 = {}u;\nconst NODE_COUNT: u32 = {}u;\nconst TRACE_IN_KERNEL: bool = {};\n{}\n{}",
             !scene.tri_geoms.is_empty(),
             has_alpha,
             stack_size,
             node_count,
-            include_str!("pathtracer.wgsl")
+            TRACE_IN_KERNEL.load(Ordering::Relaxed),
+            include_str!("pathtracer.wgsl"),
+            ray_count_wgsl(current_ray_count_mode())
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pathtracer-wgsl"),
@@ -1808,6 +1874,25 @@ mod tests {
         }
 
         (best_idx != EMPTY_CHILD).then_some((closest, best_idx))
+    }
+
+    /// Regression: the default path-tracing kernel must not contain any workgroup barrier
+    /// or workgroup memory. The barrier-based ray-count reduction hung AMD RDNA4 under
+    /// Chrome/D3D12 (DXGI_ERROR_DEVICE_HUNG) even at 1 spp with 1 bounce.
+    #[test]
+    fn default_pathtracer_kernel_is_barrier_free() {
+        let base = include_str!("pathtracer.wgsl");
+        for (name, src) in [
+            ("pathtracer.wgsl", base),
+            ("per-thread", ray_count_wgsl(RayCountMode::PerThreadAtomic)),
+            ("off", ray_count_wgsl(RayCountMode::Off)),
+        ] {
+            assert!(!src.contains("workgroupBarrier"), "{name} contains a barrier");
+            assert!(!src.contains("var<workgroup>"), "{name} uses workgroup memory");
+        }
+        assert_eq!(current_ray_count_mode(), RayCountMode::PerThreadAtomic);
+        // The diagnostics-only variant still has it, so it can confirm the root cause.
+        assert!(ray_count_wgsl(RayCountMode::WorkgroupReduce).contains("workgroupBarrier"));
     }
 
     #[test]
