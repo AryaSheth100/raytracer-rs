@@ -28,6 +28,7 @@ const els = {
   denoiseToggle: document.getElementById("denoise-toggle"),
   temporalToggle: document.getElementById("temporal-toggle"),
   temporalRow: document.getElementById("temporal-row"),
+  restirToggle: document.getElementById("restir-toggle"),
   exposureSlider: document.getElementById("exposure-slider"),
   exposureValue: document.getElementById("exposure-value"),
   scaleSlider: document.getElementById("scale-slider"),
@@ -146,7 +147,7 @@ function showGpuLostOverlay(message) {
   els.loadingText.replaceWith(box);
 }
 
-const BUILTIN_NO_BUNDLE = new Set(["demo", "cornell", "cornell-mesh", "materials", "bunny"]);
+const BUILTIN_NO_BUNDLE = new Set(["demo", "cornell", "cornell-mesh", "many-lights", "materials", "bunny"]);
 // A glTF model the user opened or dropped: { name, rtgl } (see packGltfFiles).
 let customModel = null;
 
@@ -524,6 +525,9 @@ function updateStatsUi(stats) {
     els.temporalToggle.checked = stats.temporal_enabled;
   }
   els.temporalRow?.classList.toggle("disabled", !stats.denoiser_enabled);
+  if (els.restirToggle && typeof stats.restir_enabled === "boolean") {
+    els.restirToggle.checked = stats.restir_enabled;
+  }
   if (els.integratorSelect.value !== stats.integrator) {
     els.integratorSelect.value = stats.integrator;
   }
@@ -904,6 +908,9 @@ async function main() {
         const st = cpuCoord.stats();
         updateStatsUi(st);
       }
+      if (backendMode === "cpu" && e.code === "KeyL") {
+        if (cpuCoord.consume_reset() && pendingWorkers === 0) main._cpuHooks.dispatchCpuPass();
+      }
     }
   });
 
@@ -1098,6 +1105,7 @@ async function main() {
     q.set("bounces", els.bouncesSlider.value);
     q.set("int", els.integratorSelect.value);
     q.set("dn", els.denoiseToggle.checked ? "1" : "0");
+    if (els.restirToggle?.checked) q.set("rs", "1");
     q.set("exp", parseFloat(els.exposureSlider.value).toFixed(1));
     if (renderTarget > 0) q.set("stop", String(renderTarget));
     q.set("cam", camState().map((v) => Number(v.toPrecision(7))).join(","));
@@ -1136,6 +1144,12 @@ async function main() {
     if (params0.get("dn") === "1" || params0.get("dn") === "0") {
       els.denoiseToggle.checked = params0.get("dn") === "1";
       els.denoiseToggle.dispatchEvent(new Event("change"));
+    }
+    if (params0.get("rs") === "1" || params0.get("rs") === "0") {
+      if (els.restirToggle) {
+        els.restirToggle.checked = params0.get("rs") === "1";
+        els.restirToggle.dispatchEvent(new Event("change"));
+      }
     }
     const exp = parseFloat(params0.get("exp"));
     if (Number.isFinite(exp)) {
@@ -1204,6 +1218,14 @@ async function main() {
 
   els.temporalToggle?.addEventListener("change", () => {
     activeController().set_temporal(els.temporalToggle.checked);
+  });
+
+  els.restirToggle?.addEventListener("change", () => {
+    activeController().set_restir(els.restirToggle.checked);
+    if (backendMode === "cpu") {
+      cpuCoord.consume_reset();
+      if (pendingWorkers === 0) main._cpuHooks.dispatchCpuPass();
+    }
   });
 
   els.integratorSelect.addEventListener("change", () => {

@@ -343,6 +343,7 @@ pub fn offset_ray_origin(p: Point, n_out: Vec3) -> Point {
     )
 }
 
+#[derive(Clone, Copy)]
 pub struct Hit {
     #[allow(dead_code)]
     pub t: f64,
@@ -434,8 +435,8 @@ pub struct Scene {
     pub env_intensity: f64,
     pub integrator: Integrator,
     pub lights: Vec<AreaLight>,
-    light_prob_by_sphere: Vec<f64>,
-    light_prob_by_tri: Vec<f64>,
+    pub(crate) light_prob_by_sphere: Vec<f64>,
+    pub(crate) light_prob_by_tri: Vec<f64>,
     accel: Accel,
     pub bvh_build_secs: f64,
 }
@@ -727,7 +728,7 @@ impl Scene {
         }
     }
 
-    fn sample_light(&self, rng: &mut Rng) -> AreaLight {
+    pub(crate) fn sample_light(&self, rng: &mut Rng) -> AreaLight {
         if self.lights.len() == 1 {
             return self.lights[0];
         }
@@ -745,14 +746,29 @@ impl Scene {
         ray_count: &mut u64,
     ) -> (Color, SampleAov) {
         if self.tri_geoms.is_empty() {
-            self.trace_inner::<false>(ray, depth, rng, ray_count)
+            self.trace_inner::<false, false>(ray, depth, rng, ray_count)
         } else {
-            self.trace_inner::<true>(ray, depth, rng, ray_count)
+            self.trace_inner::<true, false>(ray, depth, rng, ray_count)
+        }
+    }
+
+    /// Trace path skipping primary-hit area-light NEE (already shaded by ReSTIR DI).
+    pub(crate) fn trace_counted_with_aov_restir_indirect(
+        &self,
+        ray: &Ray,
+        depth: u32,
+        rng: &mut Rng,
+        ray_count: &mut u64,
+    ) -> (Color, SampleAov) {
+        if self.tri_geoms.is_empty() {
+            self.trace_inner::<false, true>(ray, depth, rng, ray_count)
+        } else {
+            self.trace_inner::<true, true>(ray, depth, rng, ray_count)
         }
     }
 
     #[inline(always)]
-    fn trace_inner<const HAS_TRIS: bool>(
+    fn trace_inner<const HAS_TRIS: bool, const RESTIR_SKIP_PRIMARY_NEE: bool>(
         &self,
         ray: &Ray,
         depth: u32,
@@ -770,6 +786,7 @@ impl Scene {
         let mut prev_bsdf_pdf = 0.0f64;
         let mut prev_specular = true;
         let mut prev_hit_point = cur_ray.origin;
+        let mut restir_handled_primary = false;
 
         let mut aov = SampleAov::default();
         let mut aov_recorded = false;
@@ -825,6 +842,8 @@ impl Scene {
                                 let p_sel = self.light_prob_by_sphere[si];
                                 if p_sel <= 0.0 {
                                     1.0
+                                } else if restir_handled_primary && bounce == 1 {
+                                    0.0
                                 } else {
                                     let sp = &self.spheres[si];
                                     let p_cone = sphere_cone_pdf_on_hit(
@@ -839,6 +858,8 @@ impl Scene {
                                 let p_sel = self.light_prob_by_tri[ti];
                                 if p_sel <= 0.0 {
                                     1.0
+                                } else if restir_handled_primary && bounce == 1 {
+                                    0.0
                                 } else {
                                     let (area, ng_light) = self.tri_geoms[ti].area_and_normal();
                                     let p_area = tri_light_pdf_on_hit(
@@ -875,8 +896,13 @@ impl Scene {
             }
 
             // Next-event estimation for non-delta BSDFs
+            let skip_light_nee =
+                RESTIR_SKIP_PRIMARY_NEE && bounce == 0 && restir_handles_material(hit.material);
+            if skip_light_nee {
+                restir_handled_primary = true;
+            }
             if self.integrator != Integrator::Naive && !is_delta {
-                if !self.lights.is_empty() {
+                if !self.lights.is_empty() && !skip_light_nee {
                     let light = self.sample_light(rng);
                     let sampled = if !HAS_TRIS || (light.prim_ref & PRIM_TRI_BIT) == 0 {
                         let sp = &self.spheres[light.prim_ref as usize];
@@ -1758,6 +1784,72 @@ fn push_quad(
     attribs.push(TriAttrib::flat(mat));
 }
 
+fn push_box(
+    geoms: &mut Vec<TriGeom>,
+    attribs: &mut Vec<TriAttrib>,
+    lo: Point,
+    hi: Point,
+    mat: Material,
+) {
+    // -Y, +Y
+    push_quad(
+        geoms,
+        attribs,
+        Point::new(lo.x, lo.y, lo.z),
+        Point::new(hi.x, lo.y, lo.z),
+        Point::new(hi.x, lo.y, hi.z),
+        Point::new(lo.x, lo.y, hi.z),
+        mat,
+    );
+    push_quad(
+        geoms,
+        attribs,
+        Point::new(lo.x, hi.y, hi.z),
+        Point::new(hi.x, hi.y, hi.z),
+        Point::new(hi.x, hi.y, lo.z),
+        Point::new(lo.x, hi.y, lo.z),
+        mat,
+    );
+    // -Z, +Z
+    push_quad(
+        geoms,
+        attribs,
+        Point::new(hi.x, lo.y, lo.z),
+        Point::new(lo.x, lo.y, lo.z),
+        Point::new(lo.x, hi.y, lo.z),
+        Point::new(hi.x, hi.y, lo.z),
+        mat,
+    );
+    push_quad(
+        geoms,
+        attribs,
+        Point::new(lo.x, lo.y, hi.z),
+        Point::new(hi.x, lo.y, hi.z),
+        Point::new(hi.x, hi.y, hi.z),
+        Point::new(lo.x, hi.y, hi.z),
+        mat,
+    );
+    // -X, +X
+    push_quad(
+        geoms,
+        attribs,
+        Point::new(lo.x, lo.y, lo.z),
+        Point::new(lo.x, lo.y, hi.z),
+        Point::new(lo.x, hi.y, hi.z),
+        Point::new(lo.x, hi.y, lo.z),
+        mat,
+    );
+    push_quad(
+        geoms,
+        attribs,
+        Point::new(hi.x, lo.y, hi.z),
+        Point::new(hi.x, lo.y, lo.z),
+        Point::new(hi.x, hi.y, lo.z),
+        Point::new(hi.x, hi.y, hi.z),
+        mat,
+    );
+}
+
 /// Classic Cornell box built from triangles using the published Cornell Program of
 /// Computer Graphics dataset (555×548.8×559.2 mm room, two boxes, ceiling quad area light).
 pub fn cornell_mesh_scene(accel: AccelMode) -> Scene {
@@ -2042,6 +2134,326 @@ pub fn materials_camera(aspect: f64) -> Camera {
         Vec3::new(0.0, 2.8, 8.4),
         Vec3::new(0.0, 0.65, 0.0),
         34.0,
+        aspect,
+        0.0,
+    )
+}
+
+pub(crate) fn restir_handles_material(mat: Material) -> bool {
+    match mat {
+        Material::Lambertian { .. } => true,
+        Material::Metal { roughness, .. } => roughness >= 0.35,
+        Material::Dielectric { .. } | Material::Emissive { .. } => false,
+    }
+}
+
+/// Built-in ReSTIR DI showcase scene: an architectural night courtyard / colonnade
+/// lit by several hundred small emissive spheres and quad panels of varied colors.
+pub fn many_lights_scene(accel: AccelMode) -> Scene {
+    let mut rng = Rng::new(4040);
+    let mut spheres = Vec::new();
+    let mut geoms = Vec::new();
+    let mut attribs = Vec::new();
+
+    let floor_mat = Material::Lambertian {
+        albedo: Color::new(0.36, 0.37, 0.41),
+    };
+    let wall_mat = Material::Lambertian {
+        albedo: Color::new(0.28, 0.29, 0.33),
+    };
+    let pillar_mat = Material::Lambertian {
+        albedo: Color::new(0.46, 0.45, 0.44),
+    };
+    let metal_mat = Material::Metal {
+        albedo: Color::new(0.75, 0.72, 0.68),
+        roughness: 0.38,
+    };
+
+    // Floor (y = 0)
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(-16.0, 0.0, 18.0),
+        Point::new(16.0, 0.0, 18.0),
+        Point::new(16.0, 0.0, -18.0),
+        Point::new(-16.0, 0.0, -18.0),
+        floor_mat,
+    );
+
+    // Back wall (z = -18), left wall (x = -15), right wall (x = 15)
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(-15.0, 0.0, -18.0),
+        Point::new(15.0, 0.0, -18.0),
+        Point::new(15.0, 9.5, -18.0),
+        Point::new(-15.0, 9.5, -18.0),
+        wall_mat,
+    );
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(-15.0, 0.0, 18.0),
+        Point::new(-15.0, 0.0, -18.0),
+        Point::new(-15.0, 9.5, -18.0),
+        Point::new(-15.0, 9.5, 18.0),
+        wall_mat,
+    );
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(15.0, 0.0, -18.0),
+        Point::new(15.0, 0.0, 18.0),
+        Point::new(15.0, 9.5, 18.0),
+        Point::new(15.0, 9.5, -18.0),
+        wall_mat,
+    );
+
+    // Colonnade pillars along x = -7.5 and x = 7.5
+    let pillar_zs = [-14.0, -8.0, -2.0, 4.0, 10.0];
+    for &pz in &pillar_zs {
+        for &px in &[-7.5, 7.5] {
+            push_box(
+                &mut geoms,
+                &mut attribs,
+                Point::new(px - 0.55, 0.0, pz - 0.55),
+                Point::new(px + 0.55, 7.5, pz + 0.55),
+                pillar_mat,
+            );
+        }
+    }
+
+    // Crossbeams spanning between left and right colonnade pillars
+    for &pz in &pillar_zs {
+        push_box(
+            &mut geoms,
+            &mut attribs,
+            Point::new(-8.05, 7.5, pz - 0.45),
+            Point::new(8.05, 8.2, pz + 0.45),
+            pillar_mat,
+        );
+    }
+
+    // Central plinths and hero objects (matte, metal, glass)
+    let plinth_zs = [-10.0, -4.0, 2.0, 8.0];
+    for (idx, &pz) in plinth_zs.iter().enumerate() {
+        push_box(
+            &mut geoms,
+            &mut attribs,
+            Point::new(-1.1, 0.0, pz - 1.1),
+            Point::new(1.1, 0.85, pz + 1.1),
+            if idx % 2 == 0 { pillar_mat } else { metal_mat },
+        );
+        let obj_mat = match idx % 3 {
+            0 => Material::Metal {
+                albedo: Color::new(0.92, 0.74, 0.46),
+                roughness: 0.16,
+            },
+            1 => Material::Dielectric {
+                ior: 1.5,
+                roughness: 0.02,
+            },
+            _ => Material::Lambertian {
+                albedo: Color::new(0.75, 0.73, 0.70),
+            },
+        };
+        spheres.push(Sphere {
+            center: Point::new(0.0, 1.55, pz),
+            radius: 0.7,
+            material: obj_mat,
+        });
+    }
+
+    // Covered side arcade roofs (y = 4.8..5.15) + bay partition baffles so side lights are locally occluded
+    for &sign in &[-1.0, 1.0] {
+        let (x0, x1) = if sign < 0.0 {
+            (-14.95, -7.85)
+        } else {
+            (7.85, 14.95)
+        };
+        push_box(
+            &mut geoms,
+            &mut attribs,
+            Point::new(x0, 4.8, -17.5),
+            Point::new(x1, 5.15, 15.5),
+            wall_mat,
+        );
+    }
+    for &pz in &[-12.5, -6.5, -0.5, 5.5, 11.5] {
+        push_box(
+            &mut geoms,
+            &mut attribs,
+            Point::new(-14.95, 0.0, pz - 0.22),
+            Point::new(-8.1, 4.8, pz + 0.22),
+            pillar_mat,
+        );
+        push_box(
+            &mut geoms,
+            &mut attribs,
+            Point::new(8.1, 0.0, pz - 0.22),
+            Point::new(14.95, 4.8, pz + 0.22),
+            metal_mat,
+        );
+    }
+
+    let palette = [
+        Color::new(24.0, 14.0, 4.5),  // warm amber
+        Color::new(4.0, 18.0, 24.0),  // cyan
+        Color::new(24.0, 5.0, 13.0),  // magenta
+        Color::new(6.0, 22.0, 10.0),  // emerald
+        Color::new(26.0, 9.0, 5.5),   // coral
+        Color::new(14.0, 10.0, 26.0), // violet
+        Color::new(22.0, 20.0, 16.0), // warm white
+        Color::new(25.0, 19.0, 4.0),  // gold
+    ];
+
+    // 1) Emissive quads kept >= 0.35m from adjacent diffuse surfaces to avoid 1/d^2 singularities:
+    // Back wall marquee grid: 10 cols x 4 rows = 40 quads (80 tris)
+    for row in 0..4 {
+        for col in 0..10 {
+            let cx = -12.8 + col as f64 * 2.84;
+            let cy = 1.2 + row as f64 * 1.9;
+            let hw = 0.28 + 0.14 * rng.next_f64();
+            let hh = 0.20 + 0.12 * rng.next_f64();
+            let c = palette[(row * 10 + col) % palette.len()] * (0.7 + 0.6 * rng.next_f64());
+            push_quad(
+                &mut geoms,
+                &mut attribs,
+                Point::new(cx - hw, cy - hh, -17.35),
+                Point::new(cx + hw, cy - hh, -17.35),
+                Point::new(cx + hw, cy + hh, -17.35),
+                Point::new(cx - hw, cy + hh, -17.35),
+                Material::Emissive { color: c },
+            );
+        }
+    }
+
+    // Left and right alcove signage panels (5 bays x 3 cols x 3 tiers x 2 sides = 90 quads = 180 tris)
+    for side in 0..2 {
+        let wx = if side == 0 { -14.35 } else { 14.35 };
+        for bay in 0..5 {
+            let bay_z0 = -15.5 + bay as f64 * 6.0;
+            for sub in 0..3 {
+                let cz = bay_z0 + (sub as f64 - 1.0) * 1.5;
+                for tier in 0..3 {
+                    let cy = match tier {
+                        0 => 1.35,
+                        1 => 3.25,
+                        _ => 6.35,
+                    };
+                    let hz = 0.24 + 0.10 * rng.next_f64();
+                    let hh = 0.16 + 0.10 * rng.next_f64();
+                    let c = palette[(side * 5 + bay * 7 + sub + tier * 3) % palette.len()]
+                        * (0.8 + 0.7 * rng.next_f64());
+                    if side == 0 {
+                        push_quad(
+                            &mut geoms,
+                            &mut attribs,
+                            Point::new(wx, cy - hh, cz + hz),
+                            Point::new(wx, cy - hh, cz - hz),
+                            Point::new(wx, cy + hh, cz - hz),
+                            Point::new(wx, cy + hh, cz + hz),
+                            Material::Emissive { color: c },
+                        );
+                    } else {
+                        push_quad(
+                            &mut geoms,
+                            &mut attribs,
+                            Point::new(wx, cy - hh, cz - hz),
+                            Point::new(wx, cy - hh, cz + hz),
+                            Point::new(wx, cy + hh, cz + hz),
+                            Point::new(wx, cy + hh, cz - hz),
+                            Material::Emissive { color: c },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Raised walkway lantern signs (24 quads = 48 tris) above low matte bollards
+    for i in 0..12 {
+        let cz = -15.5 + i as f64 * 2.8;
+        for &cx in &[-4.4, 4.4] {
+            push_box(
+                &mut geoms,
+                &mut attribs,
+                Point::new(cx - 0.16, 0.0, cz - 0.16),
+                Point::new(cx + 0.16, 0.42, cz + 0.16),
+                pillar_mat,
+            );
+            let c = palette[(i + if cx > 0.0 { 3 } else { 0 }) % palette.len()] * 0.9;
+            push_quad(
+                &mut geoms,
+                &mut attribs,
+                Point::new(cx - 0.18, 0.72, cz),
+                Point::new(cx + 0.18, 0.72, cz),
+                Point::new(cx + 0.18, 1.06, cz),
+                Point::new(cx - 0.18, 1.06, cz),
+                Material::Emissive { color: c },
+            );
+        }
+    }
+
+    // 2) Emissive spheres (~240 small spheres):
+    // Catenary string lights across the courtyard
+    for (row_idx, &pz) in [-14.0, -11.0, -8.0, -5.0, -2.0, 1.0, 4.0, 7.0, 10.0]
+        .iter()
+        .enumerate()
+    {
+        for k in 0..12 {
+            let frac = (k as f64 + 0.5) / 12.0;
+            let x = -6.6 + frac * 13.2;
+            let sag = 1.4 * 4.0 * frac * (1.0 - frac);
+            let y = 5.4 - sag + 0.15 * (rng.next_f64() - 0.5);
+            let z = pz + 0.25 * (rng.next_f64() - 0.5);
+            let c = palette[(row_idx * 3 + k) % palette.len()] * (0.85 + 0.5 * rng.next_f64());
+            spheres.push(Sphere {
+                center: Point::new(x, y, z),
+                radius: 0.11,
+                material: Material::Emissive { color: c },
+            });
+        }
+    }
+
+    // Low bollard & floating lantern orbs distributed around the courtyard and aisles
+    for k in 0..132 {
+        let lane = k % 4;
+        let x = match lane {
+            0 => -13.2 + 3.2 * rng.next_f64(),
+            1 => -5.8 + 3.2 * rng.next_f64(),
+            2 => 2.6 + 3.2 * rng.next_f64(),
+            _ => 10.0 + 3.2 * rng.next_f64(),
+        };
+        let mut z = -16.5 + 31.0 * rng.next_f64();
+        let mut y_final = 0.75 + 2.8 * rng.next_f64();
+        if lane == 0 || lane == 3 {
+            for &pz in &[-12.5, -6.5, -0.5, 5.5, 11.5] {
+                if (z - pz).abs() < 0.75 {
+                    z = pz + if z >= pz { 0.85 } else { -0.85 };
+                }
+            }
+            if y_final > 4.2 {
+                y_final = 4.2;
+            }
+        }
+        let r = 0.085 + 0.04 * rng.next_f64();
+        let c = palette[k % palette.len()] * (0.8 + 0.6 * rng.next_f64());
+        spheres.push(Sphere {
+            center: Point::new(x, y_final, z),
+            radius: r,
+            material: Material::Emissive { color: c },
+        });
+    }
+
+    Scene::with_prims(spheres, geoms, attribs, Vec::new(), Vec::new(), false, accel)
+}
+
+pub fn many_lights_camera(aspect: f64) -> Camera {
+    Camera::new(
+        Vec3::new(0.0, 4.1, 16.2),
+        Vec3::new(0.0, 1.9, -3.0),
+        46.0,
         aspect,
         0.0,
     )

@@ -10,6 +10,13 @@ const PRIM_TRI_BIT: u32 = 0x80000000u;
 const PRIM_ALPHA_BIT: u32 = 0x40000000u;
 const PRIM_INDEX_MASK: u32 = 0x3fffffffu;
 const EMPTY_NODE: u32 = 0xffffffffu;
+
+// EMPTY_NODE's bit pattern is a NaN when viewed as f32, and WGSL forbids constant expressions
+// that evaluate to NaN (Chrome's Tint rejects them; naga accepts). Bitcast at runtime instead.
+fn pt_empty_ref_f32() -> f32 {
+    var bits = EMPTY_NODE;
+    return bitcast<f32>(bits);
+}
 const NO_TEX: u32 = 0xffffffffu;
 
 const MAT_LAMBERTIAN: u32 = 0u;
@@ -54,6 +61,12 @@ struct Uniforms {
     // First image row of this dispatch: large frames are split into horizontal bands so
     // no single dispatch gets long enough to trip an OS GPU watchdog (Windows TDR).
     row_offset: u32,
+    // Bit 0: ReSTIR DI active (skip primary area-light NEE & defer Welford luma_m2 update).
+    restir_flags: u32,
+    // Number of shadow rays in `accum` for the `restir_shadow_vis` pass.
+    restir_ray_count: u32,
+    _restir_pad0: u32,
+    _restir_pad1: u32,
 };
 
 struct Sphere {
@@ -1113,11 +1126,110 @@ struct TraceResult {
     mesh_id: f32,
 };
 
+struct HitSurface {
+    point: vec3<f32>,
+    normal: vec3<f32>,
+    ng: vec3<f32>,
+    front_face: bool,
+    sp: SurfaceMat,
+    p_sel: f32,
+    hit_mesh_id: f32,
+    is_tri: bool,
+};
+
+fn decode_hit_surface(hit: Hit, cur_origin: vec3<f32>, cur_dir: vec3<f32>) -> HitSurface {
+    let is_tri = HAS_TRIS && ((hit.prim_ref & PRIM_TRI_BIT) != 0u);
+    var point: vec3<f32>;
+    var normal: vec3<f32>;
+    var ng: vec3<f32>;
+    var front_face: bool;
+    var sp: SurfaceMat;
+    var p_sel: f32 = 0.0;
+    var hit_mesh_id: f32 = 0.0;
+
+    if (!is_tri) {
+        let gsp = spheres[hit.prim_ref];
+        point = cur_origin + cur_dir * hit.t;
+        let outward = (point - gsp.center_radius.xyz) / gsp.center_radius.w;
+        front_face = dot(cur_dir, outward) < 0.0;
+        normal = select(-outward, outward, front_face);
+        ng = normal;
+        sp = SurfaceMat(gsp.albedo_param, gsp.mat_type, gsp.param2);
+        p_sel = gsp.param2;
+        hit_mesh_id = f32(hit.prim_ref + 1u);
+    } else {
+        let ti = hit.prim_ref & (~PRIM_TRI_BIT);
+        let tg = tri_geom[ti];
+        let ta = tri_attrib[ti];
+        let b0 = hit.b0;
+        let b1 = hit.b1;
+        let b2 = 1.0 - b0 - b1;
+        let p0 = tri_p0(tg);
+        let p1 = tri_p1(tg);
+        let p2 = tri_p2(tg);
+        point = p0 * b0 + p1 * b1 + p2 * b2;
+        let ng_raw = cross(p1 - p0, p2 - p0);
+        let ng_len2 = dot(ng_raw, ng_raw);
+        let ng_unit = select(vec3<f32>(0.0, 1.0, 0.0), ng_raw / sqrt(ng_len2), ng_len2 > 1e-24);
+        front_face = dot(cur_dir, ng_unit) < 0.0;
+        ng = select(-ng_unit, ng_unit, front_face);
+
+        let n_interp = ta.n0_u0.xyz * b0 + ta.n1_v0.xyz * b1 + ta.n2_u1.xyz * b2;
+        let n_len2 = dot(n_interp, n_interp);
+        var ns = select(ng, n_interp / sqrt(n_len2), n_len2 > 1e-20);
+        if (dot(ns, ng) < 0.0) {
+            ns = -ns;
+        }
+        let wo_dir = -cur_dir;
+        let dot_wo_ns = dot(wo_dir, ns);
+        if (dot_wo_ns < 1e-4) {
+            let dot_wo_ng = dot(wo_dir, ng);
+            if (dot_wo_ng > 1e-4) {
+                let alpha = clamp((1e-4 - dot_wo_ns) / (dot_wo_ng - dot_wo_ns), 0.0, 1.0);
+                let blended = mix(ns, ng, alpha);
+                let bl2 = dot(blended, blended);
+                ns = select(ng, blended / sqrt(bl2), bl2 > 1e-20);
+            } else {
+                ns = ng;
+            }
+        }
+        normal = ns;
+
+        let mat_id = bitcast<u32>(ta.uv12_mat.w);
+        let minfo = read_material(mat_id);
+        var alb_param = minfo.albedo_param;
+        if (minfo.tex_id != NO_TEX) {
+            let uv0 = vec2<f32>(ta.n0_u0.w, ta.n1_v0.w);
+            let uv1 = vec2<f32>(ta.n2_u1.w, ta.uv12_mat.x);
+            let uv2 = vec2<f32>(ta.uv12_mat.y, ta.uv12_mat.z);
+            let uv = uv0 * b0 + uv1 * b1 + uv2 * b2;
+            let tc = sample_tex_atlas(minfo.tex_id, uv).xyz;
+            alb_param = vec4<f32>(alb_param.xyz * tc, alb_param.w);
+        }
+        sp = SurfaceMat(alb_param, minfo.mat_type, minfo.param2);
+        p_sel = minfo.param2;
+        hit_mesh_id = -f32(mat_id + 1u);
+    }
+
+    return HitSurface(point, normal, ng, front_face, sp, p_sel, hit_mesh_id, is_tri);
+}
+
+fn restir_handles_surface(sp: SurfaceMat) -> bool {
+    if (sp.mat_type == MAT_LAMBERTIAN) {
+        return true;
+    }
+    if (sp.mat_type == MAT_METAL) {
+        return sp.albedo_param.w >= 0.35;
+    }
+    return false;
+}
+
 fn trace_path(
     init_origin: vec3<f32>,
     init_dir: vec3<f32>,
     rng: ptr<function, u32>,
     ray_count: ptr<function, u32>,
+    restir_active: bool,
 ) -> TraceResult {
     var cur_origin = init_origin;
     var cur_dir = normalize(init_dir);
@@ -1128,6 +1240,7 @@ fn trace_path(
     var prev_bsdf_pdf: f32 = 0.0;
     var prev_specular: bool = true;
     var prev_hit_point = init_origin;
+    var restir_handled_primary: bool = false;
 
     var aov_albedo = vec3<f32>(0.0);
     var aov_normal = vec3<f32>(0.0);
@@ -1143,7 +1256,9 @@ fn trace_path(
     }
 
     for (var bounce: u32 = 0u; bounce < params.max_depth; bounce = bounce + 1u) {
-        *ray_count = *ray_count + 1u;
+        if (!(restir_active && bounce == 0u)) {
+            *ray_count = *ray_count + 1u;
+        }
         let hit = hit_scene(cur_origin, cur_dir, cur_t_min, 1e20, ignore_idx);
         if (DEBUG_STAGE == 2u || DEBUG_STAGE == 3u) {
             let shade = select(vec3<f32>(0.1), vec3<f32>(1.0 / (1.0 + 0.1 * hit.t)), hit.prim_ref != EMPTY_NODE);
@@ -1171,79 +1286,15 @@ fn trace_path(
         }
 
         aov_dist = aov_dist + hit.t;
-        let is_tri = HAS_TRIS && ((hit.prim_ref & PRIM_TRI_BIT) != 0u);
-
-        var point: vec3<f32>;
-        var normal: vec3<f32>;
-        var ng: vec3<f32>;
-        var front_face: bool;
-        var sp: SurfaceMat;
-        var p_sel: f32 = 0.0;
-        var hit_mesh_id: f32 = 0.0;
-
-        if (!is_tri) {
-            let gsp = spheres[hit.prim_ref];
-            point = cur_origin + cur_dir * hit.t;
-            let outward = (point - gsp.center_radius.xyz) / gsp.center_radius.w;
-            front_face = dot(cur_dir, outward) < 0.0;
-            normal = select(-outward, outward, front_face);
-            ng = normal;
-            sp = SurfaceMat(gsp.albedo_param, gsp.mat_type, gsp.param2);
-            p_sel = gsp.param2;
-            hit_mesh_id = f32(hit.prim_ref + 1u);
-        } else {
-            let ti = hit.prim_ref & (~PRIM_TRI_BIT);
-            let tg = tri_geom[ti];
-            let ta = tri_attrib[ti];
-            let b0 = hit.b0;
-            let b1 = hit.b1;
-            let b2 = 1.0 - b0 - b1;
-            let p0 = tri_p0(tg);
-            let p1 = tri_p1(tg);
-            let p2 = tri_p2(tg);
-            point = p0 * b0 + p1 * b1 + p2 * b2;
-            let ng_raw = cross(p1 - p0, p2 - p0);
-            let ng_len2 = dot(ng_raw, ng_raw);
-            let ng_unit = select(vec3<f32>(0.0, 1.0, 0.0), ng_raw / sqrt(ng_len2), ng_len2 > 1e-24);
-            front_face = dot(cur_dir, ng_unit) < 0.0;
-            ng = select(-ng_unit, ng_unit, front_face);
-
-            let n_interp = ta.n0_u0.xyz * b0 + ta.n1_v0.xyz * b1 + ta.n2_u1.xyz * b2;
-            let n_len2 = dot(n_interp, n_interp);
-            var ns = select(ng, n_interp / sqrt(n_len2), n_len2 > 1e-20);
-            if (dot(ns, ng) < 0.0) {
-                ns = -ns;
-            }
-            let wo_dir = -cur_dir;
-            let dot_wo_ns = dot(wo_dir, ns);
-            if (dot_wo_ns < 1e-4) {
-                let dot_wo_ng = dot(wo_dir, ng);
-                if (dot_wo_ng > 1e-4) {
-                    let alpha = clamp((1e-4 - dot_wo_ns) / (dot_wo_ng - dot_wo_ns), 0.0, 1.0);
-                    let blended = mix(ns, ng, alpha);
-                    let bl2 = dot(blended, blended);
-                    ns = select(ng, blended / sqrt(bl2), bl2 > 1e-20);
-                } else {
-                    ns = ng;
-                }
-            }
-            normal = ns;
-
-            let mat_id = bitcast<u32>(ta.uv12_mat.w);
-            let minfo = read_material(mat_id);
-            var alb_param = minfo.albedo_param;
-            if (minfo.tex_id != NO_TEX) {
-                let uv0 = vec2<f32>(ta.n0_u0.w, ta.n1_v0.w);
-                let uv1 = vec2<f32>(ta.n2_u1.w, ta.uv12_mat.x);
-                let uv2 = vec2<f32>(ta.uv12_mat.y, ta.uv12_mat.z);
-                let uv = uv0 * b0 + uv1 * b1 + uv2 * b2;
-                let tc = sample_tex_atlas(minfo.tex_id, uv).xyz;
-                alb_param = vec4<f32>(alb_param.xyz * tc, alb_param.w);
-            }
-            sp = SurfaceMat(alb_param, minfo.mat_type, minfo.param2);
-            p_sel = minfo.param2;
-            hit_mesh_id = -f32(mat_id + 1u);
-        }
+        let hs = decode_hit_surface(hit, cur_origin, cur_dir);
+        let is_tri = hs.is_tri;
+        let point = hs.point;
+        let normal = hs.normal;
+        let ng = hs.ng;
+        let front_face = hs.front_face;
+        let sp = hs.sp;
+        let p_sel = hs.p_sel;
+        let hit_mesh_id = hs.hit_mesh_id;
 
         if (sp.mat_type == MAT_EMISSIVE) {
             if (!aov_recorded) {
@@ -1256,6 +1307,8 @@ fn trace_path(
             var w = 1.0;
             if (bounce > 0u && !prev_specular) {
                 if (params.integrator == INT_NEE) {
+                    w = 0.0;
+                } else if (restir_handled_primary && bounce == 1u && p_sel > 0.0) {
                     w = 0.0;
                 } else if (params.integrator == INT_MIS && p_sel > 0.0) {
                     if (!is_tri) {
@@ -1289,8 +1342,12 @@ fn trace_path(
         }
 
         // Next-event estimation for non-delta BSDFs
+        let skip_light_nee = restir_active && bounce == 0u && restir_handles_surface(sp);
+        if (skip_light_nee) {
+            restir_handled_primary = true;
+        }
         if (params.integrator != INT_NAIVE && !is_delta) {
-            if (params.light_count > 0u) {
+            if (params.light_count > 0u && !skip_light_nee) {
                 let light = sample_light(rng);
                 var sampled = vec4<f32>(0.0);
                 var le = vec3<f32>(0.0);
@@ -1445,6 +1502,10 @@ fn main(
     let px = gid.x;
     let py = gid.y + params.row_offset;
 
+    let restir_active = (params.restir_flags & 1u) != 0u
+        && params.integrator != INT_NAIVE
+        && params.light_count > 0u;
+
     if (px < params.width && py < params.height) {
         let pixel_idx = py * params.width + px;
         let acc_base = pixel_idx * 3u;
@@ -1479,15 +1540,19 @@ fn main(
             // the path tracing itself (bindings, accumulation, ray counting).
             var tr = TraceResult(vec3<f32>(0.5), vec3<f32>(0.5), vec3<f32>(0.0, 1.0, 0.0), 1.0, 0.0);
             if (TRACE_IN_KERNEL) {
-                tr = trace_path(ray_origin, ray_dir, &rng, &local_rays);
+                tr = trace_path(ray_origin, ray_dir, &rng, &local_rays, restir_active);
             } else {
                 local_rays = local_rays + 1u;
             }
-            let y = luma(tr.radiance);
-            let old_mean = select(0.0, luma(color_sum) / f32(sample_idx), sample_idx > 0u);
-            color_sum = color_sum + tr.radiance;
-            let new_mean = luma(color_sum) / f32(sample_idx + 1u);
-            luma_m2 = luma_m2 + (y - old_mean) * (y - new_mean);
+            if (!restir_active) {
+                let y = luma(tr.radiance);
+                let old_mean = select(0.0, luma(color_sum) / f32(sample_idx), sample_idx > 0u);
+                color_sum = color_sum + tr.radiance;
+                let new_mean = luma(color_sum) / f32(sample_idx + 1u);
+                luma_m2 = luma_m2 + (y - old_mean) * (y - new_mean);
+            } else {
+                color_sum = color_sum + tr.radiance;
+            }
             albedo_sum = albedo_sum + tr.albedo;
             depth_sum = depth_sum + tr.depth;
             normal_sum = normal_sum + tr.normal;
@@ -1497,6 +1562,105 @@ fn main(
         accum[acc_base] = vec4<f32>(color_sum, luma_m2);
         accum[acc_base + 1u] = vec4<f32>(albedo_sum, depth_sum);
         accum[acc_base + 2u] = vec4<f32>(normal_sum, last_mesh_id);
+    }
+
+    ray_count_end(local_idx, local_rays);
+}
+
+// ReSTIR DI primary-hit G-buffer pass (writes 3 vec4<f32> per pixel into `accum` slot 7).
+@compute @workgroup_size(8, 4, 1)
+fn restir_primary(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) local_idx: u32,
+) {
+    ray_count_begin(local_idx);
+
+    var local_rays: u32 = 0u;
+    let px = gid.x;
+    let py = gid.y + params.row_offset;
+
+    if (px < params.width && py < params.height) {
+        let pixel_idx = py * params.width + px;
+        let base = pixel_idx * 3u;
+        let denom_w = f32(params.width);
+        let denom_h = f32(params.height);
+        var rng = pcg_hash(pixel_idx ^ pcg_hash(params.sample_offset + 1u));
+        let _warm = pcg_next(&rng);
+
+        let u = (f32(px) + rand_f32(&rng)) / denom_w;
+        let v = (f32(params.height - 1u - py) + rand_f32(&rng)) / denom_h;
+        let rd = rand_unit_disk(&rng) * params.cam_origin_lens.w;
+        let offset = params.cam_u.xyz * rd.x + params.cam_v.xyz * rd.y;
+        let ray_origin = params.cam_origin_lens.xyz + offset;
+        let ray_dir = normalize(
+            params.cam_lower_left.xyz
+                + params.cam_horizontal.xyz * u
+                + params.cam_vertical.xyz * v
+                - ray_origin
+        );
+        let t_min = select(0.001, 1e-4, HAS_TRIS);
+        local_rays = 1u;
+        let hit = hit_scene(ray_origin, ray_dir, t_min, 1e20, EMPTY_NODE);
+        if (hit.prim_ref != EMPTY_NODE) {
+            let hs = decode_hit_surface(hit, ray_origin, ray_dir);
+            let is_delta = bsdf_is_delta(hs.sp);
+            if (hs.sp.mat_type != MAT_EMISSIVE && !is_delta && restir_handles_surface(hs.sp)) {
+                accum[base] = vec4<f32>(hs.point, bitcast<f32>(hit.prim_ref));
+                accum[base + 1u] = vec4<f32>(hs.normal, hit.t);
+                let ff_bit = select(0u, 4u, hs.front_face);
+                if (hs.sp.mat_type == MAT_LAMBERTIAN) {
+                    accum[base + 2u] = vec4<f32>(hs.sp.albedo_param.xyz, bitcast<f32>(ff_bit));
+                } else if (hs.sp.mat_type == MAT_METAL) {
+                    let r_bits = (bitcast<u32>(hs.sp.albedo_param.w) & 0xfffffff8u) | 1u | ff_bit;
+                    accum[base + 2u] = vec4<f32>(hs.sp.albedo_param.xyz, bitcast<f32>(r_bits));
+                } else {
+                    let flags = 2u | ff_bit;
+                    accum[base + 2u] = vec4<f32>(hs.sp.albedo_param.w, hs.sp.param2, 0.0, bitcast<f32>(flags));
+                }
+            } else {
+                accum[base] = vec4<f32>(0.0, 0.0, 0.0, pt_empty_ref_f32());
+                accum[base + 1u] = vec4<f32>(0.0);
+                accum[base + 2u] = vec4<f32>(0.0);
+            }
+        } else {
+            accum[base] = vec4<f32>(0.0, 0.0, 0.0, pt_empty_ref_f32());
+            accum[base + 1u] = vec4<f32>(0.0);
+            accum[base + 2u] = vec4<f32>(0.0);
+        }
+    }
+
+    ray_count_end(local_idx, local_rays);
+}
+
+// ReSTIR DI batched shadow-ray visibility pass (reads/writes `accum` slot 7 as ShadowRay array).
+@compute @workgroup_size(64, 1, 1)
+fn restir_shadow_vis(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) local_idx: u32,
+) {
+    ray_count_begin(local_idx);
+
+    var local_rays: u32 = 0u;
+    let idx = gid.x;
+    if (idx < params.restir_ray_count) {
+        let base = idx * 3u;
+        let r0 = accum[base];
+        let r1 = accum[base + 1u];
+        var r2 = accum[base + 2u];
+        let t_max = r1.w;
+        var vis: u32 = 0u;
+        if (t_max > 0.0) {
+            let origin = r0.xyz;
+            let ignore1 = bitcast<u32>(r0.w);
+            let dir = r1.xyz;
+            let ignore2 = bitcast<u32>(r2.x);
+            let t_min = r2.y;
+            local_rays = 1u;
+            let occ = occluded_scene(origin, dir, t_min, t_max, ignore1, ignore2);
+            vis = select(0u, 1u, !occ);
+        }
+        r2.z = bitcast<f32>(vis);
+        accum[base + 2u] = r2;
     }
 
     ray_count_end(local_idx, local_rays);

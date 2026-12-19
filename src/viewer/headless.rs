@@ -43,6 +43,7 @@ enum ScriptEventKind {
     Scroll(f64),
     SetDenoise(bool),
     SetTemporal(bool),
+    SetRestir(bool),
     SetExposure(f32),
 }
 
@@ -58,6 +59,7 @@ struct ViewerScript {
     fixed_spp: Option<u32>,
     denoise: Option<bool>,
     temporal: Option<bool>,
+    restir: Option<bool>,
     exposure: Option<f32>,
     smooth: bool,
     keyframes: Vec<ScriptKeyframe>,
@@ -75,6 +77,7 @@ fn parse_key_name(name: &str) -> Result<Key, String> {
         "o" => Ok(Key::O),
         "f" => Ok(Key::F),
         "t" => Ok(Key::T),
+        "l" => Ok(Key::L),
         "1" => Ok(Key::Key1),
         "2" => Ok(Key::Key2),
         "3" => Ok(Key::Key3),
@@ -106,6 +109,10 @@ fn load_script(path: &Path) -> Result<ViewerScript, String> {
         None => None,
     };
     let temporal = match root.get("temporal") {
+        Some(v) => Some(v.as_bool()?),
+        None => None,
+    };
+    let restir = match root.get("restir") {
         Some(v) => Some(v.as_bool()?),
         None => None,
     };
@@ -182,6 +189,11 @@ fn load_script(path: &Path) -> Result<ViewerScript, String> {
                     let on = item.get("value").ok_or("set_temporal missing 'value'")?.as_bool()?;
                     ScriptEventKind::SetTemporal(on)
                 }
+                "toggle_restir" => ScriptEventKind::Action(ViewerAction::ToggleRestir),
+                "set_restir" => {
+                    let on = item.get("value").ok_or("set_restir missing 'value'")?.as_bool()?;
+                    ScriptEventKind::SetRestir(on)
+                }
                 "toggle_orbit" => ScriptEventKind::Action(ViewerAction::ToggleOrbit),
                 "integrator" => {
                     let mode = match item.get("value").ok_or("integrator missing 'value'")?.as_str()? {
@@ -216,6 +228,7 @@ fn load_script(path: &Path) -> Result<ViewerScript, String> {
         fixed_spp,
         denoise,
         temporal,
+        restir,
         exposure,
         smooth,
         keyframes,
@@ -302,6 +315,7 @@ pub struct HeadlessSummary {
     pub avg_wall_ms: f64,
     pub median_wall_ms: f64,
     pub fps: f64,
+    pub avg_gpu_restir_ms: Option<f64>,
     pub avg_gpu_trace_ms: Option<f64>,
     pub avg_gpu_temporal_ms: Option<f64>,
     pub avg_gpu_denoise_ms: Option<f64>,
@@ -341,6 +355,9 @@ pub fn run_headless(
         }
         if let Some(tmp) = sc.temporal {
             config.temporal = tmp;
+        }
+        if let Some(rs) = sc.restir {
+            config.restir = rs;
         }
         if let Some(exp) = sc.exposure {
             config.exposure_ev = exp;
@@ -458,6 +475,7 @@ pub fn run_headless(
     }
 
     let mut wall_times_ms = Vec::with_capacity(total_frames);
+    let mut restir_times_ms = Vec::new();
     let mut trace_times_ms = Vec::new();
     let mut temporal_times_ms = Vec::new();
     let mut denoise_times_ms = Vec::new();
@@ -510,6 +528,11 @@ pub fn run_headless(
                                 app.apply_action(ViewerAction::ToggleTemporal);
                             }
                         }
+                        ScriptEventKind::SetRestir(on) => {
+                            if app.restir_enabled() != on {
+                                app.apply_action(ViewerAction::ToggleRestir);
+                            }
+                        }
                         ScriptEventKind::SetExposure(val) => {
                             let cur = app.exposure_ev();
                             app.apply_action(ViewerAction::AdjustExposure((val - cur) as f64));
@@ -534,6 +557,9 @@ pub fn run_headless(
         prev_ms = wall_ms;
 
         wall_times_ms.push(wall_ms);
+        if let Some(gr) = report.gpu_restir_ms {
+            restir_times_ms.push(gr);
+        }
         if let Some(gt) = report.gpu_trace_ms {
             trace_times_ms.push(gt);
         }
@@ -653,6 +679,16 @@ pub fn run_headless(
     let median_wall_ms = sorted[sorted.len() / 2];
     let fps = 1000.0 / avg_wall_ms.max(0.001);
 
+    let avg_gpu_restir_ms = if restir_times_ms.is_empty() {
+        None
+    } else {
+        let s = if restir_times_ms.len() > 2 {
+            &restir_times_ms[1..]
+        } else {
+            &restir_times_ms[..]
+        };
+        Some(s.iter().sum::<f64>() / s.len() as f64)
+    };
     let avg_gpu_trace_ms = if trace_times_ms.is_empty() {
         None
     } else {
@@ -698,7 +734,7 @@ pub fn run_headless(
 
     let final_spp = reports.last().map_or(0, |r| r.spp_accumulated);
     println!(
-        "headless scene={} res={}x{} frames={} spp_frame={}..{} avg_ms={:.2} median_ms={:.2} fps={:.1} gpu_trace_ms={} gpu_temporal_ms={} gpu_denoise_ms={} mrays_s={:.1} final_spp={}",
+        "headless scene={} res={}x{} frames={} spp_frame={}..{} avg_ms={:.2} median_ms={:.2} fps={:.1} gpu_restir_ms={} gpu_trace_ms={} gpu_temporal_ms={} gpu_denoise_ms={} mrays_s={:.1} final_spp={}",
         scene_label,
         width,
         height,
@@ -708,6 +744,7 @@ pub fn run_headless(
         avg_wall_ms,
         median_wall_ms,
         fps,
+        avg_gpu_restir_ms.map_or("n/a".to_string(), |v| format!("{v:.2}")),
         avg_gpu_trace_ms.map_or("n/a".to_string(), |v| format!("{v:.2}")),
         avg_gpu_temporal_ms.map_or("n/a".to_string(), |v| format!("{v:.2}")),
         avg_gpu_denoise_ms.map_or("n/a".to_string(), |v| format!("{v:.2}")),
@@ -721,6 +758,7 @@ pub fn run_headless(
         avg_wall_ms,
         median_wall_ms,
         fps,
+        avg_gpu_restir_ms,
         avg_gpu_trace_ms,
         avg_gpu_temporal_ms,
         avg_gpu_denoise_ms,
@@ -889,6 +927,98 @@ mod tests {
         for (f, r) in summary.reports.iter().enumerate().take(30).skip(11) {
             assert_eq!(r.spp_accumulated, (f - 9) as u32, "frame {f}");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headless_restir_accumulation_motion_and_toggle() {
+        let probe = wgpu::Instance::default();
+        if pollster::block_on(probe.request_adapter(&wgpu::RequestAdapterOptions::default())).is_err()
+        {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join("rt_viewer_restir_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let script_path = dir.join("restir_script.json");
+        let script = r#"{
+            "frames": 12,
+            "fixed_spp": 1,
+            "restir": true,
+            "keyframes": [
+                { "frame": 3, "from": [0.0, 3.8, 13.0], "at": [0.0, 1.4, -2.0] },
+                { "frame": 6, "from": [1.5, 4.0, 12.0], "at": [0.0, 1.4, -2.0] }
+            ],
+            "events": [
+                { "frame": 8, "type": "toggle_restir" },
+                { "frame": 10, "type": "set_restir", "value": true }
+            ]
+        }"#;
+        std::fs::write(&script_path, script).unwrap();
+
+        let pfm_path = dir.join("out.pfm");
+        let scene = crate::scene::many_lights_scene(AccelMode::Bvh2);
+        let cam = crate::scene::many_lights_camera(16.0 / 9.0);
+        let cfg = ViewerConfig {
+            scene_name: "many-lights".into(),
+            restir: true,
+            fixed_spp: Some(1),
+            ..ViewerConfig::default()
+        };
+        let opts = HeadlessOptions {
+            frames: 12,
+            script_path: Some(script_path),
+            flythrough: false,
+            out_dir: None,
+            pfm_out: Some(pfm_path.clone()),
+            pfm_dir: None,
+        };
+        let summary = run_headless(&scene, &cam, 128, 72, cfg, &opts).unwrap();
+        assert_eq!(summary.reports.len(), 12);
+
+        // Stationary accumulation with ReSTIR ON
+        for (f, r) in summary.reports.iter().enumerate().take(4) {
+            assert!(r.restir_enabled, "frame {f}");
+            assert_eq!(r.spp_accumulated, (f + 1) as u32, "frame {f}");
+        }
+        if summary.avg_gpu_trace_ms.is_some() {
+            assert!(
+                summary.reports[2].gpu_restir_ms.unwrap_or(0.0) > 0.0,
+                "expected gpu_restir_ms > 0 when timestamps enabled"
+            );
+        }
+
+        // Camera motion resets spp_accumulated while keeping ReSTIR active
+        for (f, r) in summary.reports.iter().enumerate().take(7).skip(4) {
+            assert!(r.restir_enabled, "frame {f}");
+            assert_eq!(r.spp_accumulated, 1, "frame {f}");
+        }
+
+        // Frame 8: toggle ReSTIR OFF -> resets accumulation
+        assert!(!summary.reports[8].restir_enabled);
+        assert_eq!(summary.reports[8].spp_accumulated, 1);
+        assert!(summary.reports[8].gpu_restir_ms.is_none());
+        assert_eq!(summary.reports[9].spp_accumulated, 2);
+
+        // Frame 10: set ReSTIR ON -> resets accumulation
+        assert!(summary.reports[10].restir_enabled);
+        assert_eq!(summary.reports[10].spp_accumulated, 1);
+        assert_eq!(summary.reports[11].spp_accumulated, 2);
+
+        assert!(pfm_path.exists());
+        let pfm_bytes = std::fs::read(&pfm_path).unwrap();
+        let pfm = crate::image::parse_pfm(&pfm_bytes).unwrap();
+        assert_eq!((pfm.width, pfm.height), (128, 72));
+        let mean_lum: f64 = pfm
+            .pixels
+            .iter()
+            .map(|p| (p[0] + p[1] + p[2]) as f64)
+            .sum::<f64>()
+            / (3.0 * pfm.pixels.len() as f64);
+        assert!(mean_lum.is_finite() && mean_lum > 0.05, "mean_lum={mean_lum}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
