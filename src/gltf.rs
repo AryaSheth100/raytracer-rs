@@ -20,7 +20,7 @@
 //! [`DecodedImage`]s; otherwise those textures fall back to the base colour factor.
 
 use crate::bsdf::Material;
-use crate::image::{decode_png, Texture};
+use crate::image::{decode_png, BumpKind, BumpMap, Texture};
 use crate::json::{parse_json, JsonValue};
 use crate::obj::{ObjMesh, ObjTriangle};
 use crate::vec3::{Color, Point, Vec3};
@@ -134,11 +134,9 @@ pub fn parse_gltf(
     // Images -> textures (lazily, cached by image index).
     let decoded_by_index: HashMap<usize, &Texture> =
         decoded.iter().map(|d| (d.index, &d.texture)).collect();
-    let mut textures: Vec<Texture> = Vec::new();
-    let mut texture_paths: Vec<String> = Vec::new();
-    let mut image_to_tex: HashMap<usize, Option<usize>> = HashMap::new();
-    let mut image_tex = |img: usize, ctx: &Ctx| -> Result<Option<usize>, String> {
-        if let Some(t) = image_to_tex.get(&img) {
+    let mut texs = TexState::default();
+    let mut image_tex = |img: usize, ctx: &Ctx, texs: &mut TexState| -> Result<Option<usize>, String> {
+        if let Some(t) = texs.image_to_tex.get(&img) {
             return Ok(*t);
         }
         let tex = if let Some(t) = decoded_by_index.get(&img) {
@@ -160,14 +158,34 @@ pub fn parse_gltf(
                 None // JPEG/WebP without a caller-provided decode: use the factor colour
             }
         };
-        let slot = tex.map(|t| {
-            textures.push(t);
-            texture_paths.push(format!("gltf-image-{img}"));
-            textures.len() - 1
-        });
-        image_to_tex.insert(img, slot);
+        let slot = tex.map(|t| texs.push(t, format!("gltf-image-{img}")));
+        texs.image_to_tex.insert(img, slot);
         Ok(slot)
     };
+    let tex_source = |t: &JsonValue| -> Result<Option<usize>, String> {
+        let tex_idx = idx(t.get("index").ok_or("texture reference without index")?)?;
+        let texture = arr(&doc, "textures")?
+            .get(tex_idx)
+            .ok_or_else(|| format!("texture {tex_idx} out of range"))?;
+        texture.get("source").map(idx).transpose()
+    };
+
+    // Pre-pass: which normal maps (or none) each base-colour image is paired with. A base
+    // slot can only carry a bump in place if every material using it has that same bump.
+    let mut base_pairings: HashMap<usize, std::collections::HashSet<Option<usize>>> = HashMap::new();
+    for m in arr(&doc, "materials")? {
+        let base_img = match m.get("pbrMetallicRoughness").and_then(|p| p.get("baseColorTexture")) {
+            Some(t) => tex_source(t)?,
+            None => None,
+        };
+        let normal_img = match m.get("normalTexture") {
+            Some(t) => tex_source(t)?,
+            None => None,
+        };
+        if let Some(b) = base_img {
+            base_pairings.entry(b).or_default().insert(normal_img);
+        }
+    }
 
     // Materials.
     struct MatInfo {
@@ -196,19 +214,28 @@ pub fn parse_gltf(
             .and_then(|p| p.get("roughnessFactor"))
             .map_or(Ok(1.0), JsonValue::as_f64)?
             .clamp(0.0, 1.0);
-        let base_tex = match pbr.and_then(|p| p.get("baseColorTexture")) {
-            Some(t) => {
-                let tex_idx = idx(t.get("index").ok_or("baseColorTexture without index")?)?;
-                let texture = arr(&doc, "textures")?
-                    .get(tex_idx)
-                    .ok_or_else(|| format!("texture {tex_idx} out of range"))?;
-                match texture.get("source") {
-                    Some(s) => image_tex(idx(s)?, &ctx)?,
-                    None => None,
-                }
-            }
+        let base_img = match pbr.and_then(|p| p.get("baseColorTexture")) {
+            Some(t) => tex_source(t)?,
             None => None,
         };
+        let mut base_tex = match base_img {
+            Some(img) => image_tex(img, &ctx, &mut texs)?,
+            None => None,
+        };
+        let base_exclusive = base_img.is_some_and(|b| base_pairings.get(&b).is_some_and(|s| s.len() == 1));
+        // Tangent-space normal map: attached to the base texture (see Scene::texture_bumps).
+        if let Some(nt) = m.get("normalTexture") {
+            let scale = nt.get("scale").map_or(Ok(1.0), JsonValue::as_f64)?;
+            if let Some(img) = tex_source(nt)? {
+                if let Some(normal_id) = image_tex(img, &ctx, &mut texs)? {
+                    base_tex = Some(texs.with_bump(
+                        base_tex,
+                        base_exclusive,
+                        BumpMap { tex: normal_id, kind: BumpKind::Normal, strength: scale },
+                    ));
+                }
+            }
+        }
         let ext = m.get("extensions");
         let strength = ext
             .and_then(|e| e.get("KHR_materials_emissive_strength"))
@@ -363,7 +390,55 @@ pub fn parse_gltf(
         }
     }
 
-    Ok(ObjMesh { triangles, textures, texture_paths, material_names })
+    let TexState { textures, texture_paths, mut texture_bumps, .. } = texs;
+    if texture_bumps.iter().all(Option::is_none) {
+        texture_bumps.clear();
+    }
+    Ok(ObjMesh { triangles, textures, texture_paths, material_names, texture_bumps })
+}
+
+/// Texture list under construction, with the per-texture bump map table kept in step.
+#[derive(Default)]
+struct TexState {
+    textures: Vec<Texture>,
+    texture_paths: Vec<String>,
+    texture_bumps: Vec<Option<BumpMap>>,
+    image_to_tex: HashMap<usize, Option<usize>>,
+    /// (base texture or None, bump) -> texture slot carrying that bump.
+    bump_slots: HashMap<(Option<usize>, usize), usize>,
+}
+
+impl TexState {
+    fn push(&mut self, t: Texture, label: String) -> usize {
+        self.textures.push(t);
+        self.texture_paths.push(label);
+        self.texture_bumps.push(None);
+        self.textures.len() - 1
+    }
+
+    /// A texture slot showing `base` (or white when `None`) with `bump` attached. The base
+    /// slot is reused only when `exclusive` (every material using that base has this same
+    /// bump); otherwise it is duplicated so materials without the bump stay unaffected.
+    fn with_bump(&mut self, base: Option<usize>, exclusive: bool, bump: BumpMap) -> usize {
+        if let Some(&slot) = self.bump_slots.get(&(base, bump.tex)) {
+            return slot;
+        }
+        let slot = match base {
+            Some(b) if exclusive && self.texture_bumps[b].is_none() => b,
+            Some(b) => {
+                let t = self.textures[b].clone();
+                let label = format!("{}+bump", self.texture_paths[b]);
+                self.push(t, label)
+            }
+            None => self.push(
+                Texture { width: 1, height: 1, rgba_srgb: vec![255, 255, 255, 255] },
+                "white".to_string(),
+            ),
+        };
+        self.texture_bumps[slot] = Some(bump);
+        self.bump_slots.insert((base, bump.tex), slot);
+        slot
+    }
 }
 
 /// Split `.glb` into (JSON text, BIN chunk) or treat the input as `.gltf` JSON text.

@@ -5,6 +5,27 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 /// Decoded 8-bit sRGB RGBA texture stored in top-to-bottom row-major order.
+/// How a bump texture perturbs the shading normal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BumpKind {
+    /// Grayscale height map (OBJ `map_bump` / `bump`): the normal tilts against the height
+    /// gradient, estimated with one-texel finite differences.
+    Height,
+    /// Tangent-space normal map (glTF `normalTexture`, OBJ `norm`), OpenGL convention
+    /// (+X right, +Y up along increasing v, +Z out of the surface).
+    Normal,
+}
+
+/// A bump/normal map attached to a material's base texture (see `Scene::texture_bumps`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BumpMap {
+    /// Index of the bump/normal texture in the scene's texture list.
+    pub tex: usize,
+    pub kind: BumpKind,
+    /// Height: gradient scale. Normal: scale of the tangent-space X/Y (glTF `scale`).
+    pub strength: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Texture {
     pub width: usize,
@@ -111,6 +132,26 @@ impl Texture {
         let iy0 = y0.rem_euclid(h) as usize;
         let iy1 = (iy0 + 1) % self.height;
         (ix0, ix1, iy0, iy1, tx, ty)
+    }
+
+    /// Raw (not sRGB-decoded) bilinear sample in `[0, 1]`, for data textures such as normal
+    /// and height maps. Channels are `[r, g, b, a]`; same wrapping and UV convention as
+    /// [`Self::sample_bilinear`].
+    pub fn sample_raw_bilinear(&self, u: f64, v: f64) -> [f64; 4] {
+        let (ix0, ix1, iy0, iy1, tx, ty) = self.bilinear_coords(u, v);
+        let px = |x: usize, y: usize| -> [f64; 4] {
+            let o = (y * self.width + x) * 4;
+            let p = &self.rgba_srgb[o..o + 4];
+            [p[0] as f64 / 255.0, p[1] as f64 / 255.0, p[2] as f64 / 255.0, p[3] as f64 / 255.0]
+        };
+        let (c00, c10, c01, c11) = (px(ix0, iy0), px(ix1, iy0), px(ix0, iy1), px(ix1, iy1));
+        let mut out = [0.0; 4];
+        for k in 0..4 {
+            let top = c00[k] + (c10[k] - c00[k]) * tx;
+            let bot = c01[k] + (c11[k] - c01[k]) * tx;
+            out[k] = top + (bot - top) * ty;
+        }
+        out
     }
 
     /// Bilinear texture lookup with `REPEAT` wrapping.

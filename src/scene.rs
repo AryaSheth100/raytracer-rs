@@ -2,7 +2,7 @@ use crate::bsdf::{power_heuristic, Bsdf};
 use crate::bvh::{Bvh, Bvh4, NO_PRIM, PRIM_INDEX_MASK, PRIM_TRI_BIT};
 use crate::denoise::{compute_spatial_variance_cpu, luminance, AovBuffers, DenoiseConfig};
 use crate::hdr::EnvMap;
-use crate::image::Texture;
+use crate::image::{BumpKind, BumpMap, Texture};
 use crate::json::{parse_json, JsonValue};
 use crate::obj::{load_obj, parse_obj_with_assets, transform_triangles, ObjTriangle};
 use crate::rng::Rng;
@@ -274,21 +274,7 @@ impl TriAttrib {
         if ns.dot(ng) < 0.0 {
             ns = -ns;
         }
-        // Prevent grazing-silhouette black faces where interpolated shading normal tilts away from wo.
-        let ray_len = ray.dir.length();
-        let wo = if ray_len > 0.0 { -ray.dir / ray_len } else { ng };
-        let dot_wo_ns = wo.dot(ns);
-        if dot_wo_ns < 1e-4 {
-            let dot_wo_ng = wo.dot(ng);
-            if dot_wo_ng > 1e-4 {
-                let alpha = ((1e-4 - dot_wo_ns) / (dot_wo_ng - dot_wo_ns)).clamp(0.0, 1.0);
-                let blended = ns * (1.0 - alpha) + ng * alpha;
-                let bl2 = blended.dot(blended);
-                ns = if bl2 > 1e-24 { blended / bl2.sqrt() } else { ng };
-            } else {
-                ns = ng;
-            }
-        }
+        let ns = shading_normal_guard(ns, ng, ray);
 
         let mut mat = self.material;
         if self.tex_id != NO_TEX {
@@ -317,6 +303,87 @@ impl TriAttrib {
             prim_ref: (tri_idx as u32) | PRIM_TRI_BIT,
         }
     }
+}
+
+/// Prevent grazing-silhouette black faces where the shading normal tilts away from `wo`:
+/// bend it toward the geometric normal `ng` (both already facing the incoming ray).
+#[inline]
+pub fn shading_normal_guard(ns: Vec3, ng: Vec3, ray: &Ray) -> Vec3 {
+    let ray_len = ray.dir.length();
+    let wo = if ray_len > 0.0 { -ray.dir / ray_len } else { ng };
+    let dot_wo_ns = wo.dot(ns);
+    if dot_wo_ns >= 1e-4 {
+        return ns;
+    }
+    let dot_wo_ng = wo.dot(ng);
+    if dot_wo_ng > 1e-4 {
+        let alpha = ((1e-4 - dot_wo_ns) / (dot_wo_ng - dot_wo_ns)).clamp(0.0, 1.0);
+        let blended = ns * (1.0 - alpha) + ng * alpha;
+        let bl2 = blended.dot(blended);
+        if bl2 > 1e-24 { blended / bl2.sqrt() } else { ng }
+    } else {
+        ng
+    }
+}
+
+/// Height-map gradient scale: one-texel height differences are small (8-bit data), so they
+/// are amplified before tilting the normal. `BumpMap::strength` multiplies this.
+pub const BUMP_HEIGHT_SCALE: f64 = 4.0;
+
+/// Perturb shading normal `ns` with a bump (height) or tangent-space normal map. The tangent
+/// frame comes from the triangle's position and UV derivatives (no stored tangents); `ns` is
+/// already oriented toward the incoming ray. Shared by the CPU path and mirrored in WGSL.
+pub fn bump_shading_normal(
+    ns: Vec3,
+    geom: &TriGeom,
+    attr: &TriAttrib,
+    uv: [f64; 2],
+    bump: &BumpMap,
+    tex: &Texture,
+) -> Vec3 {
+    let dp1 = geom.p1 - geom.p0;
+    let dp2 = geom.p2 - geom.p0;
+    let (du1, dv1) = (attr.uv1[0] - attr.uv0[0], attr.uv1[1] - attr.uv0[1]);
+    let (du2, dv2) = (attr.uv2[0] - attr.uv0[0], attr.uv2[1] - attr.uv0[1]);
+    let det = du1 * dv2 - dv1 * du2;
+    if det.abs() < 1e-20 {
+        return ns;
+    }
+    let r = 1.0 / det;
+    let t_raw = (dp1 * dv2 - dp2 * dv1) * r;
+    let b_raw = (dp2 * du1 - dp1 * du2) * r;
+    let t_orth = t_raw - ns * ns.dot(t_raw);
+    let tl2 = t_orth.dot(t_orth);
+    if tl2 < 1e-30 {
+        return ns;
+    }
+    let t = t_orth / tl2.sqrt();
+    let mut b = ns.cross(t);
+    if b.dot(b_raw) < 0.0 {
+        b = -b;
+    }
+    let n = match bump.kind {
+        BumpKind::Normal => {
+            let c = tex.sample_raw_bilinear(uv[0], uv[1]);
+            let x = (c[0] * 2.0 - 1.0) * bump.strength;
+            let y = (c[1] * 2.0 - 1.0) * bump.strength;
+            let z = c[2] * 2.0 - 1.0;
+            t * x + b * y + ns * z
+        }
+        BumpKind::Height => {
+            let h = |u: f64, v: f64| {
+                let c = tex.sample_raw_bilinear(u, v);
+                0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+            };
+            let du = 1.0 / tex.width.max(1) as f64;
+            let dv = 1.0 / tex.height.max(1) as f64;
+            let h0 = h(uv[0], uv[1]);
+            let k = bump.strength * BUMP_HEIGHT_SCALE;
+            ns - (t * (h(uv[0] + du, uv[1]) - h0) + b * (h(uv[0], uv[1] + dv) - h0)) * k
+        }
+    };
+    let l2 = n.dot(n);
+    if l2 > 1e-24 && l2.is_finite() { n / l2.sqrt() } else { ns }
 }
 
 /// Wächter & Binder (Ray Tracing Gems Ch. 6) scale-adaptive self-intersection offset.
@@ -429,6 +496,8 @@ pub struct Scene {
     pub tri_attribs: Vec<TriAttrib>,
     pub textures: Vec<Texture>,
     pub texture_paths: Vec<String>,
+    /// Optional bump/normal map per base texture (indexed like `textures`; may be empty).
+    pub texture_bumps: Vec<Option<BumpMap>>,
     pub sky: bool,
     pub env: Option<Arc<EnvMap>>,
     pub env_intensity: f64,
@@ -526,6 +595,7 @@ impl Scene {
             tri_attribs,
             textures,
             texture_paths,
+            texture_bumps: Vec::new(),
             sky,
             env: None,
             env_intensity: 1.0,
@@ -536,6 +606,57 @@ impl Scene {
             accel,
             bvh_build_secs,
         }
+    }
+
+    /// Attach bump/normal maps to base textures (indexed like `textures`).
+    pub fn with_texture_bumps(mut self, bumps: Vec<Option<BumpMap>>) -> Scene {
+        self.texture_bumps = bumps;
+        self
+    }
+
+    /// Bump/normal map attached to a triangle's base texture, if any.
+    pub fn bump_for_tri(&self, ti: usize) -> Option<&BumpMap> {
+        let tex = self.tri_attribs.get(ti)?.tex_id;
+        if tex == NO_TEX {
+            return None;
+        }
+        self.texture_bumps.get(tex as usize)?.as_ref()
+    }
+
+    /// Re-derive a triangle hit's shading normal with its bump/normal map (CPU path).
+    fn apply_bump(&self, mut hit: Hit, ray: &Ray) -> Hit {
+        if hit.prim_ref == NO_PRIM || (hit.prim_ref & PRIM_TRI_BIT) == 0 {
+            return hit;
+        }
+        let ti = (hit.prim_ref & !PRIM_TRI_BIT) as usize;
+        let Some(bump) = self.bump_for_tri(ti) else {
+            return hit;
+        };
+        let (g, a) = (&self.tri_geoms[ti], &self.tri_attribs[ti]);
+        // Barycentrics of the hit point (same interpolation as make_hit).
+        let (e1, e2, ep) = (g.p1 - g.p0, g.p2 - g.p0, hit.point - g.p0);
+        let (d00, d01, d11) = (e1.dot(e1), e1.dot(e2), e2.dot(e2));
+        let (d20, d21) = (ep.dot(e1), ep.dot(e2));
+        let den = d00 * d11 - d01 * d01;
+        if den.abs() < 1e-30 {
+            return hit;
+        }
+        let b1 = (d11 * d20 - d01 * d21) / den;
+        let b2 = (d00 * d21 - d01 * d20) / den;
+        let b0 = 1.0 - b1 - b2;
+        let n_interp = a.n0 * b0 + a.n1 * b1 + a.n2 * b2;
+        let n_len2 = n_interp.dot(n_interp);
+        let mut ns = if n_len2 > 1e-24 { n_interp / n_len2.sqrt() } else { hit.ng };
+        if ns.dot(hit.ng) < 0.0 {
+            ns = -ns;
+        }
+        let uv = [
+            a.uv0[0] * b0 + a.uv1[0] * b1 + a.uv2[0] * b2,
+            a.uv0[1] * b0 + a.uv1[1] * b1 + a.uv2[1] * b2,
+        ];
+        let ns = bump_shading_normal(ns, g, a, uv, bump, &self.textures[bump.tex]);
+        hit.normal = shading_normal_guard(ns, hit.ng, ray);
+        hit
     }
 
     pub fn with_env(mut self, env: Option<Arc<EnvMap>>, intensity: f64) -> Scene {
@@ -566,6 +687,16 @@ impl Scene {
 
     #[inline]
     pub fn hit_ignoring(&self, ray: &Ray, t_min: f64, t_max: f64, ignore_prim: u32) -> Option<Hit> {
+        let hit = self.hit_ignoring_raw(ray, t_min, t_max, ignore_prim);
+        if self.texture_bumps.is_empty() {
+            hit
+        } else {
+            hit.map(|h| self.apply_bump(h, ray))
+        }
+    }
+
+    #[inline]
+    fn hit_ignoring_raw(&self, ray: &Ray, t_min: f64, t_max: f64, ignore_prim: u32) -> Option<Hit> {
         match &self.accel {
             Accel::Bvh4(b) => b.hit(
                 &self.spheres,
@@ -2221,6 +2352,7 @@ pub fn showcase_scene_from_mesh(
         radius: ground_r,
         material: Material::Lambertian { albedo: Color::new(0.55, 0.55, 0.57) },
     }];
+    let bumps = mesh.texture_bumps;
     let scene = Scene::with_prims(
         spheres,
         tri_geoms,
@@ -2229,7 +2361,8 @@ pub fn showcase_scene_from_mesh(
         mesh.texture_paths,
         true,
         accel,
-    );
+    )
+    .with_texture_bumps(bumps);
     Ok((scene, camera))
 }
 
@@ -2334,6 +2467,7 @@ fn load_scene_from_bytes_inner(
     let mut tri_attribs = Vec::new();
     let mut textures: Vec<Texture> = Vec::new();
     let mut texture_paths: Vec<String> = Vec::new();
+    let mut texture_bumps: Vec<Option<BumpMap>> = Vec::new();
 
     if let Some(mesh_arr) = root.get("meshes") {
         for item in mesh_arr.as_array()? {
@@ -2415,8 +2549,20 @@ fn load_scene_from_bytes_inner(
 
             let tex_offset = if mat_override.is_none() {
                 let off = textures.len();
+                let n_tex = mesh.textures.len();
                 textures.extend(mesh.textures);
                 texture_paths.extend(mesh.texture_paths);
+                // Keep the bump table aligned with `textures`, shifting bump texture ids.
+                texture_bumps.resize(off, None);
+                if mesh.texture_bumps.is_empty() {
+                    texture_bumps.resize(off + n_tex, None);
+                } else {
+                    texture_bumps.extend(
+                        mesh.texture_bumps
+                            .into_iter()
+                            .map(|b| b.map(|bm| BumpMap { tex: bm.tex + off, ..bm })),
+                    );
+                }
                 off
             } else {
                 0
@@ -2475,6 +2621,8 @@ fn load_scene_from_bytes_inner(
         }
     }
 
+    let has_bumps = texture_bumps.iter().any(Option::is_some);
+    texture_bumps.resize(textures.len(), None);
     let mut scene = Scene::with_prims(
         spheres,
         tri_geoms,
@@ -2484,6 +2632,9 @@ fn load_scene_from_bytes_inner(
         sky,
         accel,
     );
+    if has_bumps {
+        scene = scene.with_texture_bumps(texture_bumps);
+    }
     if env.is_some() {
         scene = scene.with_env(env.clone(), env_intensity);
     }
