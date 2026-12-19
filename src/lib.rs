@@ -10,6 +10,7 @@ pub mod image;
 pub mod json;
 pub mod gltf;
 pub mod obj;
+pub mod restir;
 pub mod rng;
 pub mod rtscene;
 pub mod scene;

@@ -31,7 +31,7 @@ Constraints that apply to every item:
       node transforms, PBR metallic-roughness, base colour / metallic-roughness / normal /
       emissive textures, embedded PNG; JPEG decoded via the browser on the web), normal
       mapping in the shader (also used for Sponza `map_bump`), drag a `.glb` onto the web page.
-- [ ] B4. **ReSTIR DI**: reservoir-based direct lighting (RIS + temporal + spatial reuse) for
+- [x] B4. **ReSTIR DI**: reservoir-based direct lighting (RIS + temporal + spatial reuse) for
       scenes with many emissive triangles; a many-lights showcase scene; equal-time comparison
       vs MIS.
 - [ ] B5. **Volumetrics**: homogeneous participating medium (global fog + per-object medium),

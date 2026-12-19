@@ -4,6 +4,7 @@
 //! viewer or a WebGPU (`wasm32`) build.
 
 pub mod denoise;
+pub mod restir;
 pub mod temporal;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -25,6 +26,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 #[allow(unused_imports)]
 pub use denoise::{DenoiseTarget, GpuDenoiser};
+#[allow(unused_imports)]
+pub use restir::GpuReSTIR;
 #[allow(unused_imports)]
 pub use temporal::{GpuTemporal, TemporalConfig};
 
@@ -58,6 +61,12 @@ struct GpuUniforms {
     env_intensity: f32,
     /// First image row of the current dispatch band (see `encode_samples`).
     row_offset: u32,
+    /// Bit 0: ReSTIR DI active.
+    restir_flags: u32,
+    /// Number of shadow rays for `restir_shadow_vis`.
+    restir_ray_count: u32,
+    _restir_pad0: u32,
+    _restir_pad1: u32,
 }
 
 #[repr(C)]
@@ -360,23 +369,25 @@ fn build_gpu_lights(
     orig_to_gpu_sphere: &[u32],
     orig_to_gpu_tri: &[u32],
     spheres: &mut [GpuSphere],
+    tri_attribs: &[GpuTriAttrib],
 ) -> Vec<[f32; 4]> {
     scene
         .lights
         .iter()
         .map(|l| {
-            let gpu_ref = if (l.prim_ref & PRIM_TRI_BIT) == 0 {
+            let (gpu_ref, extra) = if (l.prim_ref & PRIM_TRI_BIT) == 0 {
                 let gi = orig_to_gpu_sphere[l.prim_ref as usize];
                 spheres[gi as usize].param2 = l.select_prob as f32;
-                gi
+                (gi, 0.0f32)
             } else {
-                orig_to_gpu_tri[(l.prim_ref & !PRIM_TRI_BIT) as usize] | PRIM_TRI_BIT
+                let gti = orig_to_gpu_tri[(l.prim_ref & !PRIM_TRI_BIT) as usize];
+                (gti | PRIM_TRI_BIT, tri_attribs[gti as usize].uv12_mat[3])
             };
             [
                 f32::from_bits(gpu_ref),
                 l.select_prob as f32,
                 l.cdf as f32,
-                0.0,
+                extra,
             ]
         })
         .collect()
@@ -436,7 +447,13 @@ fn flatten_scene_bvh(scene: &Scene) -> FlattenedBvh {
         }
     }
 
-    let lights = build_gpu_lights(scene, &orig_to_gpu_sphere, &orig_to_gpu_tri, &mut spheres);
+    let lights = build_gpu_lights(
+        scene,
+        &orig_to_gpu_sphere,
+        &orig_to_gpu_tri,
+        &mut spheres,
+        &tri_attribs,
+    );
 
     let mut nodes = Vec::with_capacity(bvh.node_count());
     let mut leaves = Vec::new();
@@ -523,7 +540,13 @@ fn prepare_hwrt_scene(scene: &Scene) -> HwrtSceneData {
         tri_attribs.push(ta);
     }
 
-    let lights = build_gpu_lights(scene, &orig_to_gpu_sphere, &orig_to_gpu_tri, &mut spheres);
+    let lights = build_gpu_lights(
+        scene,
+        &orig_to_gpu_sphere,
+        &orig_to_gpu_tri,
+        &mut spheres,
+        &tri_attribs,
+    );
 
     HwrtSceneData {
         spheres,
@@ -623,7 +646,7 @@ fn pack_texture_atlas(textures: &[Texture], max_dim: u32) -> Result<PackedAtlas,
     ))
 }
 
-fn camera_to_uniform_fields(cam: &Camera) -> [[f32; 4]; 6] {
+pub(crate) fn camera_to_uniform_fields(cam: &Camera) -> [[f32; 4]; 6] {
     [
         [
             cam.origin.x as f32,
@@ -659,6 +682,8 @@ pub struct GpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
+    restir_primary_pipeline: wgpu::ComputePipeline,
+    restir_shadow_vis_pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
     uniform_buf: wgpu::Buffer,
@@ -688,6 +713,11 @@ pub struct GpuRenderer {
     sample_params_buf: wgpu::Buffer,
     /// Row offset of every band (u32 each), copied into `row_offset` before each dispatch.
     band_offsets_buf: wgpu::Buffer,
+    /// Shadow-ray counts per band for `restir_shadow_vis`.
+    restir_ray_counts_buf: wgpu::Buffer,
+    restir: Option<GpuReSTIR>,
+    restir_enabled: bool,
+    curr_camera: Camera,
     max_pixels_per_dispatch: u32,
     width: u32,
     height: u32,
@@ -777,12 +807,21 @@ pub fn configure_device_for_traversal(
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_TRAVERSAL_OVERRIDE: std::cell::Cell<Option<TraversalMode>> = const { std::cell::Cell::new(None) };
+}
+
 /// Select the traversal used by renderers created after this call.
 pub fn set_traversal_mode(mode: TraversalMode) {
     TRAVERSAL_MODE.store(mode as u32, Ordering::Relaxed);
 }
 
 pub fn traversal_mode() -> TraversalMode {
+    #[cfg(test)]
+    if let Some(m) = TEST_TRAVERSAL_OVERRIDE.with(|c| c.get()) {
+        return m;
+    }
     TraversalMode::from_u32(TRAVERSAL_MODE.load(Ordering::Relaxed))
 }
 
@@ -934,7 +973,7 @@ pub const BYTES_PER_PIXEL_MAX_BUFFER: u64 = 48;
 
 /// Rows per band for a given width: a multiple of the workgroup height (4) covering at
 /// most `MAX_PIXELS_PER_DISPATCH` pixels (at least one workgroup row).
-fn band_rows(width: u32, height: u32, max_pixels: u32) -> u32 {
+pub(crate) fn band_rows(width: u32, height: u32, max_pixels: u32) -> u32 {
     let rows = (max_pixels / width.max(1)).max(4) / 4 * 4;
     rows.min(height.div_ceil(4) * 4).max(4)
 }
@@ -1483,6 +1522,10 @@ impl GpuRenderer {
             env_height,
             env_intensity: scene.env_intensity as f32,
             row_offset: 0,
+            restir_flags: 0,
+            restir_ray_count: 0,
+            _restir_pad0: 0,
+            _restir_pad1: 0,
         };
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1502,6 +1545,12 @@ impl GpuRenderer {
         let band_offsets_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("band-offsets"),
             size: MAX_BANDS as u64 * 4,
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let restir_ray_counts_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("restir-ray-counts"),
+            size: MAX_BANDS as u64 * 3 * 4,
             usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1893,6 +1942,24 @@ impl GpuRenderer {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
+        let restir_primary_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("restir-primary-pipeline"),
+                layout: Some(&pipeline_layout),
+                module: &shader,
+                entry_point: Some("restir_primary"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+        let restir_shadow_vis_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("restir-shadow-vis-pipeline"),
+                layout: Some(&pipeline_layout),
+                module: &shader,
+                entry_point: Some("restir_shadow_vis"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
 
         let pixels = (width as u64 * height as u64).max(1);
         let batch_size = (4_000_000 / pixels).clamp(1, 16) as u32;
@@ -1901,6 +1968,8 @@ impl GpuRenderer {
             device,
             queue,
             pipeline,
+            restir_primary_pipeline,
+            restir_shadow_vis_pipeline,
             bind_group_layout,
             bind_group,
             uniform_buf,
@@ -1927,6 +1996,10 @@ impl GpuRenderer {
             uniforms,
             sample_params_buf,
             band_offsets_buf,
+            restir_ray_counts_buf,
+            restir: None,
+            restir_enabled: false,
+            curr_camera: *camera,
             max_pixels_per_dispatch: MAX_PIXELS_PER_DISPATCH,
             width,
             height,
@@ -2005,6 +2078,7 @@ impl GpuRenderer {
 
     /// Update camera uniforms in-place (caller should also encode a reset).
     pub fn set_camera(&mut self, camera: &Camera) {
+        self.curr_camera = *camera;
         let cam_fields = camera_to_uniform_fields(camera);
         self.uniforms.cam_origin_lens = cam_fields[0];
         self.uniforms.cam_lower_left = cam_fields[1];
@@ -2012,6 +2086,85 @@ impl GpuRenderer {
         self.uniforms.cam_vertical = cam_fields[3];
         self.uniforms.cam_u = cam_fields[4];
         self.uniforms.cam_v = cam_fields[5];
+    }
+
+    pub fn restir_enabled(&self) -> bool {
+        self.restir_enabled
+    }
+
+    pub fn restir_active(&self) -> bool {
+        self.restir_enabled && self.uniforms.light_count > 0 && self.uniforms.integrator != 0
+    }
+
+    pub fn set_restir(&mut self, enabled: bool) {
+        self.restir_enabled = enabled;
+        if enabled {
+            self.ensure_restir();
+        }
+    }
+
+    pub fn reset_restir_history(&mut self) {
+        if let Some(ref mut r) = self.restir {
+            r.history_valid = false;
+            r.prev_camera = self.curr_camera;
+            r.prev_sample_idx = 0;
+        }
+    }
+
+    pub fn set_prev_camera(&mut self, cam: &Camera) {
+        if let Some(ref mut r) = self.restir {
+            r.prev_camera = *cam;
+        }
+    }
+
+    fn init_restir(&self) -> GpuReSTIR {
+        let (gbufs, shadow_buf) = GpuReSTIR::allocate_shared_buffers(&self.device, self.width, self.height);
+        let mk_pt_bg = |buf: &wgpu::Buffer| {
+            Self::create_bind_group(
+                &self.device,
+                &self.bind_group_layout,
+                &self.uniform_buf,
+                self.nodes_buf.as_ref(),
+                self.bvh_indices_buf.as_ref(),
+                #[cfg(not(target_arch = "wasm32"))]
+                self.tlas.as_ref(),
+                &self.spheres_buf,
+                &self.tri_geoms_buf,
+                &self.tri_attribs_buf,
+                &self.scene_data_buf,
+                buf,
+                &self.stats_buf,
+                &self.env_view,
+                &self.atlas_view,
+            )
+        };
+        let pt_g0 = mk_pt_bg(&gbufs[0]);
+        let pt_g1 = mk_pt_bg(&gbufs[1]);
+        let pt_sh = mk_pt_bg(&shadow_buf);
+        GpuReSTIR::new(
+            &self.device,
+            self.width,
+            self.height,
+            &self.spheres_buf,
+            &self.tri_geoms_buf,
+            &self.scene_data_buf,
+            &self.accum_buf,
+            [pt_g0, pt_g1],
+            pt_sh,
+            gbufs,
+            shadow_buf,
+            &self.curr_camera,
+            self.uniforms.light_count,
+            self.uniforms.lights_offset,
+            self.uniforms.sphere_count,
+            self.uniforms.tri_count,
+        )
+    }
+
+    fn ensure_restir(&mut self) {
+        if self.restir.is_none() {
+            self.restir = Some(self.init_restir());
+        }
     }
 
     /// Update integrator uniform (`naive` / `nee` / `mis`).
@@ -2071,6 +2224,9 @@ impl GpuRenderer {
             &self.env_view,
             &self.atlas_view,
         );
+        if self.restir.is_some() {
+            self.restir = Some(self.init_restir());
+        }
     }
 
     /// Encode non-blocking accumulation + ray-counter clear into `encoder`.
@@ -2088,11 +2244,33 @@ impl GpuRenderer {
         samples: u32,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) -> u32 {
+        self.encode_samples_ex(encoder, samples, None, timestamp_writes)
+    }
+
+    /// Extended `encode_samples` that also accepts separate `restir_ts_writes` (only used when
+    /// ReSTIR DI is active and `cur_batch == 1`, so pass timestamps never interleave).
+    pub fn encode_samples_ex(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        samples: u32,
+        restir_ts_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) -> u32 {
+        if self.restir_active() {
+            return self.encode_samples_restir(
+                encoder,
+                samples,
+                restir_ts_writes,
+                timestamp_writes,
+            );
+        }
+
         let cur_batch = samples
             .clamp(1, self.batch_size.max(1))
             .min(MAX_DISPATCHES_PER_ENCODE);
         self.uniforms.sample_offset = self.total_samples;
         self.uniforms.batch_samples = 1;
+        self.uniforms.restir_flags = 0;
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&self.uniforms));
 
@@ -2161,6 +2339,390 @@ impl GpuRenderer {
         cur_batch
     }
 
+    fn encode_samples_restir(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        samples: u32,
+        restir_ts_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+        trace_ts_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) -> u32 {
+        self.ensure_restir();
+        let cam_moved = {
+            let r = self.restir.as_ref().unwrap();
+            (r.prev_camera.origin - self.curr_camera.origin).length() > 1e-9
+                || (r.prev_camera.at - self.curr_camera.at).length() > 1e-9
+                || (r.prev_camera.vfov_deg - self.curr_camera.vfov_deg).abs() > 1e-9
+                || (r.prev_camera.aperture - self.curr_camera.aperture).abs() > 1e-9
+        };
+        let max_batch = if cam_moved {
+            1
+        } else {
+            self.batch_size.max(1)
+        };
+        let cur_batch = samples
+            .clamp(1, max_batch)
+            .min(restir::MAX_RESTIR_SAMPLES_PER_ENCODE);
+
+        self.uniforms.sample_offset = self.total_samples;
+        self.uniforms.batch_samples = 1;
+        self.uniforms.restir_flags = 1;
+        self.queue
+            .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&self.uniforms));
+
+        let pt_params: Vec<[u32; 2]> = (0..cur_batch)
+            .map(|i| [self.total_samples + i, 1])
+            .collect();
+        self.queue
+            .write_buffer(&self.sample_params_buf, 0, bytemuck::cast_slice(&pt_params));
+        let pt_params_dst = std::mem::offset_of!(GpuUniforms, sample_offset) as u64;
+
+        let rows_pt = band_rows(self.width, self.height, self.max_pixels_per_dispatch);
+        let bands_pt = self.height.div_ceil(rows_pt).min(MAX_BANDS);
+        let pt_offsets: Vec<u32> = (0..bands_pt).map(|b| b * rows_pt).collect();
+        self.queue
+            .write_buffer(&self.band_offsets_buf, 0, bytemuck::cast_slice(&pt_offsets));
+        let pt_row_dst = std::mem::offset_of!(GpuUniforms, row_offset) as u64;
+
+        let r_ref = self.restir.as_mut().unwrap();
+        let restir_uni = r_ref.make_uniforms(
+            &self.curr_camera,
+            &r_ref.prev_camera,
+            self.uniforms.light_count,
+            self.uniforms.lights_offset,
+            self.uniforms.sphere_count,
+            self.uniforms.tri_count,
+        );
+        self.queue
+            .write_buffer(&r_ref.uniform_buf, 0, bytemuck::bytes_of(&restir_uni));
+
+        let (rows_r, bands_r) = r_ref.restir_band_layout();
+        let mut band_params = Vec::with_capacity(bands_r as usize);
+        let mut ray_counts = Vec::with_capacity(bands_r as usize * 3);
+        for b in 0..bands_r {
+            let off = b * rows_r;
+            let bh = rows_r.min(self.height - off);
+            let bpx = self.width * bh;
+            band_params.push([off, bh]);
+            ray_counts.push(bpx);
+            ray_counts.push(bpx * 2);
+            ray_counts.push(bpx * restir::RESTIR_SPATIAL_K * 2);
+        }
+        self.queue
+            .write_buffer(&r_ref.band_params_buf, 0, bytemuck::cast_slice(&band_params));
+        self.queue.write_buffer(
+            &self.restir_ray_counts_buf,
+            0,
+            bytemuck::cast_slice(&ray_counts),
+        );
+
+        let pt_band_params: Vec<[u32; 2]> = (0..bands_pt)
+            .map(|b| {
+                let off = b * rows_pt;
+                [off, rows_pt.min(self.height - off)]
+            })
+            .collect();
+        self.queue.write_buffer(
+            &r_ref.pt_band_params_buf,
+            0,
+            bytemuck::cast_slice(&pt_band_params),
+        );
+
+        let r_sample_params: Vec<[u32; 4]> = (0..cur_batch)
+            .map(|i| {
+                let sidx = self.total_samples + i;
+                let prev_s = if i == 0 { r_ref.prev_sample_idx } else { sidx - 1 };
+                let tvalid = u32::from(r_ref.history_valid || i > 0);
+                [sidx, prev_s, tvalid, 0]
+            })
+            .collect();
+        self.queue.write_buffer(
+            &r_ref.sample_params_buf,
+            0,
+            bytemuck::cast_slice(&r_sample_params),
+        );
+
+        let r_sample_dst = std::mem::offset_of!(restir::RestirUniforms, sample_idx) as u64;
+        let r_band_dst = std::mem::offset_of!(restir::RestirUniforms, row_offset) as u64;
+        let pt_ray_count_dst = std::mem::offset_of!(GpuUniforms, restir_ray_count) as u64;
+        let wg_x = self.width.div_ceil(8);
+
+        let split_ts = cur_batch == 1;
+        fn ts_opt<'a>(
+            t: &Option<wgpu::ComputePassTimestampWrites<'a>>,
+            begin: bool,
+            end: bool,
+        ) -> Option<wgpu::ComputePassTimestampWrites<'a>> {
+            t.as_ref().and_then(|tw| {
+                let b = if begin { tw.beginning_of_pass_write_index } else { None };
+                let e = if end { tw.end_of_pass_write_index } else { None };
+                (b.is_some() || e.is_some()).then_some(wgpu::ComputePassTimestampWrites {
+                    query_set: tw.query_set,
+                    beginning_of_pass_write_index: b,
+                    end_of_pass_write_index: e,
+                })
+            })
+        }
+
+        for i in 0..cur_batch {
+            let ping = r_ref.ping;
+            let tvalid = r_ref.history_valid || i > 0;
+
+            encoder.copy_buffer_to_buffer(
+                &self.sample_params_buf,
+                i as u64 * SAMPLE_PARAMS_STRIDE,
+                &self.uniform_buf,
+                pt_params_dst,
+                SAMPLE_PARAMS_STRIDE,
+            );
+            encoder.copy_buffer_to_buffer(
+                &r_ref.sample_params_buf,
+                i as u64 * 16,
+                &r_ref.uniform_buf,
+                r_sample_dst,
+                16,
+            );
+
+            // 1. Primary-hit G-buffer
+            for b in 0..bands_pt {
+                encoder.copy_buffer_to_buffer(
+                    &self.band_offsets_buf,
+                    b as u64 * 4,
+                    &self.uniform_buf,
+                    pt_row_dst,
+                    4,
+                );
+                let bh = rows_pt.min(self.height - b * rows_pt);
+                let begin = i == 0 && b == 0;
+                let ts = if split_ts {
+                    ts_opt(&restir_ts_writes, begin, false)
+                } else {
+                    ts_opt(&trace_ts_writes, begin, false)
+                };
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("restir-primary"),
+                    timestamp_writes: ts,
+                });
+                pass.set_pipeline(&self.restir_primary_pipeline);
+                pass.set_bind_group(0, &r_ref.pt_gbuffer_bgs[ping], &[]);
+                pass.dispatch_workgroups(wg_x, bh.div_ceil(4), 1);
+            }
+
+            // 2. Initial RIS candidates + 1 shadow ray per pixel
+            for b in 0..bands_r {
+                let bh = rows_r.min(self.height - b * rows_r);
+                let r_cnt = ray_counts[b as usize * 3];
+                encoder.copy_buffer_to_buffer(
+                    &r_ref.band_params_buf,
+                    b as u64 * 8,
+                    &r_ref.uniform_buf,
+                    r_band_dst,
+                    8,
+                );
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("restir-initial"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&r_ref.initial_pipeline);
+                    pass.set_bind_group(0, &r_ref.group_a_bgs[ping], &[]);
+                    pass.dispatch_workgroups(wg_x, bh.div_ceil(4), 1);
+                }
+                encoder.copy_buffer_to_buffer(
+                    &self.restir_ray_counts_buf,
+                    (b as u64 * 3) * 4,
+                    &self.uniform_buf,
+                    pt_ray_count_dst,
+                    4,
+                );
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("restir-shadow-init"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.restir_shadow_vis_pipeline);
+                    pass.set_bind_group(0, &r_ref.pt_shadow_bg, &[]);
+                    pass.dispatch_workgroups(r_cnt.div_ceil(64), 1, 1);
+                }
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("restir-apply-vis"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&r_ref.apply_vis_pipeline);
+                    pass.set_bind_group(0, &r_ref.group_a_bgs[ping], &[]);
+                    pass.dispatch_workgroups(wg_x, bh.div_ceil(4), 1);
+                }
+            }
+
+            // 3. Temporal reuse (B1 reprojection + Talbot MIS)
+            if tvalid {
+                for b in 0..bands_r {
+                    let bh = rows_r.min(self.height - b * rows_r);
+                    let r_cnt = ray_counts[b as usize * 3 + 1];
+                    encoder.copy_buffer_to_buffer(
+                        &r_ref.band_params_buf,
+                        b as u64 * 8,
+                        &r_ref.uniform_buf,
+                        r_band_dst,
+                        8,
+                    );
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("restir-temporal-prep"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(&r_ref.temporal_prep_pipeline);
+                        pass.set_bind_group(0, &r_ref.group_b_bgs[ping], &[]);
+                        pass.dispatch_workgroups(wg_x, bh.div_ceil(4), 1);
+                    }
+                    encoder.copy_buffer_to_buffer(
+                        &self.restir_ray_counts_buf,
+                        (b as u64 * 3 + 1) * 4,
+                        &self.uniform_buf,
+                        pt_ray_count_dst,
+                        4,
+                    );
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("restir-shadow-temporal"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(&self.restir_shadow_vis_pipeline);
+                        pass.set_bind_group(0, &r_ref.pt_shadow_bg, &[]);
+                        pass.dispatch_workgroups(r_cnt.div_ceil(64), 1, 1);
+                    }
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("restir-temporal-combine"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(&r_ref.temporal_combine_pipeline);
+                        pass.set_bind_group(0, &r_ref.group_b_bgs[ping], &[]);
+                        pass.dispatch_workgroups(wg_x, bh.div_ceil(4), 1);
+                    }
+                }
+            }
+
+            // 4. Spatial reuse (Pairwise MIS, k=4)
+            for b in 0..bands_r {
+                let bh = rows_r.min(self.height - b * rows_r);
+                let r_cnt = ray_counts[b as usize * 3 + 2];
+                encoder.copy_buffer_to_buffer(
+                    &r_ref.band_params_buf,
+                    b as u64 * 8,
+                    &r_ref.uniform_buf,
+                    r_band_dst,
+                    8,
+                );
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("restir-spatial-prep"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&r_ref.spatial_prep_pipeline);
+                    pass.set_bind_group(0, &r_ref.group_a_bgs[ping], &[]);
+                    pass.dispatch_workgroups(wg_x, bh.div_ceil(4), 1);
+                }
+                encoder.copy_buffer_to_buffer(
+                    &self.restir_ray_counts_buf,
+                    (b as u64 * 3 + 2) * 4,
+                    &self.uniform_buf,
+                    pt_ray_count_dst,
+                    4,
+                );
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("restir-shadow-spatial"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.restir_shadow_vis_pipeline);
+                    pass.set_bind_group(0, &r_ref.pt_shadow_bg, &[]);
+                    pass.dispatch_workgroups(r_cnt.div_ceil(64), 1, 1);
+                }
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("restir-spatial-combine"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&r_ref.spatial_combine_pipeline);
+                    pass.set_bind_group(0, &r_ref.group_a_bgs[ping], &[]);
+                    pass.dispatch_workgroups(wg_x, bh.div_ceil(4), 1);
+                }
+            }
+
+            // 5. Shade primary DI + indirect path tracer + Welford accum finish
+            for b in 0..bands_pt {
+                let bh = rows_pt.min(self.height - b * rows_pt);
+                encoder.copy_buffer_to_buffer(
+                    &r_ref.pt_band_params_buf,
+                    b as u64 * 8,
+                    &r_ref.uniform_buf,
+                    r_band_dst,
+                    8,
+                );
+                encoder.copy_buffer_to_buffer(
+                    &self.band_offsets_buf,
+                    b as u64 * 4,
+                    &self.uniform_buf,
+                    pt_row_dst,
+                    4,
+                );
+                {
+                    let ts = if split_ts && b + 1 == bands_pt {
+                        ts_opt(&restir_ts_writes, false, true)
+                    } else {
+                        None
+                    };
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("restir-shade-primary"),
+                        timestamp_writes: ts,
+                    });
+                    pass.set_pipeline(&r_ref.shade_primary_pipeline);
+                    pass.set_bind_group(0, &r_ref.group_c_bgs[ping], &[]);
+                    pass.dispatch_workgroups(wg_x, bh.div_ceil(4), 1);
+                }
+                {
+                    let ts = if split_ts {
+                        ts_opt(&trace_ts_writes, b == 0, false)
+                    } else {
+                        None
+                    };
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("pathtracer-restir"),
+                        timestamp_writes: ts,
+                    });
+                    pass.set_pipeline(&self.pipeline);
+                    pass.set_bind_group(0, &self.bind_group, &[]);
+                    pass.dispatch_workgroups(wg_x, bh.div_ceil(4), 1);
+                }
+                {
+                    let last = i + 1 == cur_batch && b + 1 == bands_pt;
+                    let ts = if split_ts {
+                        ts_opt(&trace_ts_writes, false, b + 1 == bands_pt)
+                    } else {
+                        ts_opt(&trace_ts_writes, false, last)
+                    };
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("restir-finish-accum"),
+                        timestamp_writes: ts,
+                    });
+                    pass.set_pipeline(&r_ref.finish_accum_pipeline);
+                    pass.set_bind_group(0, &r_ref.group_c_bgs[ping], &[]);
+                    pass.dispatch_workgroups(wg_x, bh.div_ceil(4), 1);
+                }
+            }
+
+            r_ref.ping = 1 - ping;
+            r_ref.history_valid = true;
+            r_ref.prev_camera = self.curr_camera;
+            r_ref.prev_sample_idx = self.total_samples + i;
+        }
+
+        self.total_samples += cur_batch;
+        self.uniforms.sample_offset = self.total_samples;
+        cur_batch
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[allow(dead_code)]
     pub fn reset_camera(&mut self, camera: &Camera) {
@@ -2183,6 +2745,27 @@ impl GpuRenderer {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn render_samples(&mut self, samples: u32) {
+        if self.restir_active() {
+            let mut remaining = samples;
+            let rows = band_rows(self.width, self.height, self.max_pixels_per_dispatch);
+            let bands = self.height.div_ceil(rows);
+            let batch = if bands > 1 { 1 } else { self.batch_size.min(4) };
+            while remaining > 0 {
+                let cur = remaining.min(batch);
+                let mut encoder =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("restir-offline-encoder"),
+                        });
+                let done = self.encode_samples_restir(&mut encoder, cur, None, None);
+                self.queue.submit(Some(encoder.finish()));
+                let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+                remaining -= done;
+            }
+            self.uniforms.row_offset = 0;
+            return;
+        }
+        self.uniforms.restir_flags = 0;
         let mut remaining = samples;
         let wg_x = self.width.div_ceil(8);
         // Big frames are split into horizontal bands (separate submissions) so no single
@@ -3687,5 +4270,146 @@ mod tests {
             checked += 1;
         }
         assert!(checked >= 6, "expected >= 6 .rtscene bundles in web/dist/scenes");
+    }
+
+    #[test]
+    fn gpu_many_lights_matches_cpu_statistically() {
+        let (w, h) = (96usize, 54usize);
+        let scene = crate::scene::many_lights_scene(AccelMode::Bvh4);
+        let cam = crate::scene::many_lights_camera(w as f64 / h as f64);
+        assert_cpu_gpu_match("many-lights", &scene, &cam, (w, h), 512, 8, 0.04);
+    }
+
+    #[test]
+    fn gpu_restir_converges_to_mis_on_cornell_mesh_and_many_lights() {
+        let (w, h) = (64usize, 36usize);
+        let aspect = w as f64 / h as f64;
+        let mean_rgb = |img: &[Color]| {
+            let sum = img.iter().copied().fold(Color::default(), |a, b| a + b);
+            sum / img.len() as f64
+        };
+
+        for (name, scene, cam, mis_spp, restir_spp, tol) in [
+            (
+                "cornell-mesh",
+                cornell_mesh_scene(AccelMode::Bvh2),
+                cornell_mesh_camera(aspect),
+                512u32,
+                64u32,
+                0.015,
+            ),
+            (
+                "many-lights",
+                crate::scene::many_lights_scene(AccelMode::Bvh2),
+                crate::scene::many_lights_camera(aspect),
+                2048u32,
+                128u32,
+                0.025,
+            ),
+        ] {
+            let Ok(mut gpu_mis) = GpuRenderer::new(&scene, &cam, w as u32, h as u32) else {
+                eprintln!("skipping gpu_restir_converges_to_mis: no GPU adapter");
+                return;
+            };
+            gpu_mis.set_depth(8);
+            gpu_mis.render_samples(mis_spp);
+            let mis_img = gpu_mis.read_image();
+
+            let Ok(mut gpu_restir) = GpuRenderer::new(&scene, &cam, w as u32, h as u32) else {
+                return;
+            };
+            gpu_restir.set_depth(8);
+            gpu_restir.set_restir(true);
+            gpu_restir.render_samples(restir_spp);
+            let restir_img = gpu_restir.read_image();
+
+            let m_mis = mean_rgb(&mis_img);
+            let m_res = mean_rgb(&restir_img);
+            let diff = (m_mis - m_res).length();
+            eprintln!(
+                "[restir-gpu] {name}: MIS({mis_spp} spp) mean={m_mis:?}, ReSTIR({restir_spp} spp) mean={m_res:?}, diff={diff:.5}"
+            );
+            assert!(
+                diff < tol,
+                "{name}: GPU ReSTIR mean {m_res:?} diverged from MIS mean {m_mis:?} (diff={diff:.5} >= {tol})"
+            );
+            assert!(gpu_restir.total_rays() > 0);
+        }
+    }
+
+    #[test]
+    fn gpu_restir_banded_matches_unbanded() {
+        let (w, h) = (64u32, 36u32);
+        let scene = crate::scene::many_lights_scene(AccelMode::Bvh2);
+        let cam = crate::scene::many_lights_camera(w as f64 / h as f64);
+
+        let Ok(mut unbanded) = GpuRenderer::new(&scene, &cam, w, h) else {
+            return;
+        };
+        unbanded.set_depth(4);
+        unbanded.set_restir(true);
+        unbanded.render_samples(8);
+        let img_a = unbanded.read_image();
+
+        let Ok(mut b1) = GpuRenderer::new(&scene, &cam, w, h) else {
+            return;
+        };
+        b1.set_depth(4);
+        b1.set_batch_size(1);
+        b1.set_restir(true);
+        b1.render_samples(8);
+        let img_b1 = b1.read_image();
+
+        let Ok(mut banded) = GpuRenderer::new(&scene, &cam, w, h) else {
+            return;
+        };
+        banded.set_depth(4);
+        banded.set_max_pixels_per_dispatch(512);
+        banded.set_restir(true);
+        banded.render_samples(8);
+        let img_b = banded.read_image();
+
+        let diff_batch = img_a
+            .iter()
+            .zip(img_b1.iter())
+            .map(|(&a, &b)| (a - b).length())
+            .fold(0.0f64, f64::max);
+        let diff_band = img_b1
+            .iter()
+            .zip(img_b.iter())
+            .map(|(&a, &b)| (a - b).length())
+            .fold(0.0f64, f64::max);
+        assert!(diff_band < 1e-4, "ReSTIR banded vs unbanded mismatch: {diff_band}");
+        assert!(diff_batch < 1e-4, "ReSTIR batch4 vs batch1 mismatch: {diff_batch}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn gpu_restir_hwrt_matches_flat() {
+        TEST_TRAVERSAL_OVERRIDE.with(|c| c.set(Some(TraversalMode::HardwareRt)));
+        let (w, h) = (64u32, 36u32);
+        let scene = crate::scene::many_lights_scene(AccelMode::None);
+        let cam = crate::scene::many_lights_camera(w as f64 / h as f64);
+        let hw_res = GpuRenderer::new(&scene, &cam, w, h);
+        TEST_TRAVERSAL_OVERRIDE.with(|c| c.set(None));
+        let Ok(mut gpu_hw) = hw_res else {
+            eprintln!("skipping gpu_restir_hwrt_matches_flat: HWRT unsupported");
+            return;
+        };
+        gpu_hw.set_depth(6);
+        gpu_hw.set_restir(true);
+        gpu_hw.render_samples(64);
+        let hw_img = gpu_hw.read_image();
+
+        let scene_sw = crate::scene::many_lights_scene(AccelMode::Bvh2);
+        let mut gpu_sw = GpuRenderer::new(&scene_sw, &cam, w, h).unwrap();
+        gpu_sw.set_depth(6);
+        gpu_sw.set_restir(true);
+        gpu_sw.render_samples(64);
+        let sw_img = gpu_sw.read_image();
+
+        let mean = |img: &[Color]| img.iter().copied().fold(Color::default(), |a, b| a + b) / img.len() as f64;
+        let diff = (mean(&hw_img) - mean(&sw_img)).length();
+        assert!(diff < 0.03, "ReSTIR HWRT vs flat mean diff {diff}");
     }
 }

@@ -168,6 +168,7 @@ pub struct ViewerLogic {
     pub initial_integrator: Integrator,
     pub denoiser_enabled: bool,
     pub temporal_enabled: bool,
+    pub restir_enabled: bool,
     pub exposure_ev: f32,
     pub initial_exposure_ev: f32,
     pub tonemap_mode: TonemapMode,
@@ -193,6 +194,7 @@ impl ViewerLogic {
             initial_integrator: integrator,
             denoiser_enabled,
             temporal_enabled: true,
+            restir_enabled: false,
             exposure_ev,
             initial_exposure_ev: exposure_ev,
             tonemap_mode,
@@ -212,6 +214,11 @@ impl ViewerLogic {
             }
             ViewerAction::ToggleTemporal => {
                 self.temporal_enabled = !self.temporal_enabled;
+            }
+            ViewerAction::ToggleRestir => {
+                self.restir_enabled = !self.restir_enabled;
+                self.needs_reset = true;
+                self.hard_reset = true;
             }
             ViewerAction::SetIntegrator(next) => {
                 if self.integrator != next {

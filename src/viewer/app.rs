@@ -18,6 +18,7 @@ pub struct ViewerConfig {
     pub integrator: Integrator,
     pub denoiser: bool,
     pub temporal: bool,
+    pub restir: bool,
     pub exposure_ev: f32,
     pub tonemap_mode: TonemapMode,
     pub max_depth: u32,
@@ -32,6 +33,7 @@ impl Default for ViewerConfig {
             integrator: Integrator::Mis,
             denoiser: false,
             temporal: true,
+            restir: false,
             exposure_ev: 0.0,
             tonemap_mode: TonemapMode::Aces,
             max_depth: 30,
@@ -45,6 +47,7 @@ impl Default for ViewerConfig {
 pub struct FrameReport {
     pub fps: f64,
     pub ms_per_frame: f64,
+    pub gpu_restir_ms: Option<f64>,
     pub gpu_trace_ms: Option<f64>,
     pub gpu_temporal_ms: Option<f64>,
     pub gpu_denoise_ms: Option<f64>,
@@ -54,6 +57,7 @@ pub struct FrameReport {
     pub total_rays: u64,
     pub denoiser_enabled: bool,
     pub temporal_enabled: bool,
+    pub restir_enabled: bool,
     pub integrator: Integrator,
     pub orbit_mode: bool,
     pub window_title: String,
@@ -63,6 +67,7 @@ struct ReadbackSlot {
     buf: wgpu::Buffer,
     in_flight: bool,
     ready: Arc<AtomicBool>,
+    restir_pair: Option<usize>,
     trace_pair: Option<usize>,
     temporal_pair: Option<usize>,
     denoise_pair: Option<usize>,
@@ -84,6 +89,7 @@ impl ReadbackSlot {
             buf,
             in_flight: false,
             ready: Arc::new(AtomicBool::new(false)),
+            restir_pair: None,
             trace_pair: None,
             temporal_pair: None,
             denoise_pair: None,
@@ -120,17 +126,17 @@ impl TimestampProfiler {
         let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
             label: Some("viewer-timestamps"),
             ty: wgpu::QueryType::Timestamp,
-            count: 6,
+            count: 8,
         });
         let resolve_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewer-ts-resolve"),
-            size: 48,
+            size: 64,
             usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let slots = [
-            ReadbackSlot::new(device, "viewer-ts-readback-0", 48),
-            ReadbackSlot::new(device, "viewer-ts-readback-1", 48),
+            ReadbackSlot::new(device, "viewer-ts-readback-0", 64),
+            ReadbackSlot::new(device, "viewer-ts-readback-1", 64),
         ];
         Some(Self {
             query_set,
@@ -164,6 +170,7 @@ pub struct ViewerApp {
     prev_total_rays: u64,
     last_total_rays: u64,
     ema_mrays: f64,
+    last_gpu_restir_ms: Option<f64>,
     last_gpu_trace_ms: Option<f64>,
     last_gpu_temporal_ms: Option<f64>,
     last_gpu_denoise_ms: Option<f64>,
@@ -239,6 +246,7 @@ impl ViewerApp {
             GpuRenderer::from_device(device, queue, adapter_name, scene, initial_camera, width, height)?;
         renderer.set_depth(config.max_depth);
         renderer.set_integrator(config.integrator);
+        renderer.set_restir(config.restir);
         // Per-frame sample cap: the adaptive maximum, or a larger fixed rays-per-pixel value.
         renderer.set_batch_size(
             config
@@ -277,6 +285,7 @@ impl ViewerApp {
             pacer,
         );
         logic.temporal_enabled = config.temporal;
+        logic.restir_enabled = config.restir;
 
         Ok(Self {
             renderer,
@@ -314,6 +323,7 @@ impl ViewerApp {
             focus_slot_spp: 0,
             focus_slot_generation: 0,
             focus_slot_pixel: (0, 0),
+            last_gpu_restir_ms: None,
             last_gpu_trace_ms: None,
             last_gpu_temporal_ms: None,
             last_gpu_denoise_ms: None,
@@ -442,6 +452,18 @@ impl ViewerApp {
         if !enabled {
             self.history_valid = false;
             self.in_temporal_motion = false;
+        }
+    }
+
+    pub fn restir_enabled(&self) -> bool {
+        self.logic.restir_enabled
+    }
+
+    pub fn set_restir(&mut self, enabled: bool) {
+        if self.logic.restir_enabled != enabled {
+            self.logic.restir_enabled = enabled;
+            self.logic.needs_reset = true;
+            self.logic.hard_reset = true;
         }
     }
 
@@ -610,6 +632,14 @@ impl ViewerApp {
                     };
                     {
                         let words: &[u64] = bytemuck::cast_slice(&view);
+                        if let Some(p) = slot.restir_pair {
+                            if words[p + 1] >= words[p] {
+                                let ns = (words[p + 1] - words[p]) as f64 * ts.period_ns;
+                                self.last_gpu_restir_ms = Some(ns * 1e-6);
+                            }
+                        } else {
+                            self.last_gpu_restir_ms = None;
+                        }
                         if let Some(p) = slot.trace_pair {
                             if words[p + 1] >= words[p] {
                                 let ns = (words[p + 1] - words[p]) as f64 * ts.period_ns;
@@ -673,9 +703,10 @@ impl ViewerApp {
                         self.win_rays += total - self.prev_total_rays;
                         self.win_secs += slot_dt;
                         // Synchronous timing: every snapshot is exact (per-frame smoothing).
-                        // Asynchronous: first estimate immediately, then >= 0.5 s windows.
+                        // Asynchronous: >= 0.5 s windows only (a first-frame stall would
+                        // otherwise publish a wildly inflated first estimate).
                         let (min_window, keep) = if self.sync_timing { (0.0, 0.75) } else { (0.5, 0.5) };
-                        if self.win_secs >= min_window || self.ema_mrays == 0.0 {
+                        if self.win_secs >= min_window {
                             let window_mrays = self.win_rays as f64 / (self.win_secs * 1e6);
                             self.ema_mrays = if self.ema_mrays > 0.0 {
                                 self.ema_mrays * keep + window_mrays * (1.0 - keep)
@@ -727,8 +758,10 @@ impl ViewerApp {
             self.history_valid = false;
             self.in_temporal_motion = false;
             self.temporal.encode_clear(&mut encoder);
+            self.renderer.set_restir(self.logic.restir_enabled);
             self.renderer.set_camera(&curr_cam);
             self.renderer.set_integrator(self.logic.integrator);
+            self.renderer.reset_restir_history();
             self.renderer.encode_reset(&mut encoder);
             self.generation += 1;
             self.stats_dt_pending_ms = 0.0;
@@ -753,6 +786,8 @@ impl ViewerApp {
                 self.history_valid = false;
                 self.in_temporal_motion = false;
             }
+            self.renderer.set_restir(self.logic.restir_enabled);
+            self.renderer.set_prev_camera(&self.prev_camera);
             self.renderer.set_camera(&curr_cam);
             self.renderer.set_integrator(self.logic.integrator);
             self.renderer.encode_reset(&mut encoder);
@@ -802,7 +837,29 @@ impl ViewerApp {
             .as_ref()
             .is_some_and(|ts| !ts.slots[slot_idx].in_flight);
         let mut next_q = 0u32;
-        let trace_pair = (ts_can_write && self.trace_enabled).then(|| {
+        let remaining = self
+            .target_spp
+            .map(|t| t.saturating_sub(self.renderer.total_samples()))
+            .unwrap_or(u32::MAX);
+        let requested_spp = requested_spp.min(remaining);
+        let effective_spp = if self.trace_enabled && requested_spp > 0 {
+            requested_spp
+                .clamp(1, self.renderer.max_batch_size().max(1))
+                .min(64)
+        } else {
+            0
+        };
+        let restir_pair = (ts_can_write
+            && self.trace_enabled
+            && requested_spp > 0
+            && self.renderer.restir_active()
+            && effective_spp == 1)
+            .then(|| {
+                let p = next_q as usize;
+                next_q += 2;
+                p
+            });
+        let trace_pair = (ts_can_write && self.trace_enabled && requested_spp > 0).then(|| {
             let p = next_q as usize;
             next_q += 2;
             p
@@ -818,6 +875,13 @@ impl ViewerApp {
             p
         });
 
+        let ts_restir_writes = self.timestamps.as_ref().zip(restir_pair).map(|(ts, p)| {
+            wgpu::ComputePassTimestampWrites {
+                query_set: &ts.query_set,
+                beginning_of_pass_write_index: Some(p as u32),
+                end_of_pass_write_index: Some((p + 1) as u32),
+            }
+        });
         let ts_trace_writes = self.timestamps.as_ref().zip(trace_pair).map(|(ts, p)| {
             wgpu::ComputePassTimestampWrites {
                 query_set: &ts.query_set,
@@ -825,16 +889,13 @@ impl ViewerApp {
                 end_of_pass_write_index: Some((p + 1) as u32),
             }
         });
-        // Render-to-target: only trace the samples still missing, then stop tracing (the
-        // display and denoiser keep presenting the finished image).
-        let remaining = self
-            .target_spp
-            .map(|t| t.saturating_sub(self.renderer.total_samples()))
-            .unwrap_or(u32::MAX);
-        let requested_spp = requested_spp.min(remaining);
         let spp_this_frame = if self.trace_enabled && requested_spp > 0 {
-            self.renderer
-                .encode_samples(&mut encoder, requested_spp, ts_trace_writes)
+            self.renderer.encode_samples_ex(
+                &mut encoder,
+                requested_spp,
+                ts_restir_writes,
+                ts_trace_writes,
+            )
         } else {
             0
         };
@@ -932,6 +993,7 @@ impl ViewerApp {
                     0,
                     (next_q as u64) * 8,
                 );
+                ts.slots[slot_idx].restir_pair = restir_pair;
                 ts.slots[slot_idx].trace_pair = trace_pair;
                 ts.slots[slot_idx].temporal_pair = temporal_pair;
                 ts.slots[slot_idx].denoise_pair = denoise_pair;
@@ -1010,6 +1072,10 @@ impl ViewerApp {
         #[cfg(target_arch = "wasm32")]
         let _ = wait_for_gpu;
 
+        let combined_trace_ms = match (self.last_gpu_trace_ms, self.last_gpu_restir_ms) {
+            (Some(t), Some(r)) => Some(t + r),
+            (t, _) => t,
+        };
         let denoise_plus_temp = match (self.last_gpu_denoise_ms, self.last_gpu_temporal_ms) {
             (Some(d), Some(t)) => Some(d + t),
             (d, _) => d,
@@ -1017,7 +1083,7 @@ impl ViewerApp {
         self.logic.pacer.record_frame(
             spp_this_frame,
             frame_dt_ms,
-            self.last_gpu_trace_ms,
+            combined_trace_ms,
             denoise_plus_temp,
             denoiser_on,
             wait_for_gpu && cfg!(not(target_arch = "wasm32")),
@@ -1043,14 +1109,20 @@ impl ViewerApp {
         } else {
             "OFF"
         };
+        let restir_str = if self.logic.restir_enabled {
+            " | ReSTIR"
+        } else {
+            ""
+        };
         let window_title = format!(
-            "raytracer-rs | {} | {:.1} fps ({:.2} ms/frame) | {} spp | {:.1} Mrays/s | Denoise: {} | {} | {}",
-            self.scene_name, fps, ms, spp_acc, self.ema_mrays, den_str, int_str, mode_str
+            "raytracer-rs | {} | {:.1} fps ({:.2} ms/frame) | {} spp | {:.1} Mrays/s | Denoise: {} | {} | {}{}",
+            self.scene_name, fps, ms, spp_acc, self.ema_mrays, den_str, int_str, mode_str, restir_str
         );
 
         FrameReport {
             fps,
             ms_per_frame: ms,
+            gpu_restir_ms: self.last_gpu_restir_ms,
             gpu_trace_ms: self.last_gpu_trace_ms,
             gpu_temporal_ms: self.last_gpu_temporal_ms,
             gpu_denoise_ms: self.last_gpu_denoise_ms,
@@ -1060,6 +1132,7 @@ impl ViewerApp {
             total_rays: self.last_total_rays,
             denoiser_enabled: denoiser_on,
             temporal_enabled: self.logic.temporal_enabled,
+            restir_enabled: self.logic.restir_enabled,
             integrator: self.logic.integrator,
             orbit_mode: self.logic.camera.orbit_mode,
             window_title,

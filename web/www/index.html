@@ -69,6 +69,7 @@
                   <option value="demo">Demo Spheres (built-in)</option>
                   <option value="cornell">Cornell Box (Spheres, built-in)</option>
                   <option value="cornell-mesh">Cornell Box (Mesh, built-in)</option>
+                  <option value="many-lights">Many Lights — 560 lights (built-in)</option>
                   <option value="materials">GGX Materials (HDRI, 1.4 MB)</option>
                   <option value="bunny">Stanford Bunny — 144k tris, 4.7 MB</option>
                   <option value="breakfast_room">Breakfast Room — 270k tris, 5.4 MB</option>
@@ -151,8 +152,12 @@
               <label for="temporal-toggle">Temporal</label>
               <input type="checkbox" id="temporal-toggle" class="switch" role="switch" checked />
             </div>
+            <div class="row">
+              <label for="restir-toggle">ReSTIR</label>
+              <input type="checkbox" id="restir-toggle" class="switch" role="switch" />
+            </div>
           </div>
-          <p class="group-footer">Rays per pixel sets how many light paths each pixel traces every frame: more rays clean up the image faster at a lower frame rate. Max bounces limits how often light reflects; glass and indirect light need more. MIS combines light and material sampling; the denoiser and temporal reprojection clean up low sample counts and camera motion.</p>
+          <p class="group-footer">Rays per pixel sets how many light paths each pixel traces every frame: more rays clean up the image faster at a lower frame rate. Max bounces limits how often light reflects; glass and indirect light need more. MIS combines light and material sampling; ReSTIR DI resamples direct lights spatiotemporally for many-light scenes; the denoiser and temporal reprojection clean up low sample counts and camera motion.</p>
         </section>
 
         <section class="group">
@@ -250,6 +255,7 @@
             <div class="row"><span>Fly / orbit mode</span><span><kbd>O</kbd></span></div>
             <div class="row"><span>Denoiser</span><span><kbd>F</kbd></span></div>
             <div class="row"><span>Temporal</span><span><kbd>T</kbd></span></div>
+            <div class="row"><span>ReSTIR DI</span><span><kbd>L</kbd></span></div>
             <div class="row"><span>Light sampling</span><span><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd></span></div>
             <div class="row"><span>Exposure</span><span><kbd>+</kbd><kbd>−</kbd></span></div>
             <div class="row"><span>Aperture</span><span><kbd>[</kbd><kbd>]</kbd></span></div>

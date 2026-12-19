@@ -11,6 +11,7 @@ pub fn map_dom_key(code: &str) -> Option<Key> {
         "KeyO" => Some(Key::O),
         "KeyF" => Some(Key::F),
         "KeyT" => Some(Key::T),
+        "KeyL" => Some(Key::L),
         "Digit1" | "Numpad1" => Some(Key::Key1),
         "Digit2" | "Numpad2" => Some(Key::Key2),
         "Digit3" | "Numpad3" => Some(Key::Key3),

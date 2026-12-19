@@ -9,11 +9,13 @@ use raytracer_rs::hdr::EnvMap;
 use raytracer_rs::image::{
     compare_ppm_bytes, parse_pfm, parse_ppm, to_rgb, write_pfm, write_pfm_file,
 };
+use raytracer_rs::restir::{render_cpu_restir, render_cpu_restir_with_aovs};
 use raytracer_rs::scene::{
     cornell_camera, cornell_diffuse_scene, cornell_mesh_camera, cornell_mesh_scene,
     cornell_scene, demo_camera, demo_scene, diffuse_env_camera, diffuse_env_scene, field_camera,
-    field_scene, load_scene_file, materials_camera, materials_scene, render_cpu,
-    render_cpu_with_aovs, Accel, AccelMode, Camera, ExportConfig, Integrator, Scene,
+    field_scene, load_scene_file, many_lights_camera, many_lights_scene, materials_camera,
+    materials_scene, render_cpu, render_cpu_with_aovs, Accel, AccelMode, Camera, ExportConfig,
+    Integrator, Scene,
 };
 use raytracer_rs::vec3::Color;
 #[cfg(feature = "gpu")]
@@ -58,6 +60,15 @@ struct Args {
     denoise: DenoiseMode,
     aov_out: Option<String>,
     firefly_threshold: Option<f64>,
+    restir: bool,
+}
+
+fn parse_on_off(flag: &str, val: &str) -> bool {
+    match val {
+        "on" | "true" | "1" => true,
+        "off" | "false" | "0" => false,
+        other => panic!("unknown {flag} value {other} (use on or off)"),
+    }
 }
 
 fn parse_aspect(val: &str) -> f64 {
@@ -167,6 +178,7 @@ fn parse_args() -> Args {
     let mut denoise = DenoiseMode::None;
     let mut aov_out = None;
     let mut firefly_threshold = None;
+    let mut restir = false;
 
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -230,6 +242,7 @@ fn parse_args() -> Args {
             }
             "--export-scene" => export_scene = Some(val.clone()),
             "--denoise" => denoise = parse_denoise(val),
+            "--restir" => restir = parse_on_off("--restir", val),
             "--aov-out" => aov_out = Some(val.clone()),
             "--firefly-threshold" => {
                 let k: f64 = val.parse().expect("firefly-threshold must be a number");
@@ -269,6 +282,7 @@ fn parse_args() -> Args {
         denoise,
         aov_out,
         firefly_threshold,
+        restir,
     }
 }
 
@@ -453,9 +467,10 @@ fn load_configured_scene(
                 "cornell-diffuse" => (cornell_diffuse_scene(scene_accel), cornell_camera(aspect)),
                 "cornell-mesh" => (cornell_mesh_scene(scene_accel), cornell_mesh_camera(aspect)),
                 "materials" => (materials_scene(scene_accel), materials_camera(aspect)),
+                "many-lights" => (many_lights_scene(scene_accel), many_lights_camera(aspect)),
                 "diffuse-env" => (diffuse_env_scene(scene_accel), diffuse_env_camera(aspect)),
                 other => panic!(
-                    "unknown scene {other} (use demo, field, cornell, cornell-diffuse, cornell-mesh, materials, or diffuse-env)"
+                    "unknown scene {other} (use demo, field, cornell, cornell-diffuse, cornell-mesh, materials, many-lights, or diffuse-env)"
                 ),
             };
             (sc, cm, None, 1.0, scene_name.to_string(), None)
@@ -502,6 +517,7 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
     let mut no_dof = false;
     let mut denoise = false;
     let mut temporal = true;
+    let mut restir = false;
     let mut exposure_ev: Option<f32> = None;
     #[cfg(feature = "gpu")]
     let mut tonemap = TonemapMode::Aces;
@@ -570,6 +586,7 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
                     other => panic!("unknown temporal mode {other} (use on/off)"),
                 };
             }
+            "--restir" => restir = parse_on_off("--restir", val),
             "--exposure" => exposure_ev = Some(val.parse().expect("exposure must be a number")),
             "--tonemap" => {
                 #[cfg(feature = "gpu")]
@@ -620,7 +637,7 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
     {
         let _ = (
             depth, scene_name, scene_file, spheres, integrator, env, env_intensity, no_dof,
-            denoise, temporal, exposure_ev, fixed_spp, max_spp, frames, script, flythrough,
+            denoise, temporal, restir, exposure_ev, fixed_spp, max_spp, frames, script, flythrough,
             out_dir_opt, pfm_out, pfm_dir, aspect_ratio,
         );
         eprintln!(
@@ -652,6 +669,7 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
             integrator,
             denoiser: denoise,
             temporal,
+            restir,
             exposure_ev: exposure_ev.unwrap_or_else(|| scene_exposure.unwrap_or(0.0) as f32),
             tonemap_mode: tonemap,
             max_depth: depth,
@@ -833,20 +851,27 @@ fn main() -> std::io::Result<()> {
         Backend::Cpu => {
             if args.denoise == DenoiseMode::None && args.aov_out.is_none() {
                 let t0 = Instant::now();
-                let (pixels, total_rays) =
-                    render_cpu(&scene, &cam, w, h, args.samples, args.depth, args.threads);
+                let (pixels, total_rays) = if args.restir {
+                    render_cpu_restir(&scene, &cam, w, h, args.samples, args.depth, args.threads)
+                } else {
+                    render_cpu(&scene, &cam, w, h, args.samples, args.depth, args.threads)
+                };
                 (pixels, total_rays, t0.elapsed(), args.threads.to_string())
             } else {
                 let t0 = Instant::now();
-                let (aovs, total_rays) = render_cpu_with_aovs(
-                    &scene,
-                    &cam,
-                    w,
-                    h,
-                    args.samples,
-                    args.depth,
-                    args.threads,
-                );
+                let (aovs, total_rays) = if args.restir {
+                    render_cpu_restir_with_aovs(
+                        &scene,
+                        &cam,
+                        w,
+                        h,
+                        args.samples,
+                        args.depth,
+                        args.threads,
+                    )
+                } else {
+                    render_cpu_with_aovs(&scene, &cam, w, h, args.samples, args.depth, args.threads)
+                };
                 let render_elapsed = t0.elapsed();
                 if let Some(ref prefix) = args.aov_out {
                     write_aovs(prefix, &aovs)?;
@@ -877,6 +902,7 @@ fn main() -> std::io::Result<()> {
                         std::process::exit(1);
                     });
                 gpu.set_depth(args.depth);
+                gpu.set_restir(args.restir);
                 let setup_elapsed = t_setup.elapsed();
                 let accel_mb = gpu.accel_memory_bytes() as f64 / (1024.0 * 1024.0);
                 eprintln!(
