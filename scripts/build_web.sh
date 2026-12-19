@@ -59,6 +59,8 @@ cp "${ROOT_DIR}/web/www/index.html" "${DIST_DIR}/"
 cp "${ROOT_DIR}/web/www/style.css" "${DIST_DIR}/"
 cp "${ROOT_DIR}/web/www/app.js" "${DIST_DIR}/"
 cp "${ROOT_DIR}/web/www/worker.js" "${DIST_DIR}/"
+cp "${ROOT_DIR}/web/www/diag.html" "${DIST_DIR}/"
+cp "${ROOT_DIR}/web/www/diag.js" "${DIST_DIR}/"
 
 BUNNY_OBJ="${ROOT_DIR}/assets/bunny/bunny.obj"
 if [ ! -f "${BUNNY_OBJ}" ]; then

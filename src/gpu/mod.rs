@@ -688,11 +688,15 @@ impl GpuRenderer {
             );
         }
 
+        // Exact upper bound on inner-node visits per traversal (each node at most once);
+        // the shader uses it as a loop watchdog and as an index bound.
+        let node_count = flat.nodes.len().max(1) as u32;
         let wgsl_src = format!(
-            "const HAS_TRIS: bool = {};\nconst HAS_ALPHA: bool = {};\nconst STACK_SIZE: u32 = {}u;\n{}",
+            "const HAS_TRIS: bool = {};\nconst HAS_ALPHA: bool = {};\nconst STACK_SIZE: u32 = {}u;\nconst NODE_COUNT: u32 = {}u;\n{}",
             !scene.tri_geoms.is_empty(),
             has_alpha,
             stack_size,
+            node_count,
             include_str!("pathtracer.wgsl")
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {

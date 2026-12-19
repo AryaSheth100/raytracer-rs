@@ -153,6 +153,9 @@ pub struct ViewerApp {
     /// `Queue::on_submitted_work_done`). Used for backpressure so a slow GPU never
     /// accumulates an ever-growing queue of path-tracing work.
     frames_in_flight: Arc<AtomicU32>,
+    /// When false, frames skip the path-tracing dispatches (display/denoise only).
+    /// Used by the web diagnostics to isolate which GPU stage misbehaves.
+    trace_enabled: bool,
 }
 
 /// Frames allowed in flight before the viewer stops submitting new path-tracing work.
@@ -221,6 +224,7 @@ impl ViewerApp {
             last_total_rays: 0,
             ema_mrays: 0.0,
             frames_in_flight: Arc::new(AtomicU32::new(0)),
+            trace_enabled: true,
             last_gpu_trace_ms: None,
             last_gpu_denoise_ms: None,
         })
@@ -287,6 +291,17 @@ impl ViewerApp {
 
     pub fn set_integrator(&mut self, integrator: Integrator) {
         self.logic.apply_action(ViewerAction::SetIntegrator(integrator));
+    }
+
+    /// Enable/disable the path-tracing dispatches (diagnostics).
+    pub fn set_trace_enabled(&mut self, enabled: bool) {
+        self.trace_enabled = enabled;
+    }
+
+    /// Change the maximum path depth; restarts accumulation.
+    pub fn set_max_depth(&mut self, max_depth: u32) {
+        self.renderer.set_depth(max_depth.max(1));
+        self.logic.needs_reset = true;
     }
 
     pub fn orbit_mode(&self) -> bool {
@@ -469,9 +484,12 @@ impl ViewerApp {
                 None
             }
         });
-        let spp_this_frame = self
-            .renderer
-            .encode_samples(&mut encoder, requested_spp, ts_trace_writes);
+        let spp_this_frame = if self.trace_enabled {
+            self.renderer
+                .encode_samples(&mut encoder, requested_spp, ts_trace_writes)
+        } else {
+            0
+        };
 
         let denoiser_on = self.logic.denoiser_enabled;
         if denoiser_on {

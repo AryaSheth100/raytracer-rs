@@ -76,7 +76,12 @@ function showGpuLostOverlay(message) {
   btn.className = "btn btn-primary";
   btn.textContent = "Reload in safe mode";
   btn.addEventListener("click", () => window.location.reload());
-  box.append(title, detail, reason, btn);
+  const diag = document.createElement("a");
+  diag.className = "btn";
+  diag.href = "./diag.html";
+  diag.textContent = "Run GPU diagnostics";
+  diag.style.marginLeft = "0.5rem";
+  box.append(title, detail, reason, btn, diag);
   els.loadingText.replaceWith(box);
 }
 

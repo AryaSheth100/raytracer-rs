@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>raytracer-rs — GPU diagnostics</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="./style.css" />
+  <style>
+    .diag { max-width: 60rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+    .diag h1 { font-size: 1.4rem; }
+    .diag table { border-collapse: collapse; width: 100%; margin: 1rem 0; font-size: 0.9rem; }
+    .diag td, .diag th { border-bottom: 1px solid #30363d; padding: 0.35rem 0.5rem; text-align: left; }
+    .diag .ok { color: #3fb950; } .diag .bad { color: #f85149; } .diag .run { color: #d29922; }
+    .diag textarea { width: 100%; height: 14rem; font-family: ui-monospace, monospace; font-size: 0.8rem;
+                     background: #0d1117; color: #c9d1d9; border: 1px solid #30363d; }
+    .diag canvas { width: 320px; height: 180px; background: #000; border: 1px solid #30363d; }
+    .diag .note { color: #8b949e; }
+    .diag button { margin-right: 0.5rem; }
+  </style>
+</head>
+<body>
+  <div class="diag">
+    <h1>raytracer-rs GPU diagnostics</h1>
+    <p class="note">
+      Runs each GPU stage on its own to find which one hangs on your GPU/driver. Progress is saved
+      before every step. <strong>If your screen flickers or the GPU resets, fully close and reopen the
+      browser, then open this page again</strong>: the step that was running is recorded as the culprit
+      and the remaining steps continue.
+    </p>
+    <p id="status" class="run">Starting…</p>
+    <canvas id="diag-canvas" width="320" height="180"></canvas>
+    <table>
+      <thead><tr><th>#</th><th>Step</th><th>Result</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <p>
+      <button class="btn btn-primary" id="copy-btn">Copy report</button>
+      <button class="btn" id="reset-btn">Restart diagnostics</button>
+      <a href="./" class="btn">Back to demo</a>
+    </p>
+    <textarea id="report" readonly></textarea>
+  </div>
+  <script type="module" src="./diag.js"></script>
+</body>
+</html>

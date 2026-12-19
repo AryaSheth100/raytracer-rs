@@ -565,7 +565,15 @@ fn hit_scene_spheres(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max: 
     var sp: u32 = 0u;
     var cur: u32 = params.bvh_root;
 
+    // Watchdog: a correct traversal visits each inner node at most once, so more than
+    // NODE_COUNT iterations can only mean corrupt data (e.g. an out-of-range read) or a
+    // miscompile. Bail out instead of spinning until the OS resets the GPU (TDR).
+    var visits: u32 = 0u;
     loop {
+        visits = visits + 1u;
+        if (visits > NODE_COUNT) {
+            break;
+        }
         let node = bvh_nodes[cur];
         let t_l = hit_aabb(node.left_min, node.left_max, origin, inv_dir, t_min, closest);
         let t_r = hit_aabb(node.right_min, node.right_max, origin, inv_dir, t_min, closest);
@@ -654,7 +662,15 @@ fn hit_scene_mixed(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max: f3
     var sp: u32 = 0u;
     var cur: u32 = params.bvh_root;
 
+    // Watchdog: a correct traversal visits each inner node at most once, so more than
+    // NODE_COUNT iterations can only mean corrupt data (e.g. an out-of-range read) or a
+    // miscompile. Bail out instead of spinning until the OS resets the GPU (TDR).
+    var visits: u32 = 0u;
     loop {
+        visits = visits + 1u;
+        if (visits > NODE_COUNT) {
+            break;
+        }
         let node = bvh_nodes[cur];
         let t_l = hit_aabb(node.left_min, node.left_max, origin, inv_dir, t_min, closest);
         let t_r = hit_aabb(node.right_min, node.right_max, origin, inv_dir, t_min, closest);
@@ -846,7 +862,15 @@ fn occluded_spheres(
     var sp: u32 = 0u;
     var cur: u32 = params.bvh_root;
 
+    // Watchdog: a correct traversal visits each inner node at most once, so more than
+    // NODE_COUNT iterations can only mean corrupt data (e.g. an out-of-range read) or a
+    // miscompile. Bail out instead of spinning until the OS resets the GPU (TDR).
+    var visits: u32 = 0u;
     loop {
+        visits = visits + 1u;
+        if (visits > NODE_COUNT) {
+            break;
+        }
         let node = bvh_nodes[cur];
         let t_l = hit_aabb(node.left_min, node.left_max, origin, inv_dir, t_min, t_max);
         let t_r = hit_aabb(node.right_min, node.right_max, origin, inv_dir, t_min, t_max);
@@ -917,7 +941,15 @@ fn occluded_mixed(
     var sp: u32 = 0u;
     var cur: u32 = params.bvh_root;
 
+    // Watchdog: a correct traversal visits each inner node at most once, so more than
+    // NODE_COUNT iterations can only mean corrupt data (e.g. an out-of-range read) or a
+    // miscompile. Bail out instead of spinning until the OS resets the GPU (TDR).
+    var visits: u32 = 0u;
     loop {
+        visits = visits + 1u;
+        if (visits > NODE_COUNT) {
+            break;
+        }
         let node = bvh_nodes[cur];
         let t_l = hit_aabb(node.left_min, node.left_max, origin, inv_dir, t_min, t_max);
         let t_r = hit_aabb(node.right_min, node.right_max, origin, inv_dir, t_min, t_max);

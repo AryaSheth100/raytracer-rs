@@ -212,6 +212,21 @@ impl WebGpuViewer {
             .unwrap_or_default()
     }
 
+    /// Diagnostics: enable/disable the path-tracing dispatches (display/denoise only).
+    pub fn set_trace_enabled(&mut self, enabled: bool) {
+        self.app.set_trace_enabled(enabled);
+    }
+
+    /// Diagnostics: maximum path depth (restarts accumulation).
+    pub fn set_max_depth(&mut self, max_depth: u32) {
+        self.app.set_max_depth(max_depth);
+    }
+
+    /// Submitted frames the GPU has not finished yet.
+    pub fn gpu_frames_in_flight(&self) -> u32 {
+        self.app.gpu_frames_in_flight()
+    }
+
     /// Cap adaptive samples per frame (1 = safe mode after a GPU reset).
     pub fn set_max_spp_per_frame(&mut self, max_spp: u32) {
         self.max_spp_per_frame = max_spp.max(1);
