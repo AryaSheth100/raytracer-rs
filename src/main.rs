@@ -476,6 +476,7 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
     let mut env_intensity = 1.0f64;
     let mut no_dof = false;
     let mut denoise = false;
+    let mut temporal = true;
     let mut exposure_ev: Option<f32> = None;
     #[cfg(feature = "gpu")]
     let mut tonemap = TonemapMode::Aces;
@@ -489,12 +490,18 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
     let mut flythrough = false;
     let mut out_dir_opt: Option<String> = None;
     let mut pfm_out: Option<PathBuf> = None;
+    let mut pfm_dir: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < argv.len() {
         match argv[i].as_str() {
             "--no-dof" => {
                 no_dof = true;
+                i += 1;
+                continue;
+            }
+            "--no-temporal" => {
+                temporal = false;
                 i += 1;
                 continue;
             }
@@ -531,6 +538,13 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
                     other => panic!("unknown denoise mode {other} (use atrous/on or none/off)"),
                 };
             }
+            "--temporal" => {
+                temporal = match val.as_str() {
+                    "on" | "true" | "1" | "svgf" => true,
+                    "off" | "false" | "0" | "none" => false,
+                    other => panic!("unknown temporal mode {other} (use on/off)"),
+                };
+            }
             "--exposure" => exposure_ev = Some(val.parse().expect("exposure must be a number")),
             "--tonemap" => {
                 #[cfg(feature = "gpu")]
@@ -559,6 +573,7 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
             "--script" => script = Some(PathBuf::from(val)),
             "--out-dir" => out_dir_opt = Some(val.clone()),
             "--pfm-out" => pfm_out = Some(PathBuf::from(val)),
+            "--pfm-dir" => pfm_dir = Some(PathBuf::from(val)),
             other => panic!("unknown view flag {other}"),
         }
         i += 2;
@@ -580,8 +595,8 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
     {
         let _ = (
             depth, scene_name, scene_file, spheres, integrator, env, env_intensity, no_dof,
-            denoise, exposure_ev, fixed_spp, max_spp, frames, script, flythrough, out_dir_opt,
-            pfm_out, aspect_ratio,
+            denoise, temporal, exposure_ev, fixed_spp, max_spp, frames, script, flythrough,
+            out_dir_opt, pfm_out, pfm_dir, aspect_ratio,
         );
         eprintln!(
             "error: GPU backend is required for `view`. Rebuild with `--features viewer` (or `--features gpu` for `--headless`)."
@@ -606,6 +621,7 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
             scene_name: scene_label,
             integrator,
             denoiser: denoise,
+            temporal,
             exposure_ev: exposure_ev.unwrap_or_else(|| scene_exposure.unwrap_or(0.0) as f32),
             tonemap_mode: tonemap,
             max_depth: depth,
@@ -625,6 +641,7 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
                 flythrough,
                 out_dir,
                 pfm_out,
+                pfm_dir,
             };
             run_headless(&scene, &cam, w as u32, h as u32, config, &opts)
                 .unwrap_or_else(|e| {

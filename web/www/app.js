@@ -26,6 +26,8 @@ const els = {
   envSelect: document.getElementById("env-select"),
   integratorSelect: document.getElementById("integrator-select"),
   denoiseToggle: document.getElementById("denoise-toggle"),
+  temporalToggle: document.getElementById("temporal-toggle"),
+  temporalRow: document.getElementById("temporal-row"),
   exposureSlider: document.getElementById("exposure-slider"),
   exposureValue: document.getElementById("exposure-value"),
   scaleSlider: document.getElementById("scale-slider"),
@@ -345,6 +347,10 @@ function updateStatsUi(stats) {
   els.statMrays.textContent = `${stats.mrays_per_sec.toFixed(2)} Mrays/s`;
   els.statMode.textContent = stats.orbit_mode ? "orbit" : "fly";
   els.denoiseToggle.checked = stats.denoiser_enabled;
+  if (els.temporalToggle && typeof stats.temporal_enabled === "boolean") {
+    els.temporalToggle.checked = stats.temporal_enabled;
+  }
+  els.temporalRow?.classList.toggle("disabled", !stats.denoiser_enabled);
   if (els.integratorSelect.value !== stats.integrator) {
     els.integratorSelect.value = stats.integrator;
   }
@@ -804,9 +810,14 @@ async function main() {
 
   els.denoiseToggle.addEventListener("change", () => {
     activeController().set_denoiser(els.denoiseToggle.checked);
+    els.temporalRow?.classList.toggle("disabled", !els.denoiseToggle.checked);
     if (backendMode === "cpu") {
       main._cpuHooks.paintCpuCanvas();
     }
+  });
+
+  els.temporalToggle?.addEventListener("change", () => {
+    activeController().set_temporal(els.temporalToggle.checked);
   });
 
   els.integratorSelect.addEventListener("change", () => {

@@ -799,7 +799,8 @@ input[type="range"]:disabled {
   background: var(--blue);
 }
 
-#scale-group.disabled {
+#scale-group.disabled,
+#temporal-row.disabled {
   opacity: 0.4;
 }
 

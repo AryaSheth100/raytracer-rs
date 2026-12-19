@@ -81,9 +81,9 @@ All `.rtscene` bundles stay well under WebGPU's default `128 MiB` `maxStorageBuf
 - **4-wide SIMD bounding volume hierarchy (BVH4)** collapsed from a parallelized binary SAH tree (`std::thread::scope`), with SoA `f32` child boxes and `x86_64` SSE intrinsics (plus a portable scalar fallback): renders a 10,000-sphere scene **147× faster** than brute force
 - **Parallel rendering** across all CPU cores using scoped threads and an atomic work queue, plus an optional **`wgpu` GPU compute backend** (`--features gpu --backend gpu`) reaching **4.85 Grays/s** on an AMD RX 9070 XT
 - **Zero-dependency À-trous wavelet denoiser** (`--denoise atrous`) on both CPU (multithreaded) and GPU (`GpuDenoiser` WGSL compute, reusable on `GpuRenderer`'s accumulation buffer), guided by first-hit **AOVs** (`--aov-out prefix`: albedo, world-space normal, linear depth, and Welford per-pixel luminance variance) with albedo demodulation and optional firefly suppression (`--firefly-suppress`)
-- **Interactive GPU viewer (`--features viewer`)** (`raytracer-rs view`): real-time progressive path tracing on the GPU with zero-copy ACES/Reinhard tonemapping + sRGB display pass, WASD+QE fly & orbit camera, adaptive ~60 fps frame pacing via GPU timestamp queries, toggleable per-frame À-trous denoising, and a `--headless` offscreen mode sharing the exact same platform-independent `ViewerApp` core (ready for `wasm32-unknown-unknown` WebGPU)
+- **Interactive GPU viewer (`--features viewer`)** (`raytracer-rs view`): real-time progressive path tracing on the GPU with zero-copy ACES/Reinhard tonemapping + sRGB display pass, WASD+QE fly & orbit camera, adaptive ~60 fps frame pacing via GPU timestamp queries, toggleable per-frame À-trous denoising (`F`) with **SVGF-style temporal reprojection & accumulation** (`T`) while the camera moves, and a `--headless` offscreen mode sharing the exact same platform-independent `ViewerApp` core (ready for `wasm32-unknown-unknown` WebGPU)
 - Hand-written vector math and PRNG (xorshift64\* on CPU, PCG hash on GPU)
-- **64 default unit tests** (**78 with `--features gpu` / `--features viewer`**) covering intersection math, watertightness on shared edges/vertices, OBJ/MTL (`map_Kd` + `map_d`) & PNG/PPM/TGA decoding, bilinear color & alpha sampling, Snell's law, the RNG, GGX VNDF integration & reciprocity, white furnace energy conservation (`naive`/`nee`/`mis`), sphere cone, triangle area light & HDR CDF sampling, BVH2/BVH4/flattened GPU BVH (closest-hit, early-exit `occluded` any-hit, and alpha cutouts) against brute force, SIMD vs scalar box tests, PPM/PFM comparison, `--height`/`--aspect` resolution, scene JSON export, byte-based no-FS scene loading, sub-pixel UV symmetry, À-trous edge preservation/identity/zero-variance tests, AOV sanity + specular chain tests, camera controller math, input-to-action mapping, accumulation reset logic, adaptive frame pacing, headless GPU loop verification, and CPU-vs-GPU statistical & denoiser numerical equivalence across `demo`, `field`, `cornell`, `cornell-diffuse`, `cornell-mesh`, `materials`, `diffuse-env`, textured mesh, and alpha-cutout mesh scenes
+- **70 default unit tests** (**96 with `--features gpu` / `--features viewer`**) covering intersection math, watertightness on shared edges/vertices, OBJ/MTL (`map_Kd` + `map_d`) & PNG/PPM/TGA decoding, bilinear color & alpha sampling, Snell's law, the RNG, GGX VNDF integration & reciprocity, white furnace energy conservation (`naive`/`nee`/`mis`), sphere cone, triangle area light & HDR CDF sampling, BVH2/BVH4/flattened GPU BVH (closest-hit, early-exit `occluded` any-hit, and alpha cutouts) against brute force, SIMD vs scalar box tests, PPM/PFM comparison, `--height`/`--aspect` resolution, scene JSON export, byte-based no-FS scene loading, sub-pixel UV symmetry, À-trous edge preservation/identity/zero-variance tests, AOV sanity + specular chain tests, temporal reprojection math & disocclusion tests, still-camera bit-identical temporal verification, camera controller math, input-to-action mapping, accumulation reset logic, adaptive frame pacing, headless GPU loop verification, and CPU-vs-GPU statistical & denoiser numerical equivalence across `demo`, `field`, `cornell`, `cornell-diffuse`, `cornell-mesh`, `materials`, `diffuse-env`, textured mesh, and alpha-cutout mesh scenes
 
 ## Usage
 
@@ -101,7 +101,7 @@ cargo run --release -- --bench
 cargo run --release --features gpu -- --bench --backend gpu
 ./scripts/bench_scaling.sh
 cargo run --release --features viewer -- view --scene-file scenes/sponza.json
-cargo run --release --features viewer -- view --headless --scene-file scenes/sponza.json --frames 120 --flythrough --denoise atrous --out-dir frames
+cargo run --release --features viewer -- view --headless --scene-file scenes/breakfast_room.json --frames 42 --flythrough --denoise atrous --temporal on --out-dir frames
 cargo test --release
 cargo test --release --features gpu
 cargo test --release --features viewer
@@ -329,7 +329,7 @@ cargo run --release --features viewer -- view --scene-file scenes/sponza.json
 
 The viewer splits cleanly into a **platform-independent core** (reusable by a future WebGPU/`wasm32` build with zero blocking `pollster` calls, zero `std::thread`, and zero filesystem I/O) and thin native hosts:
 
-- **`ViewerApp` (`src/viewer/app.rs`)**: owns `GpuRenderer`, `GpuDenoiser`, `DenoiseTarget`, `DisplayPipeline`, `CameraController`, and `FramePacer`. Every frame encodes non-blocking GPU work (`encode_samples` → optional `GpuDenoiser::encode_with_timestamps` → `DisplayPipeline::encode`) into one `CommandEncoder` and double-buffers GPU timestamp queries and 64-bit ray-counter readbacks via non-blocking `map_async`.
+- **`ViewerApp` (`src/viewer/app.rs`)**: owns `GpuRenderer`, `GpuTemporal`, `GpuDenoiser`, `DenoiseTarget`, `DisplayPipeline`, `CameraController`, and `FramePacer`. Every frame encodes non-blocking GPU work (`encode_samples` → optional `GpuTemporal` → optional `GpuDenoiser::encode_with_timestamps` → `DisplayPipeline::encode`) into one `CommandEncoder` and double-buffers GPU timestamp queries and 64-bit ray-counter readbacks via non-blocking `map_async`.
 - **Progressive accumulation & reset (`src/viewer/pacer.rs`)**: while the camera and integrator stay still, `GpuRenderer` keeps accumulating samples into its persistent `vec4<f32>` buffer. Moving (`WASD`/`QE`), looking (mouse drag), switching integrators (`1`/`2`/`3`), changing aperture (`[`/`]`), or pressing `R` sets `needs_reset` and clears accumulation on the GPU (`encode_reset`); toggling the denoiser (`F`), toggling orbit mode (`O`), or adjusting exposure (`+`/`-`) preserves all accumulated samples.
 - **Zero-readback tonemapping & display pass (`src/viewer/display.rs`, `display.wgsl`)**: a fullscreen-triangle render pass reads directly from `GpuRenderer::accum_buffer()` (dividing by `sample_count`) or `GpuDenoiser::output_buffer()` via read-only storage buffers, applies `exp2(exposure_ev)`, **ACES filmic** (Narkowicz fit; optional `--tonemap reinhard|none`), and exact IEC 61966-2-1 sRGB encoding (automatically bypassed when presenting to a `*Srgb` swapchain format) straight to the swapchain or offscreen target.
 - **Adaptive frame pacing (`FramePacer`)**: measures GPU trace and denoiser pass duration with `wgpu::Features::TIMESTAMP_QUERY` (falling back to frame wall time when unavailable) and adapts `spp_per_frame` in `1..=16` toward a `~60 fps` (`16.67 ms`) budget—ramping up to `8–16 spp/frame` on lightweight scenes (`demo`, `cornell`) and dropping smoothly to `1 spp/frame` on heavy scenes (`sponza`). First frames after a camera reset always trace `1 spp` for minimal input latency.
@@ -344,12 +344,45 @@ The viewer splits cleanly into a **platform-independent core** (reusable by a fu
 | Scroll wheel | Adjust camera move speed | No |
 | `O` | Toggle fly / orbit camera mode (preserves current pose) | No |
 | `F` | Toggle `GpuDenoiser` (À-trous) on current accumulation | No |
+| `T` | Toggle SVGF-style temporal reprojection (`--temporal on\|off`, on by default when denoising) | No |
 | `1` / `2` / `3` | Switch integrator: `naive` / `nee` / `mis` | Yes |
 | `+` (`=`) / `-` | Increase / decrease exposure (`±0.25 EV`) | No |
 | `]` / `[` | Increase / decrease lens aperture (depth of field) | Yes |
 | `P` | Save screenshot (`screenshot_NNNN.pfm` linear HDR + `.ppm` ACES sRGB) | No |
 | `R` | Reset camera, aperture, exposure, and integrator | Yes |
 | `Esc` | Quit viewer | — |
+
+### Temporal denoising (`src/gpu/temporal.rs`, `src/gpu/temporal.wgsl`)
+
+When the denoiser is enabled (`F` or `--denoise atrous`) and temporal accumulation is active (`T` or `--temporal on`, on by default), `ViewerApp` runs a WGSL **SVGF-style temporal reprojection & accumulation** pass while the camera moves and during the first frames after stopping, while preserving **bit-identical** unbiased progressive accumulation whenever the camera stays still from startup or converges past the transition window:
+
+![Spatial-only vs Temporal + Spatial SVGF comparison during camera motion](docs/temporal_compare.webp)
+
+*Breakfast Room (`1280×720`, `1 spp/frame`) during a 30-frame smooth camera move followed by 12 stationary frames: **Spatial-only À-trous** (left) vs. **Temporal + Spatial SVGF** (right), transitioning seamlessly into progressive accumulation once the camera stops.*
+
+![Spatial-only vs Temporal + Spatial SVGF still comparison on Breakfast Room](docs/temporal_compare.jpg)
+
+*Frame 15 from the moving camera sequence on Breakfast Room (`1280×720 @ 1 spp/frame`): temporal accumulation removes the low-frequency blotching on walls, floor tiles, and chairs without blurring edges.*
+
+#### How it works
+1. **First-hit ID packing without extra bindings.** `pathtracer.wgsl` already uses WebGPU's 8-storage-buffer-per-stage limit, so `aov_mesh_id` is stored in the previously unused `.w` lane of `accum[2]` (positive integers for spheres, negative integers for triangle `mat_id`, `0.0` for sky, and fractional `0.5` for delta mirror/glass chains).
+2. **World-space reprojection & sky fallback.** For geometry (`depth > 0`), `reproject_temporal` reconstructs the world hit point from the current pixel's ray direction and first-hit depth, then projects it onto the previous frame's camera (`prev_origin`, `prev_lower_left`, `prev_horizontal`, `prev_vertical`). Sky pixels (`depth == 0`) reproject by direction (infinite depth). Points behind the previous camera (`k <= 1e-6`) are rejected.
+3. **2×2 disocclusion rejection & delta specular guard.** Each bilinear tap in the previous 48 B/pixel ping-pong history buffer (`color + hist_len`, `normal + depth`, `m1 + m2 + mesh_id`) is rejected if it is out of bounds, empty, mismatches sky vs. geometry, differs in `mesh_id`, fails normal consistency (`dot(n_curr, n_prev) < 0.8`), or fails expected-previous-depth consistency (`|dist(world_pos, prev_origin) - prev_depth| > depth_tol`). Delta mirror/glass primary hits (`0.5` tag) bypass surface reprojection to avoid curved-reflection ghosting.
+4. **EMA accumulation & variance guidance.** Valid history blends with current-frame samples using `alpha = max(1 / len, alpha_min)` (`alpha_min = 0.12`, `max_history_len = 32`), tracking temporal luminance moments `(m1, m2)`. Disoccluded pixels (`len == 1`) fall back to the 3×3 bilateral spatial variance; short histories (`len < 4`) blend spatial and temporal variance; longer histories pass `temp_var / min(eff_n, 4.0)` into `GpuDenoiser` (`variance_is_ready = true`). An optional 3×3 bilateral neighborhood color clamp (`clamp_sigma` in `TemporalConfig`, `0.0` by default) is also available: clamping reduces ghosting on moving specular/shadow boundaries at the trade-off of reintroducing higher 1-spp spatial variance into diffuse/indirect illumination.
+5. **Seamless stop transition.** Before the first camera move after stationary frames, `seed_history` snapshots the accumulated `accum_buf` into `history_prev`. When the camera stops moving, `accum_buf` accumulates unbiased samples in place (`1, 2, ... spp`) while `transition_still` smoothly cross-fades from the end-of-motion history into `accum_buf` over `1..15` spp, handing off completely to direct unbiased `GpuDenoiser(accum_buf)` at `16 spp`. Both `GpuTemporal` passes support horizontal banded dispatch (`row_offset`) for large frames (up to 4K) within WebGPU limits.
+
+#### Measured motion RMSE & pass cost (`1280×720`, `1 spp/frame`)
+
+Measured via `view --headless --width 1280 --height 720 --denoise atrous --fixed-spp 1` on **AMD Radeon RX 9070 XT (Vulkan RADV)** across a 30-frame scripted camera move, comparing every moving frame (`frames 1..29` on `cornell`/`cornell-mesh`/`demo` vs. 1024-spp unbiased references; 15 evenly spaced moving frames on `breakfast_room` vs. 512-spp unbiased references) in linear HDR space:
+
+| Scene | Temporal pass cost (`gpu_temporal_ms`) | Spatial-only mean RMSE | Temporal+Spatial mean RMSE | Spatial-only mean relRMSE / relMSE | Temporal+Spatial mean relRMSE / relMSE | Improvement |
+|---|---:|---:|---:|---:|---:|---|
+| `breakfast_room` (`scenes/breakfast_room.json`) | **3.15 ms** | 0.11831 | **0.06118** | relRMSE `0.50656` | relRMSE **`0.26668`** | **1.93× lower RMSE** (48.3% reduction) |
+| `cornell-mesh` | **0.26 ms** | 0.09125 | **0.09106** | relMSE `0.00622` | relMSE **`0.00350`** | **1.78× lower relMSE** (43.7% reduction) |
+| `cornell` | **0.25 ms** | 0.60214 *(0.11313 on `<=2.0`)* | 0.60698 *(**0.08888** on `<=2.0`)* | relRMSE `0.29948` | relRMSE **`0.24969`** | **16.6% lower relRMSE** (21.4% lower RMSE on non-emitter pixels) |
+| `demo` (`--no-dof`) | **0.25 ms** | 0.07842 | **0.07720** | relRMSE `0.24681` | relRMSE **`0.24306`** | 1.6% lower RMSE (glass/mirror delta chains bypass reprojection) |
+
+*(Note: on `cornell` and `cornell-mesh`, raw linear RMSE is dominated by the high-intensity emissive ceiling light edge (`~15–105` linear radiance), so `relMSE`/`relRMSE` better reflects image-wide noise reduction. On `breakfast_room`, where illumination enters through windows and bounces indirectly, temporal accumulation cuts both raw RMSE and `relRMSE` nearly in half.)*
 
 ### Real-time viewer performance (`1280×720`, headless mode)
 
@@ -368,7 +401,7 @@ Measured on **AMD Radeon RX 9070 XT (Vulkan RADV)** via `raytracer-rs view --hea
 
 The [`web/`](web/) workspace crate compiles the exact same `ViewerApp`, `GpuRenderer`, `GpuDenoiser`, `DisplayPipeline`, and CPU `Scene` tracer to `wasm32-unknown-unknown` via `wasm-bindgen`, `web-sys`, and `wgpu` (`webgpu` backend) with zero forked rendering code:
 
-- **WebGPU path (`WebGpuViewer`)**: renders directly onto an HTML `<canvas>` using `wgpu`'s `BROWSER_WEBGPU` backend, sharing `ViewerApp`'s progressive accumulation, `GpuDenoiser`, `DisplayPipeline`, `CameraController`, and `FramePacer` (with touch drag-look added alongside mouse drag, `WASD`/`QE`, scroll speed, `O`, `F`, `1`/`2`/`3`, `+`/`-`, `[`/`]`, `P` PNG export, and `R` reset).
+- **WebGPU path (`WebGpuViewer`)**: renders directly onto an HTML `<canvas>` using `wgpu`'s `BROWSER_WEBGPU` backend, sharing `ViewerApp`'s progressive accumulation, `GpuTemporal` (toggled via the **Temporal** switch in the Rendering group or `T`, on by default when the denoiser is enabled), `GpuDenoiser` (`F`), `DisplayPipeline`, `CameraController`, and `FramePacer` (with touch drag-look added alongside mouse drag, `WASD`/`QE`, scroll speed, `O`, `F`, `T`, `1`/`2`/`3`, `+`/`-`, `[`/`]`, `P` PNG export, and `R` reset).
 - **Automatic multi-worker CPU fallback (`CpuCoordinator` + `CpuWorker`)**: when `navigator.gpu` / a WebGPU adapter is unavailable (e.g. Firefox stable, older Safari, or forced via `?backend=cpu`), the page automatically spawns `N = navigator.hardwareConcurrency` Web Workers, each instantiating the cached `.wasm` module and tracing interleaved rows (`j = id, id + N, ...`) with `ViewerLogic` and `denoise_cpu` on the coordinator. Results transfer back via zero-copy `ArrayBuffer` transfers—requiring **no `SharedArrayBuffer`** and no `COOP`/`COEP` headers, so it works out of the box on GitHub Pages. A top banner clearly displays which backend is active.
 - **Lazy-loaded `.rtscene` (`RTS1`) bundles & HDRI switching**: the initial `demo` load fetches zero extra assets (`776.4 KiB` raw / `249.1 KiB` gzipped `raytracer_web_bg.wasm`). Picking any real-world scene streams its compact `.rtscene` bundle (`src/rtscene.rs`, built by `scripts/build_web_scenes.py`) with a live download progress bar: a 16-byte `RTS1` header + zlib-compressed payload (decoded via `src/image.rs::inflate_zlib` with zero new crates) containing scene JSON (camera, sun, spheres, MTL-derived materials), ≤1024 px PNG textures (with `map_d` opacity masks and `NEAREST` downscaling for `lost_empire`), and SoA `f32` vertex/triangle buffers (`dragon` decimated from 871k to 252k triangles via grid clustering). An **Environment** dropdown switches between 4 lazy-fetched Poly Haven CC0 1k HDRIs (`venice_sunset_1k.hdr`, `studio_small_09_1k.hdr`, `autumn_forest_04_1k.hdr`, `kloofendal_48d_partly_cloudy_puresky_1k.hdr`) and analytic sky, and a collapsible **Scene Credits & Licenses** section lists attributions.
 - **Measured `web/dist/` sizes** (`./scripts/build_web.sh` with `[profile.wasm-release]`):
@@ -536,6 +569,8 @@ src/gpu/mod.rs          # wgpu GpuRenderer (from_device, non-blocking encode_sam
 src/gpu/pathtracer.wgsl # WGSL compute path tracer (8x4 wave32, BVH2 + any-hit shadow rays, Woop triangles, alpha cutouts, GGX VNDF, NEE+MIS, AOVs)
 src/gpu/denoise.rs      # reusable wgpu GpuDenoiser callable directly on GpuRenderer's accumulation buffer
 src/gpu/denoise.wgsl    # WGSL compute À-trous denoiser (demodulate, 3x3 variance prefilter, 5-pass À-trous, remodulate)
+src/gpu/temporal.rs     # reusable wgpu GpuTemporal SVGF-style reprojection + EMA accumulation + reprojection unit tests
+src/gpu/temporal.wgsl   # WGSL compute temporal passes (seed_history, reproject_temporal, transition_still)
 src/viewer/             # interactive viewer: camera controller, frame pacer, display.rs/wgsl tonemap pass, ViewerApp, headless & winit hosts
 web/                    # wasm-bindgen + WebGPU browser demo (WebGpuViewer + multi-worker CPU fallback + HTML/CSS/JS UI)
 scenes/                 # JSON scene files (breakfast_room, fireplace_room, living_room, lost_empire, sportsCar, mori_knob, bunny, dragon, sponza)

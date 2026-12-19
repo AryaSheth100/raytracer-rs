@@ -15,6 +15,7 @@ pub enum Key {
     E,
     O,
     F,
+    T,
     Key1,
     Key2,
     Key3,
@@ -37,6 +38,7 @@ pub enum MouseButton {
 pub enum ViewerAction {
     ToggleOrbit,
     ToggleDenoiser,
+    ToggleTemporal,
     SetIntegrator(Integrator),
     AdjustExposure(f64),
     AdjustAperture(f64),
@@ -88,6 +90,7 @@ impl InputState {
             }
             Key::O if pressed => Some(ViewerAction::ToggleOrbit),
             Key::F if pressed => Some(ViewerAction::ToggleDenoiser),
+            Key::T if pressed => Some(ViewerAction::ToggleTemporal),
             Key::Key1 if pressed => Some(ViewerAction::SetIntegrator(Integrator::Naive)),
             Key::Key2 if pressed => Some(ViewerAction::SetIntegrator(Integrator::Nee)),
             Key::Key3 if pressed => Some(ViewerAction::SetIntegrator(Integrator::Mis)),
@@ -396,6 +399,7 @@ mod tests {
         let mut input = InputState::default();
         assert_eq!(input.on_key(Key::O, true), Some(ViewerAction::ToggleOrbit));
         assert_eq!(input.on_key(Key::F, true), Some(ViewerAction::ToggleDenoiser));
+        assert_eq!(input.on_key(Key::T, true), Some(ViewerAction::ToggleTemporal));
         assert_eq!(
             input.on_key(Key::Key1, true),
             Some(ViewerAction::SetIntegrator(Integrator::Naive))

@@ -4,6 +4,7 @@
 //! viewer or a WebGPU (`wasm32`) build.
 
 pub mod denoise;
+pub mod temporal;
 
 use crate::bvh::{
     aabb_to_f32_conservative, Bvh, BvhNode, EMPTY_CHILD, LEAF_BIT, PRIM_ALPHA_BIT,
@@ -22,6 +23,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 #[allow(unused_imports)]
 pub use denoise::{DenoiseTarget, GpuDenoiser};
+#[allow(unused_imports)]
+pub use temporal::{GpuTemporal, TemporalConfig};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
