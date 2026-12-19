@@ -20,6 +20,7 @@ pub struct HeadlessOptions {
     pub flythrough: bool,
     pub out_dir: Option<PathBuf>,
     pub pfm_out: Option<PathBuf>,
+    pub pfm_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -41,6 +42,7 @@ enum ScriptEventKind {
     MouseUp(MouseButton),
     Scroll(f64),
     SetDenoise(bool),
+    SetTemporal(bool),
     SetExposure(f32),
 }
 
@@ -55,6 +57,7 @@ struct ViewerScript {
     frames: Option<usize>,
     fixed_spp: Option<u32>,
     denoise: Option<bool>,
+    temporal: Option<bool>,
     exposure: Option<f32>,
     smooth: bool,
     keyframes: Vec<ScriptKeyframe>,
@@ -71,6 +74,7 @@ fn parse_key_name(name: &str) -> Result<Key, String> {
         "e" => Ok(Key::E),
         "o" => Ok(Key::O),
         "f" => Ok(Key::F),
+        "t" => Ok(Key::T),
         "1" => Ok(Key::Key1),
         "2" => Ok(Key::Key2),
         "3" => Ok(Key::Key3),
@@ -98,6 +102,10 @@ fn load_script(path: &Path) -> Result<ViewerScript, String> {
         None => None,
     };
     let denoise = match root.get("denoise") {
+        Some(v) => Some(v.as_bool()?),
+        None => None,
+    };
+    let temporal = match root.get("temporal") {
         Some(v) => Some(v.as_bool()?),
         None => None,
     };
@@ -169,6 +177,11 @@ fn load_script(path: &Path) -> Result<ViewerScript, String> {
                     let on = item.get("value").ok_or("set_denoise missing 'value'")?.as_bool()?;
                     ScriptEventKind::SetDenoise(on)
                 }
+                "toggle_temporal" => ScriptEventKind::Action(ViewerAction::ToggleTemporal),
+                "set_temporal" => {
+                    let on = item.get("value").ok_or("set_temporal missing 'value'")?.as_bool()?;
+                    ScriptEventKind::SetTemporal(on)
+                }
                 "toggle_orbit" => ScriptEventKind::Action(ViewerAction::ToggleOrbit),
                 "integrator" => {
                     let mode = match item.get("value").ok_or("integrator missing 'value'")?.as_str()? {
@@ -202,6 +215,7 @@ fn load_script(path: &Path) -> Result<ViewerScript, String> {
         frames,
         fixed_spp,
         denoise,
+        temporal,
         exposure,
         smooth,
         keyframes,
@@ -289,6 +303,7 @@ pub struct HeadlessSummary {
     pub median_wall_ms: f64,
     pub fps: f64,
     pub avg_gpu_trace_ms: Option<f64>,
+    pub avg_gpu_temporal_ms: Option<f64>,
     pub avg_gpu_denoise_ms: Option<f64>,
     pub avg_mrays_per_sec: f64,
     pub final_spp_accumulated: u32,
@@ -323,6 +338,9 @@ pub fn run_headless(
         }
         if let Some(den) = sc.denoise {
             config.denoiser = den;
+        }
+        if let Some(tmp) = sc.temporal {
+            config.temporal = tmp;
         }
         if let Some(exp) = sc.exposure {
             config.exposure_ev = exp;
@@ -425,8 +443,18 @@ pub fn run_headless(
         t_setup.elapsed()
     );
 
+    if let Some(ref dir) = opts.out_dir {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("failed to create out-dir {}: {e}", dir.display()))?;
+    }
+    if let Some(ref dir) = opts.pfm_dir {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("failed to create pfm-dir {}: {e}", dir.display()))?;
+    }
+
     let mut wall_times_ms = Vec::with_capacity(total_frames);
     let mut trace_times_ms = Vec::new();
+    let mut temporal_times_ms = Vec::new();
     let mut denoise_times_ms = Vec::new();
     let mut mrays_samples = Vec::new();
     let mut reports = Vec::with_capacity(total_frames);
@@ -472,6 +500,11 @@ pub fn run_headless(
                                 app.apply_action(ViewerAction::ToggleDenoiser);
                             }
                         }
+                        ScriptEventKind::SetTemporal(on) => {
+                            if app.temporal_enabled() != on {
+                                app.apply_action(ViewerAction::ToggleTemporal);
+                            }
+                        }
                         ScriptEventKind::SetExposure(val) => {
                             let cur = app.exposure_ev();
                             app.apply_action(ViewerAction::AdjustExposure((val - cur) as f64));
@@ -498,6 +531,9 @@ pub fn run_headless(
         wall_times_ms.push(wall_ms);
         if let Some(gt) = report.gpu_trace_ms {
             trace_times_ms.push(gt);
+        }
+        if let Some(gtemp) = report.gpu_temporal_ms {
+            temporal_times_ms.push(gtemp);
         }
         if let Some(gd) = report.gpu_denoise_ms {
             denoise_times_ms.push(gd);
@@ -564,6 +600,23 @@ pub fn run_headless(
                 .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
         }
 
+        if let Some(ref pfm_dir) = opts.pfm_dir {
+            let pixels = if app.denoiser_enabled() {
+                app.denoiser()
+                    .read_output(app.renderer().device(), app.renderer().queue())
+            } else {
+                app.renderer().read_image()
+            };
+            let out_path = pfm_dir.join(format!("frame_{frame:04}.pfm"));
+            write_pfm_file(
+                &out_path.to_string_lossy(),
+                width as usize,
+                height as usize,
+                &pixels,
+            )
+            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+        }
+
         reports.push(report);
     }
 
@@ -605,6 +658,16 @@ pub fn run_headless(
         };
         Some(s.iter().sum::<f64>() / s.len() as f64)
     };
+    let avg_gpu_temporal_ms = if temporal_times_ms.is_empty() {
+        None
+    } else {
+        let s = if temporal_times_ms.len() > 2 {
+            &temporal_times_ms[1..]
+        } else {
+            &temporal_times_ms[..]
+        };
+        Some(s.iter().sum::<f64>() / s.len() as f64)
+    };
     let avg_gpu_denoise_ms = if denoise_times_ms.is_empty() {
         None
     } else {
@@ -630,7 +693,7 @@ pub fn run_headless(
 
     let final_spp = reports.last().map_or(0, |r| r.spp_accumulated);
     println!(
-        "headless scene={} res={}x{} frames={} spp_frame={}..{} avg_ms={:.2} median_ms={:.2} fps={:.1} gpu_trace_ms={} gpu_denoise_ms={} mrays_s={:.1} final_spp={}",
+        "headless scene={} res={}x{} frames={} spp_frame={}..{} avg_ms={:.2} median_ms={:.2} fps={:.1} gpu_trace_ms={} gpu_temporal_ms={} gpu_denoise_ms={} mrays_s={:.1} final_spp={}",
         scene_label,
         width,
         height,
@@ -641,6 +704,7 @@ pub fn run_headless(
         median_wall_ms,
         fps,
         avg_gpu_trace_ms.map_or("n/a".to_string(), |v| format!("{v:.2}")),
+        avg_gpu_temporal_ms.map_or("n/a".to_string(), |v| format!("{v:.2}")),
         avg_gpu_denoise_ms.map_or("n/a".to_string(), |v| format!("{v:.2}")),
         avg_mrays_per_sec,
         final_spp,
@@ -653,6 +717,7 @@ pub fn run_headless(
         median_wall_ms,
         fps,
         avg_gpu_trace_ms,
+        avg_gpu_temporal_ms,
         avg_gpu_denoise_ms,
         avg_mrays_per_sec,
         final_spp_accumulated: final_spp,
@@ -707,6 +772,7 @@ mod tests {
             flythrough: false,
             out_dir: Some(frames_dir.clone()),
             pfm_out: None,
+            pfm_dir: None,
         };
         let summary = run_headless(&scene, &cam, 160, 90, cfg, &opts).unwrap();
         assert_eq!(summary.reports.len(), 10);
@@ -745,6 +811,7 @@ mod tests {
             flythrough: false,
             out_dir: None,
             pfm_out: None,
+            pfm_dir: None,
         };
         let pacer_cfg = ViewerConfig {
             scene_name: "cornell".into(),
@@ -758,6 +825,65 @@ mod tests {
             "expected adaptive pacer to exceed 1 spp/frame, got max {}",
             pacer_summary.max_spp_per_frame
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headless_temporal_motion_and_stop_transition() {
+        let probe = wgpu::Instance::default();
+        if pollster::block_on(probe.request_adapter(&wgpu::RequestAdapterOptions::default())).is_err()
+        {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join("rt_viewer_temporal_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let script_path = dir.join("temporal_script.json");
+        let script = r#"{
+            "frames": 30,
+            "fixed_spp": 1,
+            "denoise": true,
+            "temporal": true,
+            "keyframes": [
+                { "frame": 3, "from": [0.0, 2.5, 11.5], "at": [0.0, 2.5, 0.0] },
+                { "frame": 10, "from": [1.5, 2.7, 10.5], "at": [0.0, 2.5, 0.0] }
+            ]
+        }"#;
+        std::fs::write(&script_path, script).unwrap();
+
+        let scene = cornell_scene(AccelMode::Bvh2);
+        let cam = cornell_camera(16.0 / 9.0);
+        let cfg = ViewerConfig {
+            scene_name: "cornell".into(),
+            denoiser: true,
+            temporal: true,
+            fixed_spp: Some(1),
+            ..ViewerConfig::default()
+        };
+        let opts = HeadlessOptions {
+            frames: 30,
+            script_path: Some(script_path),
+            flythrough: false,
+            out_dir: None,
+            pfm_out: None,
+            pfm_dir: None,
+        };
+        let summary = run_headless(&scene, &cam, 160, 90, cfg, &opts).unwrap();
+        assert_eq!(summary.reports.len(), 30);
+        // Frames 0..=3 are at the first keyframe -> accumulate 1..=4
+        assert_eq!(summary.reports[3].spp_accumulated, 4);
+        // Frames 4..=10 move every frame -> spp_accumulated resets to 1 each frame
+        for (f, r) in summary.reports.iter().enumerate().take(11).skip(4) {
+            assert_eq!(r.spp_accumulated, 1, "frame {f}");
+            assert!(r.temporal_enabled);
+        }
+        // Frames 11..=29 stop moving -> transition seamlessly to progressive accumulation 2..=20
+        for (f, r) in summary.reports.iter().enumerate().take(30).skip(11) {
+            assert_eq!(r.spp_accumulated, (f - 9) as u32, "frame {f}");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

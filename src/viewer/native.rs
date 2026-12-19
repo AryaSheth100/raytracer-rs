@@ -23,6 +23,7 @@ fn map_keycode(code: KeyCode) -> Option<Key> {
         KeyCode::KeyE => Some(Key::E),
         KeyCode::KeyO => Some(Key::O),
         KeyCode::KeyF => Some(Key::F),
+        KeyCode::KeyT => Some(Key::T),
         KeyCode::Digit1 | KeyCode::Numpad1 => Some(Key::Key1),
         KeyCode::Digit2 | KeyCode::Numpad2 => Some(Key::Key2),
         KeyCode::Digit3 | KeyCode::Numpad3 => Some(Key::Key3),

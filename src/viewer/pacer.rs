@@ -167,10 +167,12 @@ pub struct ViewerLogic {
     pub integrator: Integrator,
     pub initial_integrator: Integrator,
     pub denoiser_enabled: bool,
+    pub temporal_enabled: bool,
     pub exposure_ev: f32,
     pub initial_exposure_ev: f32,
     pub tonemap_mode: TonemapMode,
     pub needs_reset: bool,
+    pub hard_reset: bool,
     pub pending_screenshot: bool,
 }
 
@@ -190,10 +192,12 @@ impl ViewerLogic {
             integrator,
             initial_integrator: integrator,
             denoiser_enabled,
+            temporal_enabled: true,
             exposure_ev,
             initial_exposure_ev: exposure_ev,
             tonemap_mode,
             needs_reset: true,
+            hard_reset: true,
             pending_screenshot: false,
         }
     }
@@ -206,10 +210,14 @@ impl ViewerLogic {
             ViewerAction::ToggleDenoiser => {
                 self.denoiser_enabled = !self.denoiser_enabled;
             }
+            ViewerAction::ToggleTemporal => {
+                self.temporal_enabled = !self.temporal_enabled;
+            }
             ViewerAction::SetIntegrator(next) => {
                 if self.integrator != next {
                     self.integrator = next;
                     self.needs_reset = true;
+                    self.hard_reset = true;
                 }
             }
             ViewerAction::AdjustExposure(delta) => {
@@ -218,6 +226,7 @@ impl ViewerLogic {
             ViewerAction::AdjustAperture(dir) => {
                 if self.camera.adjust_aperture(dir) {
                     self.needs_reset = true;
+                    self.hard_reset = true;
                 }
             }
             ViewerAction::SaveScreenshot => {
@@ -229,6 +238,7 @@ impl ViewerLogic {
                 self.integrator = self.initial_integrator;
                 self.exposure_ev = self.initial_exposure_ev;
                 self.needs_reset = true;
+                self.hard_reset = true;
             }
             ViewerAction::AdjustMoveSpeed(lines) => {
                 self.camera.adjust_move_speed(lines);

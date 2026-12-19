@@ -4,7 +4,7 @@
 //! path so both native (`winit` / headless) and WebGPU (`wasm32`) can reuse it.
 
 use crate::denoise::DenoiseConfig;
-use crate::gpu::{DenoiseTarget, GpuDenoiser, GpuRenderer};
+use crate::gpu::{DenoiseTarget, GpuDenoiser, GpuRenderer, GpuTemporal, TemporalConfig};
 use crate::scene::{Camera, Integrator, Scene};
 use crate::viewer::camera::{CameraController, Key, MouseButton, ViewerAction};
 use crate::viewer::display::DisplayPipeline;
@@ -17,6 +17,7 @@ pub struct ViewerConfig {
     pub scene_name: String,
     pub integrator: Integrator,
     pub denoiser: bool,
+    pub temporal: bool,
     pub exposure_ev: f32,
     pub tonemap_mode: TonemapMode,
     pub max_depth: u32,
@@ -30,6 +31,7 @@ impl Default for ViewerConfig {
             scene_name: "scene".to_string(),
             integrator: Integrator::Mis,
             denoiser: false,
+            temporal: true,
             exposure_ev: 0.0,
             tonemap_mode: TonemapMode::Aces,
             max_depth: 30,
@@ -44,12 +46,14 @@ pub struct FrameReport {
     pub fps: f64,
     pub ms_per_frame: f64,
     pub gpu_trace_ms: Option<f64>,
+    pub gpu_temporal_ms: Option<f64>,
     pub gpu_denoise_ms: Option<f64>,
     pub spp_this_frame: u32,
     pub spp_accumulated: u32,
     pub mrays_per_sec: f64,
     pub total_rays: u64,
     pub denoiser_enabled: bool,
+    pub temporal_enabled: bool,
     pub integrator: Integrator,
     pub orbit_mode: bool,
     pub window_title: String,
@@ -59,7 +63,9 @@ struct ReadbackSlot {
     buf: wgpu::Buffer,
     in_flight: bool,
     ready: Arc<AtomicBool>,
-    has_denoise: bool,
+    trace_pair: Option<usize>,
+    temporal_pair: Option<usize>,
+    denoise_pair: Option<usize>,
     dt_secs: f64,
     generation: u64,
 }
@@ -76,7 +82,9 @@ impl ReadbackSlot {
             buf,
             in_flight: false,
             ready: Arc::new(AtomicBool::new(false)),
-            has_denoise: false,
+            trace_pair: None,
+            temporal_pair: None,
+            denoise_pair: None,
             dt_secs: 0.0,
             generation: 0,
         }
@@ -109,17 +117,17 @@ impl TimestampProfiler {
         let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
             label: Some("viewer-timestamps"),
             ty: wgpu::QueryType::Timestamp,
-            count: 4,
+            count: 6,
         });
         let resolve_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewer-ts-resolve"),
-            size: 32,
+            size: 48,
             usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let slots = [
-            ReadbackSlot::new(device, "viewer-ts-readback-0", 32),
-            ReadbackSlot::new(device, "viewer-ts-readback-1", 32),
+            ReadbackSlot::new(device, "viewer-ts-readback-0", 48),
+            ReadbackSlot::new(device, "viewer-ts-readback-1", 48),
         ];
         Some(Self {
             query_set,
@@ -132,6 +140,9 @@ impl TimestampProfiler {
 
 pub struct ViewerApp {
     renderer: GpuRenderer,
+    temporal: GpuTemporal,
+    temporal_cfg: TemporalConfig,
+    temporal_denoise_target: DenoiseTarget,
     denoiser: GpuDenoiser,
     denoise_target: DenoiseTarget,
     denoise_cfg: DenoiseConfig,
@@ -140,6 +151,9 @@ pub struct ViewerApp {
     scene_name: String,
     width: u32,
     height: u32,
+    prev_camera: Camera,
+    history_valid: bool,
+    in_temporal_motion: bool,
     timestamps: Option<TimestampProfiler>,
     stats_slots: [ReadbackSlot; 2],
     frame_index: usize,
@@ -148,6 +162,7 @@ pub struct ViewerApp {
     last_total_rays: u64,
     ema_mrays: f64,
     last_gpu_trace_ms: Option<f64>,
+    last_gpu_temporal_ms: Option<f64>,
     last_gpu_denoise_ms: Option<f64>,
     /// Frames submitted to the GPU whose work has not completed yet (decremented by
     /// `Queue::on_submitted_work_done`). Used for backpressure so a slow GPU never
@@ -182,6 +197,18 @@ pub const MAX_FIXED_SPP: u32 = 32;
 /// Frames allowed in flight before the viewer stops submitting new path-tracing work.
 pub const MAX_FRAMES_IN_FLIGHT: u32 = 2;
 
+/// Stationary samples before temporal transition finishes and hands over to
+/// direct unbiased progressive accumulation.
+const TEMPORAL_TRANSITION_SPP: u32 = 16;
+
+fn cameras_equal(a: &Camera, b: &Camera) -> bool {
+    (a.origin - b.origin).length() < 1e-9
+        && (a.at - b.at).length() < 1e-9
+        && (a.vfov_deg - b.vfov_deg).abs() < 1e-9
+        && (a.aspect - b.aspect).abs() < 1e-9
+        && (a.aperture - b.aperture).abs() < 1e-9
+}
+
 impl ViewerApp {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -209,6 +236,9 @@ impl ViewerApp {
 
         let denoiser = GpuDenoiser::new(renderer.device(), width, height);
         let denoise_target = denoiser.create_target(renderer.device(), renderer.accum_buffer());
+        let temporal = GpuTemporal::new(renderer.device(), width, height, renderer.accum_buffer());
+        let temporal_denoise_target =
+            denoiser.create_target(renderer.device(), temporal.temporal_accum_buffer());
         let display = DisplayPipeline::new(
             renderer.device(),
             target_format,
@@ -225,7 +255,7 @@ impl ViewerApp {
 
         let cam_ctrl = CameraController::from_camera(initial_camera);
         let pacer = FramePacer::new(config.fixed_spp, config.max_spp_per_frame);
-        let logic = ViewerLogic::new(
+        let mut logic = ViewerLogic::new(
             cam_ctrl,
             config.integrator,
             config.denoiser,
@@ -233,9 +263,13 @@ impl ViewerApp {
             config.tonemap_mode,
             pacer,
         );
+        logic.temporal_enabled = config.temporal;
 
         Ok(Self {
             renderer,
+            temporal,
+            temporal_cfg: TemporalConfig::default(),
+            temporal_denoise_target,
             denoiser,
             denoise_target,
             denoise_cfg: DenoiseConfig::default(),
@@ -244,6 +278,9 @@ impl ViewerApp {
             scene_name: config.scene_name,
             width,
             height,
+            prev_camera: *initial_camera,
+            history_valid: false,
+            in_temporal_motion: false,
             timestamps,
             stats_slots,
             frame_index: 0,
@@ -261,6 +298,7 @@ impl ViewerApp {
             focus_slot_generation: 0,
             focus_slot_pixel: (0, 0),
             last_gpu_trace_ms: None,
+            last_gpu_temporal_ms: None,
             last_gpu_denoise_ms: None,
         })
     }
@@ -372,6 +410,32 @@ impl ViewerApp {
 
     pub fn set_denoiser(&mut self, enabled: bool) {
         self.logic.denoiser_enabled = enabled;
+        if !enabled {
+            self.history_valid = false;
+            self.in_temporal_motion = false;
+        }
+    }
+
+    pub fn temporal_enabled(&self) -> bool {
+        self.logic.temporal_enabled
+    }
+
+    pub fn set_temporal(&mut self, enabled: bool) {
+        self.logic.temporal_enabled = enabled;
+        if !enabled {
+            self.history_valid = false;
+            self.in_temporal_motion = false;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn temporal_config_mut(&mut self) -> &mut TemporalConfig {
+        &mut self.temporal_cfg
+    }
+
+    #[allow(dead_code)]
+    pub fn temporal(&self) -> &GpuTemporal {
+        &self.temporal
     }
 
     pub fn exposure_ev(&self) -> f32 {
@@ -399,6 +463,7 @@ impl ViewerApp {
     pub fn set_max_depth(&mut self, max_depth: u32) {
         self.renderer.set_depth(max_depth.max(1));
         self.logic.needs_reset = true;
+        self.logic.hard_reset = true;
     }
 
     pub fn orbit_mode(&self) -> bool {
@@ -467,12 +532,24 @@ impl ViewerApp {
         self.denoise_target = self
             .denoiser
             .create_target(self.renderer.device(), self.renderer.accum_buffer());
+        self.temporal = GpuTemporal::new(
+            self.renderer.device(),
+            width,
+            height,
+            self.renderer.accum_buffer(),
+        );
+        self.temporal_denoise_target = self
+            .denoiser
+            .create_target(self.renderer.device(), self.temporal.temporal_accum_buffer());
         self.display.rebind(
             self.renderer.device(),
             self.renderer.accum_buffer(),
             self.denoiser.output_buffer(),
         );
+        self.history_valid = false;
+        self.in_temporal_motion = false;
         self.logic.needs_reset = true;
+        self.logic.hard_reset = true;
     }
 
     fn harvest_ready_readbacks(&mut self) {
@@ -516,14 +593,28 @@ impl ViewerApp {
                     };
                     {
                         let words: &[u64] = bytemuck::cast_slice(&view);
-                        if words[1] >= words[0] {
-                            let ns = (words[1] - words[0]) as f64 * ts.period_ns;
-                            self.last_gpu_trace_ms = Some(ns * 1e-6);
+                        if let Some(p) = slot.trace_pair {
+                            if words[p + 1] >= words[p] {
+                                let ns = (words[p + 1] - words[p]) as f64 * ts.period_ns;
+                                self.last_gpu_trace_ms = Some(ns * 1e-6);
+                            }
+                        } else {
+                            self.last_gpu_trace_ms = None;
                         }
-                        if slot.has_denoise && words[3] >= words[2] {
-                            let ns = (words[3] - words[2]) as f64 * ts.period_ns;
-                            self.last_gpu_denoise_ms = Some(ns * 1e-6);
-                        } else if !slot.has_denoise {
+                        if let Some(p) = slot.temporal_pair {
+                            if words[p + 1] >= words[p] {
+                                let ns = (words[p + 1] - words[p]) as f64 * ts.period_ns;
+                                self.last_gpu_temporal_ms = Some(ns * 1e-6);
+                            }
+                        } else {
+                            self.last_gpu_temporal_ms = None;
+                        }
+                        if let Some(p) = slot.denoise_pair {
+                            if words[p + 1] >= words[p] {
+                                let ns = (words[p + 1] - words[p]) as f64 * ts.period_ns;
+                                self.last_gpu_denoise_ms = Some(ns * 1e-6);
+                            }
+                        } else {
                             self.last_gpu_denoise_ms = None;
                         }
                     }
@@ -574,7 +665,17 @@ impl ViewerApp {
         self.harvest_ready_readbacks();
 
         let slot_idx = self.frame_index % 2;
-        let just_reset = self.logic.needs_reset;
+        let curr_cam = self.logic.camera.to_camera();
+        let cam_changed = !cameras_equal(&curr_cam, &self.prev_camera);
+        let hard_reset = self.logic.hard_reset;
+        let just_reset = self.logic.needs_reset || cam_changed;
+        let denoiser_on = self.logic.denoiser_enabled;
+        let temporal_active = denoiser_on && self.logic.temporal_enabled;
+
+        if !temporal_active {
+            self.history_valid = false;
+            self.in_temporal_motion = false;
+        }
 
         let mut encoder =
             self.renderer
@@ -583,28 +684,103 @@ impl ViewerApp {
                     label: Some("viewer-frame-encoder"),
                 });
 
-        if just_reset {
-            let cam = self.logic.camera.to_camera();
-            self.renderer.set_camera(&cam);
+        let prev_samples = self.renderer.total_samples();
+        if hard_reset {
+            self.history_valid = false;
+            self.in_temporal_motion = false;
+            self.temporal.encode_clear(&mut encoder);
+            self.renderer.set_camera(&curr_cam);
             self.renderer.set_integrator(self.logic.integrator);
             self.renderer.encode_reset(&mut encoder);
             self.generation += 1;
             self.stats_dt_pending_ms = 0.0;
             self.prev_total_rays = 0;
             self.last_total_rays = 0;
-            self.logic.needs_reset = false;
+        } else if just_reset {
+            if temporal_active && (self.history_valid || prev_samples > 0) {
+                if !self.history_valid || (!self.in_temporal_motion && prev_samples >= 8) {
+                    self.temporal.encode_seed(
+                        &mut encoder,
+                        self.renderer.queue(),
+                        &self.prev_camera,
+                        prev_samples,
+                        &self.temporal_cfg,
+                    );
+                    self.history_valid = true;
+                }
+                self.in_temporal_motion = true;
+            } else {
+                self.history_valid = false;
+                self.in_temporal_motion = false;
+            }
+            self.renderer.set_camera(&curr_cam);
+            self.renderer.set_integrator(self.logic.integrator);
+            self.renderer.encode_reset(&mut encoder);
+            self.generation += 1;
+            self.stats_dt_pending_ms = 0.0;
+            self.prev_total_rays = 0;
+            self.last_total_rays = 0;
         }
+        self.logic.needs_reset = false;
+        self.logic.hard_reset = false;
 
         let requested_spp = self.logic.pacer.next_spp(just_reset);
-        let ts_trace_writes = self.timestamps.as_ref().and_then(|ts| {
-            if !ts.slots[slot_idx].in_flight {
-                Some(wgpu::ComputePassTimestampWrites {
-                    query_set: &ts.query_set,
-                    beginning_of_pass_write_index: Some(0),
-                    end_of_pass_write_index: Some(1),
-                })
+        let planned_spp = if self.trace_enabled {
+            requested_spp
+                .clamp(1, self.renderer.max_batch_size().max(1))
+                .min(64)
+        } else {
+            0
+        };
+        let expected_acc_spp = self.renderer.total_samples() + planned_spp;
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum TemporalAction {
+            None,
+            Reproject,
+            Transition,
+        }
+        let temporal_action = if !temporal_active || hard_reset {
+            TemporalAction::None
+        } else if just_reset {
+            if self.in_temporal_motion {
+                TemporalAction::Reproject
             } else {
-                None
+                TemporalAction::None
+            }
+        } else if self.in_temporal_motion && expected_acc_spp < TEMPORAL_TRANSITION_SPP {
+            TemporalAction::Transition
+        } else {
+            self.in_temporal_motion = false;
+            TemporalAction::None
+        };
+
+        let ts_can_write = self
+            .timestamps
+            .as_ref()
+            .is_some_and(|ts| !ts.slots[slot_idx].in_flight);
+        let mut next_q = 0u32;
+        let trace_pair = (ts_can_write && self.trace_enabled).then(|| {
+            let p = next_q as usize;
+            next_q += 2;
+            p
+        });
+        let temporal_pair = (ts_can_write && temporal_action != TemporalAction::None).then(|| {
+            let p = next_q as usize;
+            next_q += 2;
+            p
+        });
+        let denoise_pair = (ts_can_write && denoiser_on).then(|| {
+            let p = next_q as usize;
+            next_q += 2;
+            p
+        });
+
+        let ts_trace_writes = self.timestamps.as_ref().zip(trace_pair).map(|(ts, p)| {
+            wgpu::ComputePassTimestampWrites {
+                query_set: &ts.query_set,
+                beginning_of_pass_write_index: Some(p as u32),
+                end_of_pass_write_index: Some((p + 1) as u32),
             }
         });
         // Render-to-target: only trace the samples still missing, then stop tracing (the
@@ -621,28 +797,74 @@ impl ViewerApp {
             0
         };
 
-        let denoiser_on = self.logic.denoiser_enabled;
+        let ts_temporal_writes = self.timestamps.as_ref().zip(temporal_pair).map(|(ts, p)| {
+            wgpu::ComputePassTimestampWrites {
+                query_set: &ts.query_set,
+                beginning_of_pass_write_index: Some(p as u32),
+                end_of_pass_write_index: Some((p + 1) as u32),
+            }
+        });
+        let temporal_ran = match temporal_action {
+            TemporalAction::Reproject => {
+                self.temporal.encode_reproject(
+                    &mut encoder,
+                    self.renderer.queue(),
+                    &curr_cam,
+                    &self.prev_camera,
+                    self.renderer.total_samples(),
+                    &self.temporal_cfg,
+                    ts_temporal_writes,
+                );
+                self.history_valid = true;
+                true
+            }
+            TemporalAction::Transition => {
+                let acc = self.renderer.total_samples();
+                let t = ((acc.saturating_sub(1)) as f32 / (TEMPORAL_TRANSITION_SPP - 1) as f32)
+                    .clamp(0.0, 1.0);
+                self.temporal.encode_transition(
+                    &mut encoder,
+                    self.renderer.queue(),
+                    &curr_cam,
+                    acc,
+                    t,
+                    &self.temporal_cfg,
+                    ts_temporal_writes,
+                );
+                true
+            }
+            TemporalAction::None => false,
+        };
+
         if denoiser_on {
-            let ts_denoise_writes = self.timestamps.as_ref().and_then(|ts| {
-                if !ts.slots[slot_idx].in_flight {
-                    Some(wgpu::ComputePassTimestampWrites {
-                        query_set: &ts.query_set,
-                        beginning_of_pass_write_index: Some(2),
-                        end_of_pass_write_index: Some(3),
-                    })
-                } else {
-                    None
+            let ts_denoise_writes = self.timestamps.as_ref().zip(denoise_pair).map(|(ts, p)| {
+                wgpu::ComputePassTimestampWrites {
+                    query_set: &ts.query_set,
+                    beginning_of_pass_write_index: Some(p as u32),
+                    end_of_pass_write_index: Some((p + 1) as u32),
                 }
             });
-            self.denoiser.encode_with_timestamps(
-                &mut encoder,
-                self.renderer.queue(),
-                &self.denoise_target,
-                self.renderer.total_samples(),
-                &self.denoise_cfg,
-                false,
-                ts_denoise_writes,
-            );
+            if temporal_ran {
+                self.denoiser.encode_with_timestamps(
+                    &mut encoder,
+                    self.renderer.queue(),
+                    &self.temporal_denoise_target,
+                    1,
+                    &self.denoise_cfg,
+                    true,
+                    ts_denoise_writes,
+                );
+            } else {
+                self.denoiser.encode_with_timestamps(
+                    &mut encoder,
+                    self.renderer.queue(),
+                    &self.denoise_target,
+                    self.renderer.total_samples(),
+                    &self.denoise_cfg,
+                    false,
+                    ts_denoise_writes,
+                );
+            }
         }
 
         self.display.encode(
@@ -659,20 +881,22 @@ impl ViewerApp {
 
         let mut copy_ts = false;
         if let Some(ref mut ts) = self.timestamps {
-            if !ts.slots[slot_idx].in_flight {
-                let query_count = if denoiser_on { 4 } else { 2 };
-                encoder.resolve_query_set(&ts.query_set, 0..query_count, &ts.resolve_buf, 0);
+            if ts_can_write && next_q > 0 {
+                encoder.resolve_query_set(&ts.query_set, 0..next_q, &ts.resolve_buf, 0);
                 encoder.copy_buffer_to_buffer(
                     &ts.resolve_buf,
                     0,
                     &ts.slots[slot_idx].buf,
                     0,
-                    (query_count as u64) * 8,
+                    (next_q as u64) * 8,
                 );
-                ts.slots[slot_idx].has_denoise = denoiser_on;
+                ts.slots[slot_idx].trace_pair = trace_pair;
+                ts.slots[slot_idx].temporal_pair = temporal_pair;
+                ts.slots[slot_idx].denoise_pair = denoise_pair;
                 copy_ts = true;
             }
         }
+        self.prev_camera = curr_cam;
 
         let mut copy_stats = false;
         self.stats_dt_pending_ms += frame_dt_ms.max(0.0);
@@ -742,11 +966,15 @@ impl ViewerApp {
         #[cfg(target_arch = "wasm32")]
         let _ = wait_for_gpu;
 
+        let denoise_plus_temp = match (self.last_gpu_denoise_ms, self.last_gpu_temporal_ms) {
+            (Some(d), Some(t)) => Some(d + t),
+            (d, _) => d,
+        };
         self.logic.pacer.record_frame(
             spp_this_frame,
             frame_dt_ms,
             self.last_gpu_trace_ms,
-            self.last_gpu_denoise_ms,
+            denoise_plus_temp,
             denoiser_on,
             wait_for_gpu && cfg!(not(target_arch = "wasm32")),
             gpu_backlog,
@@ -766,7 +994,11 @@ impl ViewerApp {
         } else {
             "fly"
         };
-        let den_str = if denoiser_on { "ON" } else { "OFF" };
+        let den_str = if denoiser_on {
+            if self.logic.temporal_enabled { "ON+T" } else { "ON" }
+        } else {
+            "OFF"
+        };
         let window_title = format!(
             "raytracer-rs | {} | {:.1} fps ({:.2} ms/frame) | {} spp | {:.1} Mrays/s | Denoise: {} | {} | {}",
             self.scene_name, fps, ms, spp_acc, self.ema_mrays, den_str, int_str, mode_str
@@ -776,12 +1008,14 @@ impl ViewerApp {
             fps,
             ms_per_frame: ms,
             gpu_trace_ms: self.last_gpu_trace_ms,
+            gpu_temporal_ms: self.last_gpu_temporal_ms,
             gpu_denoise_ms: self.last_gpu_denoise_ms,
             spp_this_frame,
             spp_accumulated: spp_acc,
             mrays_per_sec: self.ema_mrays,
             total_rays: self.last_total_rays,
             denoiser_enabled: denoiser_on,
+            temporal_enabled: self.logic.temporal_enabled,
             integrator: self.logic.integrator,
             orbit_mode: self.logic.camera.orbit_mode,
             window_title,

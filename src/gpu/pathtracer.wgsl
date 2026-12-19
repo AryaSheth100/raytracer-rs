@@ -1999,6 +1999,7 @@ struct TraceResult {
     albedo: vec3<f32>,
     normal: vec3<f32>,
     depth: f32,
+    mesh_id: f32,
 };
 
 fn trace_path(
@@ -2020,12 +2021,14 @@ fn trace_path(
     var aov_albedo = vec3<f32>(0.0);
     var aov_normal = vec3<f32>(0.0);
     var aov_depth: f32 = 0.0;
+    var aov_mesh_id: f32 = 0.0;
     var aov_recorded = false;
+    var aov_hit_delta = false;
     var aov_throughput = vec3<f32>(1.0);
     var aov_dist: f32 = 0.0;
 
     if (DEBUG_STAGE == 1u) {
-        return TraceResult(background(cur_dir), vec3<f32>(0.5), vec3<f32>(0.0, 1.0, 0.0), 1.0);
+        return TraceResult(background(cur_dir), vec3<f32>(0.5), vec3<f32>(0.0, 1.0, 0.0), 1.0, 0.0);
     }
 
     for (var bounce: u32 = 0u; bounce < params.max_depth; bounce = bounce + 1u) {
@@ -2033,7 +2036,7 @@ fn trace_path(
         let hit = hit_scene(cur_origin, cur_dir, cur_t_min, 1e20, ignore_idx);
         if (DEBUG_STAGE == 2u || DEBUG_STAGE == 3u) {
             let shade = select(vec3<f32>(0.1), vec3<f32>(1.0 / (1.0 + 0.1 * hit.t)), hit.prim_ref != EMPTY_NODE);
-            return TraceResult(shade, vec3<f32>(0.5), vec3<f32>(0.0, 1.0, 0.0), 1.0);
+            return TraceResult(shade, vec3<f32>(0.5), vec3<f32>(0.0, 1.0, 0.0), 1.0, 0.0);
         }
         if (hit.prim_ref == EMPTY_NODE) {
             let bg = background(cur_dir);
@@ -2041,6 +2044,7 @@ fn trace_path(
                 aov_albedo = aov_throughput * bg;
                 aov_normal = vec3<f32>(0.0);
                 aov_depth = 0.0;
+                aov_mesh_id = select(0.0, 0.5, aov_hit_delta);
                 aov_recorded = true;
             }
             var w = 1.0;
@@ -2064,6 +2068,7 @@ fn trace_path(
         var front_face: bool;
         var sp: SurfaceMat;
         var p_sel: f32 = 0.0;
+        var hit_mesh_id: f32 = 0.0;
 
         if (!is_tri) {
             let gsp = spheres[hit.prim_ref];
@@ -2074,6 +2079,7 @@ fn trace_path(
             ng = normal;
             sp = SurfaceMat(gsp.albedo_param, gsp.mat_type, gsp.param2);
             p_sel = gsp.param2;
+            hit_mesh_id = f32(hit.prim_ref + 1u);
         } else {
             let ti = hit.prim_ref & (~PRIM_TRI_BIT);
             let tg = tri_geom[ti];
@@ -2125,6 +2131,7 @@ fn trace_path(
             }
             sp = SurfaceMat(alb_param, minfo.mat_type, minfo.param2);
             p_sel = minfo.param2;
+            hit_mesh_id = -f32(mat_id + 1u);
         }
 
         if (sp.mat_type == MAT_EMISSIVE) {
@@ -2132,6 +2139,7 @@ fn trace_path(
                 aov_albedo = aov_throughput * sp.albedo_param.xyz;
                 aov_normal = normal;
                 aov_depth = aov_dist;
+                aov_mesh_id = select(hit_mesh_id, 0.5, aov_hit_delta);
                 aov_recorded = true;
             }
             var w = 1.0;
@@ -2157,11 +2165,15 @@ fn trace_path(
         let onb = build_onb(normal);
         let wo = -cur_dir;
         let is_delta = bsdf_is_delta(sp);
+        if (!aov_recorded && is_delta) {
+            aov_hit_delta = true;
+        }
 
         if (!aov_recorded && !is_delta) {
             aov_albedo = aov_throughput * sp.albedo_param.xyz;
             aov_normal = normal;
             aov_depth = aov_dist;
+            aov_mesh_id = select(hit_mesh_id, 0.5, aov_hit_delta);
             aov_recorded = true;
         }
 
@@ -2304,7 +2316,7 @@ fn trace_path(
         cur_dir = bs.wi;
     }
 
-    return TraceResult(radiance, aov_albedo, aov_normal, aov_depth);
+    return TraceResult(radiance, aov_albedo, aov_normal, aov_depth, aov_mesh_id);
 }
 
 fn luma(c: vec3<f32>) -> f32 {
@@ -2334,6 +2346,7 @@ fn main(
         var albedo_sum = prev_ad.xyz;
         var depth_sum = prev_ad.w;
         var normal_sum = accum[acc_base + 2u].xyz;
+        var last_mesh_id = accum[acc_base + 2u].w;
 
         for (var s: u32 = 0u; s < params.batch_samples; s = s + 1u) {
             let sample_idx = params.sample_offset + s;
@@ -2353,7 +2366,7 @@ fn main(
 
             // TRACE_IN_KERNEL=false is a diagnostics variant that keeps everything except
             // the path tracing itself (bindings, accumulation, ray counting).
-            var tr = TraceResult(vec3<f32>(0.5), vec3<f32>(0.5), vec3<f32>(0.0, 1.0, 0.0), 1.0);
+            var tr = TraceResult(vec3<f32>(0.5), vec3<f32>(0.5), vec3<f32>(0.0, 1.0, 0.0), 1.0, 0.0);
             if (TRACE_IN_KERNEL) {
                 tr = trace_path(ray_origin, ray_dir, &rng, &local_rays);
             } else {
@@ -2367,11 +2380,12 @@ fn main(
             albedo_sum = albedo_sum + tr.albedo;
             depth_sum = depth_sum + tr.depth;
             normal_sum = normal_sum + tr.normal;
+            last_mesh_id = tr.mesh_id;
         }
 
         accum[acc_base] = vec4<f32>(color_sum, luma_m2);
         accum[acc_base + 1u] = vec4<f32>(albedo_sum, depth_sum);
-        accum[acc_base + 2u] = vec4<f32>(normal_sum, 0.0);
+        accum[acc_base + 2u] = vec4<f32>(normal_sum, last_mesh_id);
     }
 
     ray_count_end(local_idx, local_rays);

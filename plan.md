@@ -20,7 +20,7 @@ Constraints that apply to every item:
       the distance under the cursor (GPU depth AOV readback / CPU ray cast).
 
 ## Phase B: rendering features (agy agents, verified by Claude)
-- [ ] B1. **Temporal denoising**: motion vectors from previous camera, reprojection of the
+- [x] B1. **Temporal denoising**: motion vectors from previous camera, reprojection of the
       accumulated history with depth/normal disocclusion tests, temporal variance (SVGF-style),
       feeding the existing À-trous filter; image stays clean while the camera moves. Native +
       web; measured before/after (RMSE vs reference during a scripted camera move).

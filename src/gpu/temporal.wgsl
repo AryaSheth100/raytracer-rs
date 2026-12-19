@@ -1,0 +1,337 @@
+// WGSL compute SVGF-style temporal reprojection and accumulation pass.
+// Reads current frame's `raw_accum` (from GpuRenderer) and `history_prev`,
+// writes updated `history_curr` and `temporal_accum` (in GpuDenoiser's raw_accum layout).
+
+struct TemporalUniforms {
+    curr_origin: vec4<f32>,
+    curr_lower_left: vec4<f32>,
+    curr_horizontal: vec4<f32>,
+    curr_vertical: vec4<f32>,
+    prev_origin: vec4<f32>,
+    prev_lower_left: vec4<f32>,
+    prev_horizontal: vec4<f32>,
+    prev_vertical: vec4<f32>,
+    width: u32,
+    height: u32,
+    sample_count: u32,
+    row_offset: u32,
+    alpha_min: f32,
+    max_history_len: f32,
+    clamp_sigma: f32,
+    blend_to_accum: f32,
+    sigma_n_sq: f32,
+    sigma_z: f32,
+    sigma_a_sq: f32,
+    _pad: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: TemporalUniforms;
+// Stride 3 vec4<f32> per pixel: [0]=color_sum+m2, [1]=albedo_sum+depth_sum, [2]=normal_sum+mesh_id
+@group(0) @binding(1) var<storage, read> raw_accum: array<vec4<f32>>;
+// Stride 3 vec4<f32> per pixel: [0]=color+hist_len, [1]=normal+depth, [2]=m1+m2+mesh_id+0
+@group(0) @binding(2) var<storage, read> history_prev: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> history_curr: array<vec4<f32>>;
+// Output in raw_accum layout for GpuDenoiser (with variance_is_ready = 1)
+@group(0) @binding(4) var<storage, read_write> temporal_accum: array<vec4<f32>>;
+
+fn luma(c: vec3<f32>) -> f32 {
+    return 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
+}
+
+fn safe_normalize(v: vec3<f32>) -> vec3<f32> {
+    let l2 = dot(v, v);
+    return select(vec3<f32>(0.0), v * inverseSqrt(l2), l2 > 1e-12);
+}
+
+fn pixel_ray_dir_curr(px: u32, py: u32) -> vec3<f32> {
+    let s = (f32(px) + 0.5) / f32(params.width);
+    let t = (f32(params.height - 1u - py) + 0.5) / f32(params.height);
+    let v = params.curr_lower_left.xyz
+        + params.curr_horizontal.xyz * s
+        + params.curr_vertical.xyz * t
+        - params.curr_origin.xyz;
+    return safe_normalize(v);
+}
+
+// Project a vector `d` (either `world_pos - prev_origin` or `sky_dir`) onto prev camera.
+// Returns (prev_px, prev_py, valid_flag).
+fn project_to_prev(d: vec3<f32>) -> vec3<f32> {
+    let center = (params.prev_lower_left.xyz - params.prev_origin.xyz)
+        + 0.5 * params.prev_horizontal.xyz
+        + 0.5 * params.prev_vertical.xyz;
+    let denom_c = dot(center, center);
+    if (denom_c <= 1e-20) {
+        return vec3<f32>(0.0, 0.0, 0.0);
+    }
+    let k = dot(d, center) / denom_c;
+    if (k <= 1e-6) {
+        return vec3<f32>(0.0, 0.0, 0.0);
+    }
+    let h2 = max(dot(params.prev_horizontal.xyz, params.prev_horizontal.xyz), 1e-20);
+    let v2 = max(dot(params.prev_vertical.xyz, params.prev_vertical.xyz), 1e-20);
+    let prev_s = 0.5 + (dot(d, params.prev_horizontal.xyz) / h2) / k;
+    let prev_t = 0.5 + (dot(d, params.prev_vertical.xyz) / v2) / k;
+    let prev_px = prev_s * f32(params.width) - 0.5;
+    let prev_py = f32(params.height) - 0.5 - prev_t * f32(params.height);
+    return vec3<f32>(prev_px, prev_py, 1.0);
+}
+
+@compute @workgroup_size(8, 4, 1)
+fn seed_history(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let x = gid.x;
+    let y = gid.y + params.row_offset;
+    if (x >= params.width || y >= params.height) {
+        return;
+    }
+    let p = y * params.width + x;
+    let p_base = p * 3u;
+    let n = f32(max(params.sample_count, 1u));
+    let inv_n = 1.0 / n;
+
+    let acc = raw_accum[p_base];
+    let ad = raw_accum[p_base + 1u];
+    let nm = raw_accum[p_base + 2u];
+
+    let c = acc.xyz * inv_n;
+    let depth = ad.w * inv_n;
+    let normal = select(vec3<f32>(0.0), safe_normalize(nm.xyz * inv_n), depth > 0.0);
+    let y_luma = luma(c);
+    let sample_var = select(0.0, max(0.0, acc.w / (n - 1.0)), params.sample_count >= 2u);
+    let m2 = y_luma * y_luma + sample_var;
+    let hist_len = min(n, params.max_history_len);
+
+    history_curr[p_base] = vec4<f32>(c, hist_len);
+    history_curr[p_base + 1u] = vec4<f32>(normal, depth);
+    history_curr[p_base + 2u] = vec4<f32>(y_luma, m2, nm.w, 0.0);
+}
+
+@compute @workgroup_size(8, 4, 1)
+fn reproject_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let x = gid.x;
+    let y = gid.y + params.row_offset;
+    if (x >= params.width || y >= params.height) {
+        return;
+    }
+    let p = y * params.width + x;
+    let p_base = p * 3u;
+    let inv_n = 1.0 / f32(max(params.sample_count, 1u));
+
+    let curr_acc = raw_accum[p_base];
+    let curr_ad = raw_accum[p_base + 1u];
+    let curr_nm = raw_accum[p_base + 2u];
+
+    let curr_color = curr_acc.xyz * inv_n;
+    let curr_albedo = curr_ad.xyz * inv_n;
+    let curr_depth = curr_ad.w * inv_n;
+    let curr_normal_raw = curr_nm.xyz * inv_n;
+    let curr_normal = select(vec3<f32>(0.0), safe_normalize(curr_normal_raw), curr_depth > 0.0);
+    let curr_mesh_id = curr_nm.w;
+    // Delta specular chains (mirror/glass) bend rays non-linearly so surface-based
+    // pinhole reprojection does not track reflected/refracted parallax accurately.
+    let is_delta_chain = abs(curr_mesh_id - round(curr_mesh_id)) > 0.25;
+
+    let ray_dir = pixel_ray_dir_curr(x, y);
+    let is_geom = curr_depth > 0.0;
+    var proj_vec = ray_dir;
+    var expected_prev_depth: f32 = 0.0;
+    if (is_geom) {
+        let world_pos = params.curr_origin.xyz + ray_dir * curr_depth;
+        proj_vec = world_pos - params.prev_origin.xyz;
+        expected_prev_depth = length(proj_vec);
+    }
+
+    let proj = project_to_prev(proj_vec);
+    var sum_w: f32 = 0.0;
+    var sum_col = vec3<f32>(0.0);
+    var sum_m1: f32 = 0.0;
+    var sum_m2: f32 = 0.0;
+    var sum_len: f32 = 0.0;
+
+    if (proj.z > 0.5 && !is_delta_chain) {
+        let prev_px = proj.x;
+        let prev_py = proj.y;
+        let x0 = i32(floor(prev_px));
+        let y0 = i32(floor(prev_py));
+        let fx = prev_px - f32(x0);
+        let fy = prev_py - f32(y0);
+
+        let w_i = i32(params.width);
+        let h_i = i32(params.height);
+        let ndotv = max(abs(dot(ray_dir, curr_normal)), 0.1);
+        let depth_tol = expected_prev_depth * clamp(0.05 / ndotv, 0.05, 0.35) + 1e-3;
+
+        for (var dy: i32 = 0; dy <= 1; dy = dy + 1) {
+            let qy = y0 + dy;
+            if (qy < 0 || qy >= h_i) { continue; }
+            let wy = select(1.0 - fy, fy, dy == 1);
+            for (var dx: i32 = 0; dx <= 1; dx = dx + 1) {
+                let qx = x0 + dx;
+                if (qx < 0 || qx >= w_i) { continue; }
+                let wx = select(1.0 - fx, fx, dx == 1);
+                let w_bilin = wx * wy;
+                if (w_bilin <= 1e-6) { continue; }
+
+                let q_base = (u32(qy) * params.width + u32(qx)) * 3u;
+                let h0 = history_prev[q_base];
+                if (h0.w <= 0.0) { continue; }
+                let h1 = history_prev[q_base + 1u];
+                let h2 = history_prev[q_base + 2u];
+
+                let prev_is_geom = h1.w > 0.0;
+                if (is_geom != prev_is_geom) { continue; }
+
+                if (is_geom) {
+                    if (abs(curr_mesh_id - h2.z) > 0.5) { continue; }
+                    if (dot(curr_normal, h1.xyz) < 0.8) { continue; }
+                    if (abs(expected_prev_depth - h1.w) > depth_tol) { continue; }
+                }
+
+                sum_w = sum_w + w_bilin;
+                sum_col = sum_col + h0.xyz * w_bilin;
+                sum_len = sum_len + h0.w * w_bilin;
+                sum_m1 = sum_m1 + h2.x * w_bilin;
+                sum_m2 = sum_m2 + h2.y * w_bilin;
+            }
+        }
+    }
+
+    // 3x3 bilateral spatial neighborhood (used for disoccluded variance fallback & optional clamping)
+    var nb_w: f32 = 0.0;
+    var nb_y: f32 = 0.0;
+    var nb_y2: f32 = 0.0;
+    var nb_c = vec3<f32>(0.0);
+    var nb_c2 = vec3<f32>(0.0);
+
+    let need_spatial = (sum_w <= 1e-4) || ((sum_len / max(sum_w, 1e-6)) < 3.5) || (params.clamp_sigma > 0.0);
+    if (need_spatial) {
+        let w_i = i32(params.width);
+        let h_i = i32(params.height);
+        for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+            let qy = i32(y) + dy;
+            if (qy < 0 || qy >= h_i) { continue; }
+            for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+                let qx = i32(x) + dx;
+                if (qx < 0 || qx >= w_i) { continue; }
+                let q_base = (u32(qy) * params.width + u32(qx)) * 3u;
+                var w_edge: f32 = 1.0;
+                if (dx != 0 || dy != 0) {
+                    let qad = raw_accum[q_base + 1u] * inv_n;
+                    let qn = raw_accum[q_base + 2u].xyz * inv_n;
+                    let dn = curr_normal_raw - qn;
+                    let wn = exp(-dot(dn, dn) / params.sigma_n_sq);
+                    let dz = abs(curr_depth - qad.w);
+                    let wz = exp(-dz / (params.sigma_z * (0.05 * curr_depth + 1e-4)));
+                    let da = curr_albedo - qad.xyz;
+                    let wa = exp(-dot(da, da) / params.sigma_a_sq);
+                    w_edge = wn * wz * wa;
+                }
+                let cq = raw_accum[q_base].xyz * inv_n;
+                let lq = luma(cq);
+                nb_w = nb_w + w_edge;
+                nb_y = nb_y + w_edge * lq;
+                nb_y2 = nb_y2 + w_edge * lq * lq;
+                if (params.clamp_sigma > 0.0) {
+                    nb_c = nb_c + w_edge * cq;
+                    nb_c2 = nb_c2 + w_edge * cq * cq;
+                }
+            }
+        }
+    }
+
+    let mean_y = nb_y / max(nb_w, 1e-6);
+    let mean_y2 = nb_y2 / max(nb_w, 1e-6);
+    var spatial_var = max(0.0, mean_y2 - mean_y * mean_y);
+    if (params.sample_count >= 2u) {
+        let denom = f32(params.sample_count) * f32(params.sample_count - 1u);
+        spatial_var = max(0.0, curr_acc.w / denom);
+    }
+
+    let curr_luma = luma(curr_color);
+    var out_color = curr_color;
+    var out_m1 = curr_luma;
+    var out_m2 = curr_luma * curr_luma;
+    var out_len: f32 = 1.0;
+    var out_var = spatial_var;
+
+    if (sum_w > 1e-4) {
+        var hist_color = sum_col / sum_w;
+        let hist_len = sum_len / sum_w;
+        let hist_m1 = sum_m1 / sum_w;
+        let hist_m2 = sum_m2 / sum_w;
+
+        if (params.clamp_sigma > 0.0 && nb_w > 1e-4) {
+            let mean_c = nb_c / nb_w;
+            let var_c = max(vec3<f32>(0.0), nb_c2 / nb_w - mean_c * mean_c);
+            let std_c = sqrt(var_c) * params.clamp_sigma + abs(mean_c) * 0.01 + vec3<f32>(1e-4);
+            hist_color = clamp(hist_color, max(vec3<f32>(0.0), mean_c - std_c), mean_c + std_c);
+        }
+
+        out_len = min(hist_len + 1.0, params.max_history_len);
+        let alpha = max(1.0 / out_len, params.alpha_min);
+        out_color = mix(hist_color, curr_color, alpha);
+        out_m1 = mix(hist_m1, curr_luma, alpha);
+        out_m2 = mix(hist_m2, curr_luma * curr_luma, alpha);
+
+        let temp_var = max(0.0, out_m2 - out_m1 * out_m1);
+        let eff_n = min(out_len, 1.0 / max(params.alpha_min, 1e-4));
+        let scaled_temp_var = temp_var / max(min(eff_n, 4.0), 1.0);
+        if (out_len < 4.0) {
+            let w_t = clamp((out_len - 1.0) / 3.0, 0.0, 1.0);
+            out_var = mix(spatial_var, scaled_temp_var, w_t);
+        } else {
+            out_var = scaled_temp_var;
+        }
+    }
+
+    history_curr[p_base] = vec4<f32>(out_color, out_len);
+    history_curr[p_base + 1u] = vec4<f32>(curr_normal, curr_depth);
+    history_curr[p_base + 2u] = vec4<f32>(out_m1, out_m2, curr_mesh_id, 0.0);
+
+    temporal_accum[p_base] = vec4<f32>(out_color, out_var);
+    temporal_accum[p_base + 1u] = vec4<f32>(curr_albedo, curr_depth);
+    temporal_accum[p_base + 2u] = vec4<f32>(curr_normal_raw, 0.0);
+}
+
+@compute @workgroup_size(8, 4, 1)
+fn transition_still(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let x = gid.x;
+    let y = gid.y + params.row_offset;
+    if (x >= params.width || y >= params.height) {
+        return;
+    }
+    let p = y * params.width + x;
+    let p_base = p * 3u;
+    let n = f32(max(params.sample_count, 1u));
+    let inv_n = 1.0 / n;
+
+    let acc = raw_accum[p_base];
+    let ad = raw_accum[p_base + 1u];
+    let nm = raw_accum[p_base + 2u];
+
+    let prog_color = acc.xyz * inv_n;
+    let prog_var = select(0.0, max(0.0, acc.w / (n * (n - 1.0))), params.sample_count >= 2u);
+    let curr_albedo = ad.xyz * inv_n;
+    let curr_depth = ad.w * inv_n;
+    let curr_normal_raw = nm.xyz * inv_n;
+
+    let h0 = history_prev[p_base];
+    let h1 = history_prev[p_base + 1u];
+    let h2 = history_prev[p_base + 2u];
+
+    var out_color = prog_color;
+    var out_var = prog_var;
+    let surface_ok = (curr_depth > 0.0) == (h1.w > 0.0);
+    let geom_ok = (curr_depth <= 0.0)
+        || (dot(safe_normalize(curr_normal_raw), h1.xyz) >= 0.7
+            && abs(curr_depth - h1.w) <= max(curr_depth, h1.w) * 0.2 + 1e-3);
+    if (h0.w > 0.0 && surface_ok && geom_ok) {
+        let hist_var = max(0.0, h2.y - h2.x * h2.x) * params.alpha_min;
+        let t = clamp(params.blend_to_accum, 0.0, 1.0);
+        out_color = mix(h0.xyz, prog_color, t);
+        out_var = mix(hist_var, prog_var, t);
+    }
+
+    temporal_accum[p_base] = vec4<f32>(out_color, out_var);
+    temporal_accum[p_base + 1u] = vec4<f32>(curr_albedo, curr_depth);
+    temporal_accum[p_base + 2u] = vec4<f32>(curr_normal_raw, 0.0);
+}

@@ -15,6 +15,7 @@ pub struct FrameStats {
     pub spp: u32,
     pub mrays_per_sec: f64,
     pub denoiser_enabled: bool,
+    pub temporal_enabled: bool,
     pub integrator: String,
     pub orbit_mode: bool,
     pub exposure_ev: f32,

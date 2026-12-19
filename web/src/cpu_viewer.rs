@@ -480,6 +480,7 @@ impl CpuCoordinator {
             spp,
             mrays_per_sec: self.ema_mrays,
             denoiser_enabled: self.logic.denoiser_enabled,
+            temporal_enabled: self.logic.temporal_enabled,
             integrator: integrator_name(self.logic.integrator).to_string(),
             orbit_mode: self.logic.camera.orbit_mode,
             exposure_ev: self.logic.exposure_ev,
@@ -525,6 +526,10 @@ impl CpuCoordinator {
         if !enabled {
             self.denoised_cache = None;
         }
+    }
+
+    pub fn set_temporal(&mut self, enabled: bool) {
+        self.logic.temporal_enabled = enabled;
     }
 
     pub fn set_integrator(&mut self, name: &str) -> Result<(), JsValue> {
