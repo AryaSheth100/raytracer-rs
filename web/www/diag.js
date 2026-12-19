@@ -3,7 +3,7 @@
 // hangs the GPU (OS driver reset) the next page load records that step as the culprit.
 import init, { WebGpuViewer, init_panic_hook, set_gpu_kernel_variant } from "./pkg/raytracer_web.js";
 
-const KEY = "raytracer-rs:diag:v2";
+const KEY = "raytracer-rs:diag:v3";
 const FRAMES = 90;
 const SETTLE_TIMEOUT_MS = 15000;
 
@@ -14,6 +14,14 @@ const STEPS = [
   // Kernel variants (rayCount: 0 = workgroup-barrier reduction, 1 = per-thread atomics
   // (default), 2 = none; traceInKernel: false = everything except the path tracing).
   { id: "kernel-noop", label: "Path-tracer kernel, tracing skipped (no barrier)", scene: "demo", w: 320, h: 180, rayCount: 1, traceInKernel: false },
+  // Bisect inside trace_path (cumulative). debugStage: 1 = sky only, 2 = brute-force
+  // primary hit (no BVH, no stack array), 3 = BVH primary hit, 4 = full 1-bounce shading
+  // with brute-force intersection (no traversal code compiled in at all).
+  { id: "stage-sky", label: "Trace: sky colour only", scene: "demo", w: 320, h: 180, depth: 1, integrator: "naive", debugStage: 1 },
+  { id: "stage-brute-hit", label: "Trace: brute-force sphere hit (no BVH/stack)", scene: "demo", w: 320, h: 180, depth: 1, integrator: "naive", debugStage: 2 },
+  { id: "stage-brute-full", label: "Trace: full 1-bounce shading, brute-force hit", scene: "demo", w: 320, h: 180, depth: 1, integrator: "naive", debugStage: 4 },
+  { id: "stage-bvh-hit", label: "Trace: BVH traversal hit only (stack array)", scene: "demo", w: 320, h: 180, depth: 1, integrator: "naive", debugStage: 3 },
+  { id: "stage-brute-mis", label: "Trace: full MIS, all bounces, brute-force hit", scene: "demo", w: 320, h: 180, debugStage: 4 },
   { id: "pt-d1", label: "Path tracer, spheres, 1 bounce, naive", scene: "demo", w: 320, h: 180, depth: 1, integrator: "naive" },
   { id: "pt-d1-nocount", label: "Same, no ray counting at all", scene: "demo", w: 320, h: 180, depth: 1, integrator: "naive", rayCount: 2 },
   { id: "pt-demo", label: "Path tracer, spheres, full depth, MIS", scene: "demo", w: 320, h: 180 },
@@ -96,7 +104,7 @@ async function runStep(step) {
 
   const { hdr, bunny } = await assetsFor(step.scene);
   // Kernel variant is baked in when the viewer compiles its shader.
-  set_gpu_kernel_variant(step.rayCount ?? 1, step.traceInKernel ?? true);
+  set_gpu_kernel_variant(step.rayCount ?? 1, step.traceInKernel ?? true, step.debugStage ?? 0);
   const viewer = await WebGpuViewer.create(canvas, step.scene, step.w, step.h, hdr, bunny);
   try {
     viewer.set_max_spp_per_frame(1);
@@ -138,7 +146,7 @@ async function runStep(step) {
     return { ok: true, text: `OK (${frames} frames, ${ms.toFixed(1)} ms/frame)` };
   } finally {
     viewer.free();
-    set_gpu_kernel_variant(1, true);
+    set_gpu_kernel_variant(1, true, 0);
   }
 }
 

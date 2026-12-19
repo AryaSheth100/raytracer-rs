@@ -580,12 +580,18 @@ pub enum RayCountMode {
 
 static RAY_COUNT_MODE: AtomicU32 = AtomicU32::new(RayCountMode::PerThreadAtomic as u32);
 static TRACE_IN_KERNEL: AtomicBool = AtomicBool::new(true);
+static DEBUG_STAGE: AtomicU32 = AtomicU32::new(0);
 
 /// Select the kernel variant used by renderers created *after* this call. Diagnostics use
 /// this to isolate driver/compiler problems; normal code never needs to call it.
-pub fn set_kernel_variant(mode: RayCountMode, trace_in_kernel: bool) {
+///
+/// `debug_stage` (0 = normal): 1 = sky only, 2 = brute-force primary hit only, 3 = BVH
+/// primary hit only, 4 = full path tracing with brute-force (no-BVH) intersection.
+/// Stages 2 and 4 only intersect spheres.
+pub fn set_kernel_variant(mode: RayCountMode, trace_in_kernel: bool, debug_stage: u32) {
     RAY_COUNT_MODE.store(mode as u32, Ordering::Relaxed);
     TRACE_IN_KERNEL.store(trace_in_kernel, Ordering::Relaxed);
+    DEBUG_STAGE.store(debug_stage.min(4), Ordering::Relaxed);
 }
 
 /// WGSL for the injected ray-counting hooks. The workgroup variable only exists in the
@@ -756,12 +762,13 @@ impl GpuRenderer {
         // the shader uses it as a loop watchdog and as an index bound.
         let node_count = flat.nodes.len().max(1) as u32;
         let wgsl_src = format!(
-            "const HAS_TRIS: bool = {};\nconst HAS_ALPHA: bool = {};\nconst STACK_SIZE: u32 = {}u;\nconst NODE_COUNT: u32 = {}u;\nconst TRACE_IN_KERNEL: bool = {};\n{}\n{}",
+            "const HAS_TRIS: bool = {};\nconst HAS_ALPHA: bool = {};\nconst STACK_SIZE: u32 = {}u;\nconst NODE_COUNT: u32 = {}u;\nconst TRACE_IN_KERNEL: bool = {};\nconst DEBUG_STAGE: u32 = {}u;\n{}\n{}",
             !scene.tri_geoms.is_empty(),
             has_alpha,
             stack_size,
             node_count,
             TRACE_IN_KERNEL.load(Ordering::Relaxed),
+            DEBUG_STAGE.load(Ordering::Relaxed),
             include_str!("pathtracer.wgsl"),
             ray_count_wgsl(current_ray_count_mode())
         );
@@ -2098,6 +2105,62 @@ mod tests {
         let cam = demo_camera(w as f64 / h as f64);
         let scene = demo_scene(2026, AccelMode::Bvh4);
         assert_cpu_gpu_match("demo", &scene, &cam, (w, h), 128, 30, 0.10);
+    }
+
+    /// The diagnostics kernel variants must be faithful: brute-force intersection (stage 4)
+    /// has to render the same image as BVH traversal, so a pass/fail difference between
+    /// them on some driver really isolates the traversal code.
+    /// Mutates the global kernel variant, so it is ignored by default; run alone with
+    /// `cargo test --features gpu -- --ignored --test-threads=1 debug_kernel`.
+    #[test]
+    #[ignore]
+    fn debug_kernel_brute_force_matches_bvh() {
+        let (w, h) = (160u32, 90u32);
+        let cam = demo_camera(w as f64 / h as f64);
+        let scene = demo_scene(2026, AccelMode::Bvh2);
+        let render = |stage: u32| -> Option<(Vec<Color>, u64)> {
+            set_kernel_variant(RayCountMode::PerThreadAtomic, true, stage);
+            let r = GpuRenderer::new(&scene, &cam, w, h);
+            set_kernel_variant(RayCountMode::PerThreadAtomic, true, 0);
+            let mut gpu = r.ok()?;
+            gpu.render_samples(256);
+            Some((gpu.read_image(), gpu.total_rays()))
+        };
+        let Some((bvh, bvh_rays)) = render(0) else {
+            eprintln!("skipping debug_kernel_brute_force_matches_bvh: no GPU adapter");
+            return;
+        };
+        let (brute, brute_rays) = render(4).unwrap();
+        let n = bvh.len() as f64;
+        let mse: f64 = bvh
+            .iter()
+            .zip(&brute)
+            .map(|(a, b)| {
+                let d = *a - *b;
+                (d.x * d.x + d.y * d.y + d.z * d.z) / 3.0
+            })
+            .sum::<f64>()
+            / n;
+        let mean = |img: &[Color]| img.iter().map(|c| c.x + c.y + c.z).sum::<f64>() / n;
+        eprintln!(
+            "brute vs bvh: rmse={:.4} mean {:.4} vs {:.4} rays {} vs {}",
+            mse.sqrt(),
+            mean(&brute),
+            mean(&bvh),
+            brute_rays,
+            bvh_rays
+        );
+        assert!(mse.sqrt() < 0.05);
+        assert!((mean(&brute) - mean(&bvh)).abs() < 0.01 * mean(&bvh));
+        let ratio = brute_rays as f64 / bvh_rays as f64;
+        assert!((0.99..=1.01).contains(&ratio), "ray ratio {ratio}");
+
+        // Stages 1-3 must at least produce finite, non-black images.
+        for stage in 1..=3 {
+            let (img, _) = render(stage).unwrap();
+            let m = mean(&img);
+            assert!(m.is_finite() && m > 0.05, "stage {stage} mean {m}");
+        }
     }
 
     #[test]

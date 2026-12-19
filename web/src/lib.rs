@@ -32,13 +32,15 @@ pub fn init_panic_hook() {
 /// `ray_count_mode`: 0 = workgroup reduction (uses workgroupBarrier), 1 = per-thread
 /// atomics (default, barrier-free), 2 = no ray counting. `trace_in_kernel = false`
 /// skips the path tracing itself while keeping bindings, accumulation and counting.
+/// `debug_stage`: 0 = normal, 1 = sky only, 2 = brute-force primary hit, 3 = BVH primary
+/// hit, 4 = full tracing with brute-force intersection (see `gpu::set_kernel_variant`).
 #[wasm_bindgen]
-pub fn set_gpu_kernel_variant(ray_count_mode: u32, trace_in_kernel: bool) {
+pub fn set_gpu_kernel_variant(ray_count_mode: u32, trace_in_kernel: bool, debug_stage: u32) {
     use raytracer_rs::gpu::{set_kernel_variant, RayCountMode};
     let mode = match ray_count_mode {
         0 => RayCountMode::WorkgroupReduce,
         2 => RayCountMode::Off,
         _ => RayCountMode::PerThreadAtomic,
     };
-    set_kernel_variant(mode, trace_in_kernel);
+    set_kernel_variant(mode, trace_in_kernel, debug_stage);
 }

@@ -752,7 +752,33 @@ fn hit_scene_mixed(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max: f3
     return Hit(closest, best_prim, best_b0, best_b1);
 }
 
+// --- Diagnostics: brute-force sphere intersection (no BVH, no traversal stack) ---
+// DEBUG_STAGE (injected from Rust; 0 in normal builds):
+//   1 = sky only, 2 = brute-force primary hit only, 3 = BVH primary hit only,
+//   4 = full path tracing with brute-force intersection. Spheres-only scenes.
+fn debug_brute_force() -> bool {
+    return DEBUG_STAGE == 2u || DEBUG_STAGE == 4u;
+}
+
+fn hit_spheres_brute(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max: f32, ignore_idx: u32) -> Hit {
+    var closest = min(t_max, 1e20);
+    var best_idx = EMPTY_NODE;
+    for (var i: u32 = 0u; i < params.sphere_count; i = i + 1u) {
+        if (i != ignore_idx) {
+            let t = hit_sphere(spheres[i].center_radius, origin, unit_dir, t_min, closest);
+            if (t > 0.0) {
+                closest = t;
+                best_idx = i;
+            }
+        }
+    }
+    return Hit(closest, best_idx, 0.0, 0.0);
+}
+
 fn hit_scene(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max: f32, ignore_idx: u32) -> Hit {
+    if (debug_brute_force()) {
+        return hit_spheres_brute(origin, unit_dir, t_min, t_max, ignore_idx);
+    }
     if (!HAS_TRIS) {
         return hit_scene_spheres(origin, unit_dir, t_min, t_max, ignore_idx);
     }
@@ -1018,6 +1044,11 @@ fn occluded_scene(
     ignore1: u32,
     ignore2: u32,
 ) -> bool {
+    if (debug_brute_force()) {
+        let ignore = select(ignore1, EMPTY_NODE, ignore1 == ignore2);
+        let h = hit_spheres_brute(origin, unit_dir, t_min, t_max, ignore);
+        return h.prim_ref != EMPTY_NODE && h.prim_ref != ignore2 && h.t < t_max;
+    }
     if (!HAS_TRIS) {
         return occluded_spheres(origin, unit_dir, t_min, t_max, ignore1, ignore2);
     }
@@ -1724,9 +1755,17 @@ fn trace_path(
     var aov_throughput = vec3<f32>(1.0);
     var aov_dist: f32 = 0.0;
 
+    if (DEBUG_STAGE == 1u) {
+        return TraceResult(background(cur_dir), vec3<f32>(0.5), vec3<f32>(0.0, 1.0, 0.0), 1.0);
+    }
+
     for (var bounce: u32 = 0u; bounce < params.max_depth; bounce = bounce + 1u) {
         *ray_count = *ray_count + 1u;
         let hit = hit_scene(cur_origin, cur_dir, cur_t_min, 1e20, ignore_idx);
+        if (DEBUG_STAGE == 2u || DEBUG_STAGE == 3u) {
+            let shade = select(vec3<f32>(0.1), vec3<f32>(1.0 / (1.0 + 0.1 * hit.t)), hit.prim_ref != EMPTY_NODE);
+            return TraceResult(shade, vec3<f32>(0.5), vec3<f32>(0.0, 1.0, 0.0), 1.0);
+        }
         if (hit.prim_ref == EMPTY_NODE) {
             let bg = background(cur_dir);
             if (!aov_recorded) {
