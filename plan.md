@@ -27,7 +27,7 @@ Constraints that apply to every item:
 - [x] B2. **Hardware ray tracing backend (native)**: wgpu `EXPERIMENTAL_RAY_QUERY` with
       BLAS/TLAS on Vulkan; `--gpu-traversal hwrt`; same shading code; image-equivalence test
       vs the software BVH; benchmark table software BVH vs hardware RT on the RX 9070 XT.
-- [ ] B3. **glTF 2.0 import + drag-and-drop**: zero-dependency `.glb`/`.gltf` loader (meshes,
+- [x] B3. **glTF 2.0 import + drag-and-drop**: zero-dependency `.glb`/`.gltf` loader (meshes,
       node transforms, PBR metallic-roughness, base colour / metallic-roughness / normal /
       emissive textures, embedded PNG; JPEG decoded via the browser on the web), normal
       mapping in the shader (also used for Sponza `map_bump`), drag a `.glb` onto the web page.
