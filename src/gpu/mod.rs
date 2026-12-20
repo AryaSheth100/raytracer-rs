@@ -159,15 +159,19 @@ struct GpuTriAttrib {
 /// dispersion coefficient as f32.
 fn encode_material(m: Material, tex_id: u32, light_prob: f32) -> [[f32; 4]; 2] {
     let word4 = match m {
-        Material::Dielectric { dispersion, .. } => dispersion as f32,
+        Material::Dielectric { dispersion, .. } => dispersion,
         _ => f32::from_bits(NO_BUMP),
     };
     let (mat_type, albedo, param1, param2) = match m {
         Material::Lambertian { albedo } => (0u32, albedo, 0.0f32, 0.0f32),
         Material::Metal { albedo, roughness } => (1u32, albedo, roughness as f32, 0.0f32),
-        Material::Dielectric { ior, roughness, .. } => {
-            (2u32, Color::new(1.0, 1.0, 1.0), ior as f32, roughness as f32)
-        }
+        // Dielectrics carry their interior absorption σa in the colour slot.
+        Material::Dielectric { ior, roughness, absorption: a, .. } => (
+            2u32,
+            Color::new(a[0] as f64, a[1] as f64, a[2] as f64),
+            ior as f32,
+            roughness as f32,
+        ),
         Material::Emissive { color } => (3u32, color, 0.0f32, light_prob),
     };
     [
@@ -184,15 +188,18 @@ fn encode_material(m: Material, tex_id: u32, light_prob: f32) -> [[f32; 4]; 2] {
 impl From<&Sphere> for GpuSphere {
     fn from(s: &Sphere) -> Self {
         let dispersion = match s.material {
-            Material::Dielectric { dispersion, .. } => dispersion as f32,
+            Material::Dielectric { dispersion, .. } => dispersion,
             _ => 0.0,
         };
         let (mat_type, albedo, param, param2) = match s.material {
             Material::Lambertian { albedo } => (0, albedo, 0.0, 0.0),
             Material::Metal { albedo, roughness } => (1, albedo, roughness as f32, 0.0),
-            Material::Dielectric { ior, roughness, .. } => {
-                (2, Color::new(1.0, 1.0, 1.0), ior as f32, roughness as f32)
-            }
+            Material::Dielectric { ior, roughness, absorption: a, .. } => (
+                2,
+                Color::new(a[0] as f64, a[1] as f64, a[2] as f64),
+                ior as f32,
+                roughness as f32,
+            ),
             Material::Emissive { color } => (3, color, 0.0, 0.0),
         };
         Self {
@@ -332,12 +339,12 @@ fn mat_dedup_key(m: Material, tex_id: u32) -> [u64; 5] {
             (albedo.z as f32).to_bits() as u64,
             (((roughness as f32).to_bits() as u64) << 32) | (tex_id as u64),
         ],
-        Material::Dielectric { ior, roughness, dispersion } => [
+        Material::Dielectric { ior, roughness, dispersion, absorption: a } => [
             2,
             (ior as f32).to_bits() as u64,
             (roughness as f32).to_bits() as u64,
-            (dispersion as f32).to_bits() as u64,
-            0,
+            dispersion.to_bits() as u64 | ((a[2].to_bits() as u64) << 32),
+            a[0].to_bits() as u64 | ((a[1].to_bits() as u64) << 32),
         ],
         Material::Emissive { color } => [
             3,
@@ -1519,6 +1526,13 @@ impl GpuRenderer {
         // all (a runtime-disabled branch still cost 4-9% from register pressure). The other
         // variant is built lazily when fog is switched on/off (see `set_fog`).
         let shader_src = with_decl(&shader_src, &spectral_wgsl_consts(scene.spectral));
+        // Glass interior media are compiled in only when some glass absorbs (keeps register
+        // pressure, and so throughput, unchanged for every other scene).
+        let has_media = {
+            let absorbs = |m: &Material| matches!(m, Material::Dielectric { absorption: a, .. } if a.iter().any(|&v| v > 0.0));
+            scene.spheres.iter().any(|s| absorbs(&s.material)) || scene.tri_attribs.iter().any(|a| absorbs(&a.material))
+        };
+        let shader_src = with_decl(&shader_src, &format!("const HAS_MEDIA: bool = {has_media};\n"));
         let has_fog = scene.fog.is_some();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pathtracer-wgsl"),
@@ -3577,7 +3591,7 @@ mod tests {
             vec![Sphere {
                 center: Vec3::new(0.0, 0.0, -5.0),
                 radius: 1.0,
-                material: Material::Dielectric { ior: 1.5, roughness: 0.0, dispersion: 0.0 },
+                material: Material::Dielectric { ior: 1.5, roughness: 0.0, dispersion: 0.0, absorption: [0.0; 3] },
             }],
             true,
             AccelMode::Bvh2,
@@ -4094,6 +4108,18 @@ mod tests {
         toggled.set_fog(None);
         let m_off = mean(&mut toggled);
         assert!((m_off - m_plain).abs() < 0.03 * m_plain, "fog off again: {m_off} vs {m_plain}");
+    }
+
+    /// Tinted glass (interior absorption) on spheres and triangle meshes, rough and smooth,
+    /// matches the CPU in RGB and spectral mode.
+    #[test]
+    fn gpu_tinted_glass_matches_cpu_statistically() {
+        let (w, h) = (96usize, 54usize);
+        let cam = crate::scene::tinted_glass_test_camera(w as f64 / h as f64);
+        let rgb = crate::scene::tinted_glass_test_scene(AccelMode::Bvh4);
+        assert_cpu_gpu_match("tinted-glass", &rgb, &cam, (w, h), 1024, 16, 0.02);
+        let spec = crate::scene::tinted_glass_test_scene(AccelMode::Bvh4).with_spectral(Some(true));
+        assert_cpu_gpu_match("tinted-glass-spectral", &spec, &cam, (w, h), 2048, 16, 0.02);
     }
 
     /// Spectral transport with dispersive glass (prism showcase) matches the CPU.

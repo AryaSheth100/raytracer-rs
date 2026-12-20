@@ -14,7 +14,12 @@ pub enum Material {
     /// `ior` is the index at the sodium d-line (587.6 nm). `dispersion` is Cauchy's B
     /// coefficient in µm² (0 = non-dispersive; BK7 ≈ 0.0042, dense flint ≈ 0.012):
     /// n(λ) = ior + B·(1/λ² − 1/λ_d²). Dispersive glass makes paths spectral (see `spectral`).
-    Dielectric { ior: f64, roughness: f64, dispersion: f64 },
+    ///
+    /// `absorption` is the interior medium's absorption coefficient σa per unit length (RGB;
+    /// all zero = clear glass): light travelling a distance d inside is attenuated by
+    /// exp(−σa·d) (Beer–Lambert), so thick parts look more saturated than thin ones.
+    /// Stored as f32 so `Material` (copied into every triangle) stays 40 bytes.
+    Dielectric { ior: f64, roughness: f64, dispersion: f32, absorption: [f32; 3] },
     /// Light source emitting constant radiance.
     Emissive { color: Color },
 }
@@ -543,6 +548,15 @@ fn pdf_ggx_dielectric_local(
 }
 
 #[cfg(test)]
+mod size_probe {
+    /// `Material` is copied into every triangle; dispersion/absorption must not grow it.
+    #[test]
+    fn material_stays_40_bytes() {
+        assert_eq!(std::mem::size_of::<super::Material>(), 40);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -616,6 +630,7 @@ mod tests {
                 ior: 1.5,
                 roughness: 0.3,
                 dispersion: 0.0,
+                absorption: [0.0; 3],
             },
         ];
         for &mat in &materials {
@@ -659,6 +674,7 @@ mod tests {
                 ior: 1.5,
                 roughness: 0.4,
                 dispersion: 0.0,
+                absorption: [0.0; 3],
             },
         ];
         for &mat in &mats {
@@ -695,6 +711,7 @@ mod tests {
                     ior: 1.5,
                     roughness: 0.35,
                     dispersion: 0.0,
+                    absorption: [0.0; 3],
                 },
                 n,
                 front,
@@ -742,6 +759,7 @@ mod tests {
                 ior: 1.5,
                 roughness: 0.0,
                 dispersion: 0.0,
+                absorption: [0.0; 3],
             },
             n,
             true,

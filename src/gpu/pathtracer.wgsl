@@ -1309,7 +1309,8 @@ fn decode_hit_surface(hit: Hit, cur_origin: vec3<f32>, cur_dir: vec3<f32>) -> Hi
         normal = ns;
 
         var alb_param = minfo.albedo_param;
-        if (minfo.tex_id != NO_TEX) {
+        // Textures modulate Lambertian/Metal albedo only (dielectrics keep σa here).
+        if (minfo.tex_id != NO_TEX && minfo.mat_type <= MAT_METAL) {
             let tc = sample_tex_atlas(minfo.tex_id, uv).xyz;
             alb_param = vec4<f32>(alb_param.xyz * tc, alb_param.w);
         }
@@ -1589,6 +1590,8 @@ fn trace_path(
     var aov_throughput = vec3<f32>(1.0);
     var aov_dist: f32 = 0.0;
     var companions_alive = SPECTRAL;
+    // Absorption σa of the glass interior the path is in (zero = outside).
+    var medium_sigma = vec3<f32>(0.0);
     if (SPECTRAL) {
         spec_begin(rand_f32(rng));
     }
@@ -1624,6 +1627,9 @@ fn trace_path(
                         aov_recorded = true;
                     }
                     aov_dist = aov_dist + ts;
+                    if (HAS_MEDIA) {
+                        throughput = throughput * exp(-medium_sigma * ts);
+                    }
                     throughput = throughput * spec_up(params.fog_albedo.xyz);
                     if (params.integrator != INT_NAIVE) {
                         radiance = radiance + throughput * medium_nee(p, cur_dir, rng, ray_count);
@@ -1675,6 +1681,10 @@ fn trace_path(
         }
 
         aov_dist = aov_dist + hit.t;
+        if (HAS_MEDIA && any(medium_sigma > vec3<f32>(0.0))) {
+            // Beer-Lambert through the glass interior up to this hit.
+            throughput = throughput * exp(-medium_sigma * hit.t);
+        }
         let hs = decode_hit_surface(hit, cur_origin, cur_dir);
         let is_tri = hs.is_tri;
         let point = hs.point;
@@ -1715,8 +1725,9 @@ fn trace_path(
             break;
         }
 
-        // AOV albedo stays RGB; transport uses spectral values.
-        let rgb_albedo = sp.albedo_param.xyz;
+        // AOV albedo stays RGB; transport uses spectral values. Dielectrics store σa in the
+        // colour slot, so their AOV albedo is white (as on the CPU).
+        let rgb_albedo = select(sp.albedo_param.xyz, vec3<f32>(1.0), sp.mat_type == MAT_DIELECTRIC);
         if (SPECTRAL) {
             if (sp.mat_type == MAT_DIELECTRIC) {
                 if (sp.dispersion > 0.0) {
@@ -1740,7 +1751,7 @@ fn trace_path(
         }
 
         if (!aov_recorded && !is_delta) {
-            aov_albedo = aov_throughput * select(sp.albedo_param.xyz, rgb_albedo, SPECTRAL);
+            aov_albedo = aov_throughput * rgb_albedo;
             aov_normal = normal;
             aov_depth = aov_dist;
             aov_mesh_id = select(hit_mesh_id, 0.5, aov_hit_delta);
@@ -1865,6 +1876,10 @@ fn trace_path(
         throughput = throughput * bsdf_weight;
         if (throughput.x <= 0.0 && throughput.y <= 0.0 && throughput.z <= 0.0) {
             break;
+        }
+        // Refraction through glass enters (front face) or leaves (back face) its medium.
+        if (HAS_MEDIA && sp.mat_type == MAT_DIELECTRIC && (dot(bs.wi, ng) > 0.0) != (dot(wo, ng) > 0.0)) {
+            medium_sigma = select(vec3<f32>(0.0), spec_up(sp.albedo_param.xyz), front_face);
         }
 
         if (bounce >= 3u) {

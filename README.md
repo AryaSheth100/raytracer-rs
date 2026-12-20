@@ -506,7 +506,7 @@ python3 -m http.server 8080 --directory web/dist
 
 > **Repository setup note**: GitHub Pages must be enabled once by the repository admin under **Settings → Pages → Source: GitHub Actions** for `https://aryasheth100.github.io/raytracer-rs/` to go live. Until then, `pages.yml` still builds the site on every push (so the web build stays tested) but skips the deploy job with a notice instead of failing.
 
-## Volumetrics: fog and light shafts (`scene.rs` `Fog`, `pathtracer.wgsl`)
+## Volumetrics: fog, light shafts and tinted glass (`scene.rs` `Fog`, `pathtracer.wgsl`)
 
 ![Sun shafts through fog in Crytek Sponza](docs/fog_sponza.jpg)
 
@@ -519,6 +519,14 @@ A homogeneous **participating medium** confined to a box (by default the bounds 
 - **Next-event estimation from inside the medium**: one light sample and one environment sample, weighted by the phase function and the shadow ray's **transmittance**, combined with phase sampling by MIS. Surface NEE shadow rays are attenuated by transmittance too. This is what makes visible **light shafts**.
 - **Controls:** `--fog τ` (optical depth across the fog box, so it means the same at any scene scale), `--fog-g g`, `--fog-albedo a`; in the web demo an *Atmosphere* group with Fog and Anisotropy sliders (also in share links). ReSTIR is bypassed while fog is on (its reservoirs don't model transmittance). The fog code is a compile-time specialisation (`HAS_FOG`): with fog off the shader contains no medium code (a runtime-disabled branch alone cost 4–9% throughput from register pressure), and the fog variant is compiled on first use.
 - **Tests:** box overlap and Beer–Lambert transmittance; HG normalisation, sampled pdf = phase value and mean cosine = g; a **medium white furnace** (albedo-1 fog under uniform light stays at 1 for every integrator, CPU and GPU); absorbing fog in front of an emitter matches Le·e^(−σt·d); CPU/GPU statistical parity on a foggy Cornell box (mean difference ≤ 3·10⁻⁴, ray counts within 0.01%).
+
+### Per-object media: tinted glass
+
+![Stanford dragon in amber glass: thin parts pale, thick parts deep red](docs/glass_dragon.jpg)
+
+*`--scene-file scenes/glass_dragon.json` on the GPU (1600×900, 8192 spp, 63 s): one material, `"absorption": [1.5, 7.0, 16.0]`.*
+
+Glass can contain an **absorbing medium**: `Dielectric { absorption: σa }` (RGB, per unit length; JSON `"absorption": [r, g, b]`). The path tracks which glass interior it is in: refraction through a front face enters the medium and through a back face leaves it, and every segment inside is attenuated by exp(−σa·d) (Beer–Lambert). Colour therefore depends on **thickness**, unlike a surface tint: the dragon's thin claws and horns are pale amber and its thick body is deep red. This works for spheres and triangle meshes, smooth and rough glass, CPU and GPU, RGB and spectral mode (σa is upsampled to a spectrum like other colours). `Material` stays 40 bytes (dispersion and σa are stored as f32). Tests: index-matched glass (ior 1, so no refraction) gives exactly Le·e^(−σa·2r) in RGB, and in spectral mode matches the integral of e^(−σa(λ)·2r) over wavelength within 2%; thick glass is more saturated than thin glass; CPU/GPU parity on spheres and a triangle box, smooth and rough, in RGB and spectral mode (mean differences ≤ 4·10⁻⁴). Scattering inside objects (subsurface) is not implemented; scattering media are the fog box above.
 
 ## Spectral rendering and dispersion (`spectral.rs`, `pathtracer.wgsl`)
 

@@ -1130,6 +1130,11 @@ impl Scene {
         // RGB quantity entering the path goes through `up`.
         let up = |c: Color| if SPECTRAL { wl.upsample(c) } else { c };
         let mut companions_alive = SPECTRAL;
+        // Absorption σa of the glass interior the path is currently in (zero = outside).
+        let mut medium_sigma = Color::default();
+        let attenuate = |sigma: Color, d: f64| {
+            Color::new((-sigma.x * d).exp(), (-sigma.y * d).exp(), (-sigma.z * d).exp())
+        };
         let mut cur_ray = Ray {
             origin: ray.origin,
             dir: ray.dir.unit(),
@@ -1168,6 +1173,9 @@ impl Scene {
                             aov_recorded = true;
                         }
                         aov_dist += ts;
+                        if medium_sigma != Color::default() {
+                            throughput = throughput.hadamard(attenuate(medium_sigma, ts));
+                        }
                         throughput = throughput.hadamard(up(fog.albedo));
                         if self.integrator != Integrator::Naive {
                             radiance += throughput.hadamard(self.medium_nee::<SPECTRAL>(p, cur_ray.dir, &fog, rng, ray_count, wl));
@@ -1225,6 +1233,10 @@ impl Scene {
 
             aov_dist += hit.t;
             let is_tri = HAS_TRIS && (hit.prim_ref & PRIM_TRI_BIT) != 0;
+            if medium_sigma != Color::default() {
+                // Beer-Lambert through the glass interior up to this hit.
+                throughput = throughput.hadamard(attenuate(medium_sigma, hit.t));
+            }
 
             if let Material::Emissive { color } = hit.material {
                 if !aov_recorded {
@@ -1285,16 +1297,17 @@ impl Scene {
                 match hit.material {
                     Material::Lambertian { albedo } => Material::Lambertian { albedo: up(albedo) },
                     Material::Metal { albedo, roughness } => Material::Metal { albedo: up(albedo), roughness },
-                    Material::Dielectric { ior, roughness, dispersion } if dispersion > 0.0 => {
+                    Material::Dielectric { ior, roughness, dispersion, absorption } if dispersion > 0.0 => {
                         // Each wavelength refracts differently: keep only the hero (x3).
                         if companions_alive {
                             throughput = Color::new(throughput.x * 3.0, 0.0, 0.0);
                             companions_alive = false;
                         }
                         Material::Dielectric {
-                            ior: crate::spectral::cauchy_ior(ior, dispersion, wl.lambda[0]),
+                            ior: crate::spectral::cauchy_ior(ior, dispersion as f64, wl.lambda[0]),
                             roughness,
                             dispersion,
+                            absorption,
                         }
                     }
                     m => m,
@@ -1475,6 +1488,16 @@ impl Scene {
             throughput = throughput.hadamard(bsdf_weight);
             if throughput.x <= 0.0 && throughput.y <= 0.0 && throughput.z <= 0.0 {
                 break;
+            }
+            // Refraction through glass enters (front face) or leaves (back face) its medium.
+            if let Material::Dielectric { absorption: a, .. } = hit.material {
+                if (sample.wi.dot(hit.ng) > 0.0) != (wo.dot(hit.ng) > 0.0) {
+                    medium_sigma = if hit.front_face {
+                        up(Color::new(a[0] as f64, a[1] as f64, a[2] as f64))
+                    } else {
+                        Color::default()
+                    };
+                }
             }
 
             if bounce >= 3 {
@@ -2002,6 +2025,7 @@ pub fn demo_scene(seed: u64, accel: AccelMode) -> Scene {
                     ior: 1.5,
                     roughness: 0.0,
                     dispersion: 0.0,
+                    absorption: [0.0; 3],
                 }
             } else {
                 Material::Emissive {
@@ -2022,6 +2046,7 @@ pub fn demo_scene(seed: u64, accel: AccelMode) -> Scene {
             ior: 1.5,
             roughness: 0.0,
             dispersion: 0.0,
+            absorption: [0.0; 3],
         },
     });
     spheres.push(Sphere {
@@ -2092,6 +2117,7 @@ pub fn field_scene(n: usize, seed: u64, accel: AccelMode) -> Scene {
             ior: 1.5,
             roughness: 0.0,
             dispersion: 0.0,
+            absorption: [0.0; 3],
         },
     });
     Scene::with_accel(spheres, true, accel)
@@ -2172,6 +2198,7 @@ pub fn cornell_scene(accel: AccelMode) -> Scene {
             ior: 1.5,
             roughness: 0.0,
             dispersion: 0.0,
+            absorption: [0.0; 3],
         },
     });
     Scene::with_accel(spheres, false, accel)
@@ -2343,7 +2370,7 @@ pub fn prism_scene(accel: AccelMode) -> Scene {
     let mut attribs = Vec::new();
     let floor = Material::Lambertian { albedo: Color::new(0.5, 0.5, 0.5) };
     let wall = Material::Lambertian { albedo: Color::new(0.12, 0.12, 0.13) };
-    let flint = Material::Dielectric { ior: 1.785, roughness: 0.0, dispersion: 0.016 };
+    let flint = Material::Dielectric { ior: 1.785, roughness: 0.0, dispersion: 0.016, absorption: [0.0; 3] };
     let strip = Material::Emissive { color: Color::new(8.0, 8.0, 8.0) };
     push_quad(
         &mut geoms,
@@ -2391,6 +2418,41 @@ pub fn prism_scene(accel: AccelMode) -> Scene {
 
 pub fn prism_camera(aspect: f64) -> Camera {
     Camera::new(Vec3::new(0.0, 1.15, 4.3), Vec3::new(0.0, 0.75, 0.0), 38.0, aspect, 0.0)
+}
+
+/// Tinted-glass test scene (spheres and a triangle box with interior absorption over a
+/// floor, sphere light + sky); used by the CPU/GPU parity tests.
+#[cfg(all(test, feature = "gpu"))]
+pub(crate) fn tinted_glass_test_scene(accel: AccelMode) -> Scene {
+    let mut geoms = Vec::new();
+    let mut attribs = Vec::new();
+    let floor = Material::Lambertian { albedo: Color::new(0.7, 0.7, 0.7) };
+    let amber = Material::Dielectric { ior: 1.5, roughness: 0.0, dispersion: 0.0, absorption: [0.1, 0.6, 1.6] };
+    let teal = Material::Dielectric { ior: 1.45, roughness: 0.15, dispersion: 0.0, absorption: [1.4, 0.3, 0.5] };
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(-4.0, 0.0, -4.0),
+        Point::new(-4.0, 0.0, 4.0),
+        Point::new(4.0, 0.0, 4.0),
+        Point::new(4.0, 0.0, -4.0),
+        floor,
+    );
+    push_box(&mut geoms, &mut attribs, Point::new(0.3, 0.0, -0.6), Point::new(1.3, 1.2, 0.4), teal);
+    let spheres = vec![
+        Sphere { center: Point::new(-0.8, 0.7, 0.0), radius: 0.7, material: amber },
+        Sphere {
+            center: Point::new(-1.5, 3.5, 2.0),
+            radius: 0.5,
+            material: Material::Emissive { color: Color::new(12.0, 12.0, 12.0) },
+        },
+    ];
+    Scene::with_prims(spheres, geoms, attribs, Vec::new(), Vec::new(), true, accel)
+}
+
+#[cfg(all(test, feature = "gpu"))]
+pub(crate) fn tinted_glass_test_camera(aspect: f64) -> Camera {
+    Camera::new(Vec3::new(0.0, 1.6, 4.5), Vec3::new(0.0, 0.6, 0.0), 40.0, aspect, 0.0)
 }
 
 /// Classic Cornell box built from triangles using the published Cornell Program of
@@ -2666,6 +2728,7 @@ pub fn materials_scene(accel: AccelMode) -> Scene {
                 ior: 1.5,
                 roughness: r,
                 dispersion: 0.0,
+                absorption: [0.0; 3],
             },
         });
     }
@@ -2797,6 +2860,7 @@ pub fn many_lights_scene(accel: AccelMode) -> Scene {
                 ior: 1.5,
                 roughness: 0.02,
                 dispersion: 0.0,
+                absorption: [0.0; 3],
             },
             _ => Material::Lambertian {
                 albedo: Color::new(0.75, 0.73, 0.70),
@@ -3054,8 +3118,16 @@ pub(crate) fn parse_material_json(v: &JsonValue) -> Result<Material, String> {
         "dielectric" | "glass" => {
             let ior = v.get("ior").map_or(Ok(1.5), |x| x.as_f64())?;
             let roughness = v.get("roughness").map_or(Ok(0.0), |r| r.as_f64())?;
-            let dispersion = v.get("dispersion").map_or(Ok(0.0), |d| d.as_f64())?.max(0.0);
-            Ok(Material::Dielectric { ior, roughness, dispersion })
+            let dispersion = v.get("dispersion").map_or(Ok(0.0), |d| d.as_f64())?.max(0.0) as f32;
+            // Interior absorption σa per unit length (RGB), e.g. "absorption": [0.0, 0.4, 1.2].
+            let absorption = match v.get("absorption") {
+                Some(a) => {
+                    let a = a.as_vec3()?;
+                    [a[0].max(0.0) as f32, a[1].max(0.0) as f32, a[2].max(0.0) as f32]
+                }
+                None => [0.0; 3],
+            };
+            Ok(Material::Dielectric { ior, roughness, dispersion, absorption })
         }
         "emissive" => {
             let c = v
@@ -4149,6 +4221,85 @@ mod tests {
         }
     }
 
+    /// Index-matched (ior 1) glass with interior absorption in front of an emitter: no
+    /// refraction or Fresnel, so radiance = Le * exp(-σa * chord) exactly (Beer-Lambert),
+    /// in RGB and spectral mode.
+    #[test]
+    fn glass_absorption_follows_beer_lambert() {
+        let le = 2.0;
+        let sigma = [0.2f32, 0.5, 1.0];
+        // Very narrow field of view: every pixel's ray crosses the sphere almost through
+        // its centre, so the chord is 2r = 2.
+        let cam = Camera::new(Vec3::new(0.0, 0.0, 6.0), Vec3::new(0.0, 0.0, 0.0), 0.5, 1.0, 0.0);
+        for spectral in [false, true] {
+            let scene = Scene::with_accel(
+                vec![
+                    Sphere {
+                        center: Vec3::new(0.0, 0.0, 0.0),
+                        radius: 1.0,
+                        material: Material::Dielectric { ior: 1.0, roughness: 0.0, dispersion: 0.0, absorption: sigma },
+                    },
+                    Sphere {
+                        center: Vec3::new(0.0, 0.0, -200.0),
+                        radius: 150.0,
+                        material: Material::Emissive { color: Color::new(le, le, le) },
+                    },
+                ],
+                false,
+                AccelMode::Bvh4,
+            )
+            .with_spectral(Some(spectral));
+            let (px, _) = render_cpu(&scene, &cam, 4, 4, 1024, 8, 4);
+            let m = px.iter().fold(Color::default(), |a, c| a + *c) / px.len() as f64;
+            let expect = if spectral {
+                // Absorption is non-linear, so the spectral reference integrates
+                // exp(-σ(λ)·2) over wavelength with the same Smits-upsampled σ(λ).
+                let s = Color::new(sigma[0] as f64, sigma[1] as f64, sigma[2] as f64);
+                let n = 4700;
+                let dl = (crate::spectral::LAMBDA_MAX - crate::spectral::LAMBDA_MIN) / n as f64;
+                let mut acc = Color::default();
+                for i in 0..n {
+                    let l = crate::spectral::LAMBDA_MIN + (i as f64 + 0.5) * dl;
+                    let sl = crate::spectral::smits_value(s, &crate::spectral::smits_basis_at(l));
+                    acc += crate::spectral::rgb_weight(l) * (le * (-2.0 * sl).exp() * dl);
+                }
+                [acc.x, acc.y, acc.z]
+            } else {
+                sigma.map(|s| le * (-2.0 * s as f64).exp())
+            };
+            // RGB is exact; spectral leaves only wavelength-sampling noise.
+            let tol = if spectral { 0.02 } else { 1e-3 };
+            for (got, want) in [(m.x, expect[0]), (m.y, expect[1]), (m.z, expect[2])] {
+                assert!((got - want).abs() < tol * want.max(0.1), "spectral={spectral}: {m:?} vs {expect:?}");
+            }
+        }
+    }
+
+    /// Thicker glass absorbs more: the same tinted material looks more saturated through a
+    /// big sphere than through a small one (a per-object medium, not a surface tint).
+    #[test]
+    fn glass_absorption_depends_on_thickness() {
+        let sigma = [0.05f32, 0.4, 0.9];
+        let mat = Material::Dielectric { ior: 1.0, roughness: 0.0, dispersion: 0.0, absorption: sigma };
+        let le = Material::Emissive { color: Color::new(1.0, 1.0, 1.0) };
+        let cam = Camera::new(Vec3::new(0.0, 0.0, 8.0), Vec3::new(0.0, 0.0, 0.0), 0.4, 1.0, 0.0);
+        let blue_ratio = |r: f64| {
+            let scene = Scene::with_accel(
+                vec![
+                    Sphere { center: Vec3::new(0.0, 0.0, 0.0), radius: r, material: mat },
+                    Sphere { center: Vec3::new(0.0, 0.0, -200.0), radius: 150.0, material: le },
+                ],
+                false,
+                AccelMode::Bvh4,
+            );
+            let (px, _) = render_cpu(&scene, &cam, 2, 2, 64, 8, 2);
+            let m = px.iter().fold(Color::default(), |a, c| a + *c) / px.len() as f64;
+            m.z / m.x
+        };
+        let (thin, thick) = (blue_ratio(0.25), blue_ratio(1.5));
+        assert!(thick < 0.5 * thin, "blue/red through thin {thin} vs thick {thick}");
+    }
+
     /// Spectral transport of a scene without dispersion reproduces the RGB render
     /// (Smits upsampling round-trips colours within ~1-3%, interreflections compound it).
     #[test]
@@ -4462,6 +4613,7 @@ mod tests {
                         ior: 1.5,
                         roughness: 0.0,
                         dispersion: 0.0,
+                        absorption: [0.0; 3],
                     },
                 },
                 Sphere {
