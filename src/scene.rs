@@ -1584,8 +1584,15 @@ impl Scene {
                     "{{\"type\": \"metal\", \"albedo\": [{}, {}, {}], \"roughness\": {roughness}{tex_str}}}",
                     albedo.x, albedo.y, albedo.z
                 ),
-                Material::Dielectric { ior, roughness, .. } => {
-                    format!("{{\"type\": \"dielectric\", \"ior\": {ior}, \"roughness\": {roughness}}}")
+                Material::Dielectric { ior, roughness, dispersion, absorption: a } => {
+                    let mut extra = String::new();
+                    if dispersion > 0.0 {
+                        extra += &format!(", \"dispersion\": {dispersion}");
+                    }
+                    if a.iter().any(|&v| v > 0.0) {
+                        extra += &format!(", \"absorption\": [{}, {}, {}]", a[0], a[1], a[2]);
+                    }
+                    format!("{{\"type\": \"dielectric\", \"ior\": {ior}, \"roughness\": {roughness}{extra}}}")
                 }
                 Material::Emissive { color } => format!(
                     "{{\"type\": \"emissive\", \"color\": [{}, {}, {}]}}",
@@ -3118,7 +3125,17 @@ pub(crate) fn parse_material_json(v: &JsonValue) -> Result<Material, String> {
         "dielectric" | "glass" => {
             let ior = v.get("ior").map_or(Ok(1.5), |x| x.as_f64())?;
             let roughness = v.get("roughness").map_or(Ok(0.0), |r| r.as_f64())?;
-            let dispersion = v.get("dispersion").map_or(Ok(0.0), |d| d.as_f64())?.max(0.0) as f32;
+            let mut ior = ior;
+            let mut dispersion = v.get("dispersion").map_or(Ok(0.0), |d| d.as_f64())?.max(0.0) as f32;
+            // Real glass data: "sellmeier": {"b": [B1, B2, B3], "c": [C1, C2, C3]} (C in µm²),
+            // fitted to the two-term Cauchy form the renderer uses (overrides ior/dispersion).
+            if let Some(sm) = v.get("sellmeier") {
+                let b = sm.get("b").ok_or("sellmeier needs \"b\"")?.as_vec3()?;
+                let c = sm.get("c").ok_or("sellmeier needs \"c\"")?.as_vec3()?;
+                let (n_d, b_cauchy, _err) = crate::spectral::cauchy_from_sellmeier(b, c);
+                ior = n_d;
+                dispersion = b_cauchy.max(0.0) as f32;
+            }
             // Interior absorption σa per unit length (RGB), e.g. "absorption": [0.0, 0.4, 1.2].
             let absorption = match v.get("absorption") {
                 Some(a) => {
@@ -4382,6 +4399,37 @@ mod tests {
         };
         let (cd, cf) = (chroma(&disp), chroma(&flat));
         assert!(cd > 4.0 * cf && cd > 0.05, "chroma with dispersion {cd} vs without {cf}");
+    }
+
+    /// Dispersion and absorption survive JSON export -> parse; Sellmeier data is fitted.
+    #[test]
+    fn dielectric_json_round_trip_and_sellmeier() {
+        let m = Material::Dielectric { ior: 1.7, roughness: 0.1, dispersion: 0.016, absorption: [0.5, 1.0, 2.0] };
+        let scene = Scene::with_accel(
+            vec![Sphere { center: Vec3::new(0.0, 0.0, 0.0), radius: 1.0, material: m }],
+            false,
+            AccelMode::Bvh4,
+        );
+        let cam = Camera::new(Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, 0.0), 40.0, 1.0, 0.0);
+        let json = scene.to_json(
+            &cam,
+            &ExportConfig { name: "glass", width: 64, height: 64, samples: 16, depth: 8, env_path: None },
+        );
+        let loaded = load_scene_from_bytes(&json, Path::new("."), 1.0, AccelMode::Bvh4, |_| Ok(None)).unwrap();
+        let Material::Dielectric { ior, roughness, dispersion, absorption } = loaded.scene.spheres[0].material else {
+            panic!("not glass after round trip");
+        };
+        assert_eq!((ior, roughness, dispersion, absorption), (1.7, 0.1, 0.016, [0.5, 1.0, 2.0]));
+
+        let v = crate::json::parse_json(
+            r#"{"type": "glass", "sellmeier": {"b": [1.03961212, 0.231792344, 1.01046945],
+                "c": [0.00600069867, 0.0200179144, 103.560653]}}"#,
+        )
+        .unwrap();
+        let Material::Dielectric { ior, dispersion, .. } = parse_material_json(&v).unwrap() else {
+            panic!("not glass");
+        };
+        assert!((ior - 1.5168).abs() < 3e-4 && dispersion > 0.003 && dispersion < 0.006, "{ior} {dispersion}");
     }
 
     #[test]

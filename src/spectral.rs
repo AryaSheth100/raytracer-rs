@@ -168,6 +168,32 @@ pub fn cauchy_ior(ior: f64, b: f64, lambda_nm: f64) -> f64 {
     ior + b * (1.0 / (l * l) - 1.0 / (LAMBDA_D_UM * LAMBDA_D_UM))
 }
 
+/// Sellmeier equation: n²(λ) = 1 + Σ Bᵢ λ² / (λ² − Cᵢ), λ in µm, Cᵢ in µm².
+pub fn sellmeier_ior(b: [f64; 3], c: [f64; 3], lambda_nm: f64) -> f64 {
+    let l2 = (lambda_nm * 1e-3).powi(2);
+    (1.0 + (0..3).map(|i| b[i] * l2 / (l2 - c[i])).sum::<f64>()).sqrt()
+}
+
+/// Least-squares fit of a Sellmeier glass to the two-term Cauchy form the renderer uses,
+/// n(λ) ≈ A + B/λ², over 400–700 nm. Returns (n at λ_d, B) = (`ior`, `dispersion`) and the
+/// largest absolute IOR error of the fit over that range.
+pub fn cauchy_from_sellmeier(b: [f64; 3], c: [f64; 3]) -> (f64, f64, f64) {
+    let samples: Vec<(f64, f64)> = (0..=60)
+        .map(|i| {
+            let l = 400.0 + 5.0 * i as f64;
+            (1.0 / (l * 1e-3).powi(2), sellmeier_ior(b, c, l))
+        })
+        .collect();
+    let n = samples.len() as f64;
+    let (sx, sy) = samples.iter().fold((0.0, 0.0), |(a, b), (x, y)| (a + x, b + y));
+    let (sxx, sxy) = samples.iter().fold((0.0, 0.0), |(a, b), (x, y)| (a + x * x, b + x * y));
+    let slope = (n * sxy - sx * sy) / (n * sxx - sx * sx);
+    let a = (sy - slope * sx) / n;
+    let err = samples.iter().map(|(x, y)| (a + slope * x - y).abs()).fold(0.0, f64::max);
+    let ior_d = a + slope / (LAMBDA_D_UM * LAMBDA_D_UM);
+    (ior_d, slope, err)
+}
+
 /// The three wavelengths of one path, their sampling densities and Smits basis values.
 #[derive(Clone, Copy, Debug)]
 pub struct Wavelengths {
@@ -305,6 +331,20 @@ mod tests {
         }
         let mean = acc / n as f64;
         assert!((mean.x - c.x).abs() < 0.06 && (mean.y - c.y).abs() < 0.06 && (mean.z - c.z).abs() < 0.06, "{mean:?}");
+    }
+
+    /// Schott N-BK7 Sellmeier data: n_d = 1.5168, n_F − n_C = 0.00805; the two-term Cauchy
+    /// fit reproduces it to < 3e-4 over 400–700 nm.
+    #[test]
+    fn sellmeier_bk7_fits_cauchy() {
+        let b = [1.03961212, 0.231792344, 1.01046945];
+        let c = [0.00600069867, 0.0200179144, 103.560653];
+        assert!((sellmeier_ior(b, c, 587.56) - 1.5168).abs() < 1e-4);
+        let (ior, disp, err) = cauchy_from_sellmeier(b, c);
+        assert!((ior - 1.5168).abs() < 3e-4, "ior {ior}");
+        assert!(err < 3e-4, "max fit error {err}");
+        let dn = cauchy_ior(ior, disp, 486.13) - cauchy_ior(ior, disp, 656.27);
+        assert!((dn - 0.00805).abs() < 3e-4, "n_F - n_C {dn} (B = {disp})");
     }
 
     #[test]

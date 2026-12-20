@@ -255,6 +255,7 @@ pub fn parse_gltf(
             .and_then(|t| t.get("ior"))
             .map_or(Ok(1.5), JsonValue::as_f64)?;
         let alpha_mode = m.get("alphaMode").and_then(|a| a.as_str().ok()).unwrap_or("OPAQUE");
+        let (dispersion, absorption) = glass_extensions(ext, ior)?;
 
         // An emissiveTexture masks the emission to small areas (e.g. a helmet's visor
         // lights); emissive textures aren't sampled, so treating the whole surface as an
@@ -263,7 +264,7 @@ pub fn parse_gltf(
         let emission_masked = m.get("emissiveTexture").is_some();
         let material = match emissive {
             Some(e) if !emission_masked && e.x.max(e.y).max(e.z) > 1e-6 => Material::Emissive { color: e },
-            _ if transmission > 0.5 => Material::Dielectric { ior, roughness, dispersion: 0.0, absorption: [0.0; 3] },
+            _ if transmission > 0.5 => Material::Dielectric { ior, roughness, dispersion, absorption },
             _ if metallic >= 0.5 => Material::Metal { albedo: base_color, roughness },
             _ => Material::Lambertian { albedo: base_color },
         };
@@ -756,6 +757,36 @@ pub fn mesh_bounds(mesh: &ObjMesh) -> Option<(Point, Point)> {
     mesh.triangles.first().map(|_| (lo, hi))
 }
 
+/// `KHR_materials_dispersion` and `KHR_materials_volume` -> (Cauchy B, absorption σa).
+///
+/// Dispersion is given as 20/V_d (V_d = Abbe number), so n_F − n_C = (n_d − 1)/V_d and
+/// B = (n_F − n_C) / (1/λ_F² − 1/λ_C²) with λ in µm. The volume's attenuation colour c at
+/// distance d (world units) gives σa = −ln(c)/d per channel.
+fn glass_extensions(ext: Option<&JsonValue>, ior: f64) -> Result<(f32, [f32; 3]), String> {
+    let disp_khr = ext
+        .and_then(|e| e.get("KHR_materials_dispersion"))
+        .and_then(|d| d.get("dispersion"))
+        .map_or(Ok(0.0), JsonValue::as_f64)?;
+    let dispersion = if disp_khr > 0.0 {
+        let abbe = 20.0 / disp_khr;
+        let (lf, lc) = (0.486_13f64, 0.656_27f64);
+        ((ior - 1.0) / abbe / (1.0 / (lf * lf) - 1.0 / (lc * lc))) as f32
+    } else {
+        0.0
+    };
+    let mut absorption = [0.0f32; 3];
+    if let Some(vol) = ext.and_then(|e| e.get("KHR_materials_volume")) {
+        let dist = vol.get("attenuationDistance").map_or(Ok(f64::INFINITY), JsonValue::as_f64)?;
+        let color = vol.get("attenuationColor").map(f64_array).transpose()?.unwrap_or_else(|| vec![1.0; 3]);
+        if dist.is_finite() && dist > 0.0 && color.len() >= 3 {
+            for (a, c) in absorption.iter_mut().zip(&color) {
+                *a = (-(c.clamp(1e-6, 1.0)).ln() / dist) as f32;
+            }
+        }
+    }
+    Ok((dispersion, absorption))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -900,6 +931,32 @@ mod tests {
         );
         let m = parse_gltf(masked.as_bytes(), Path::new("."), &mut no_assets, &[]).unwrap();
         assert!(matches!(m.triangles[0].material, Material::Metal { .. }), "masked emission ignored");
+    }
+
+    /// KHR_materials_transmission + ior + volume + dispersion -> absorbing, dispersive glass.
+    #[test]
+    fn glass_extensions_map_to_absorption_and_dispersion() {
+        let glass = tiny_gltf("").replace(
+            r#""name":"gold","#,
+            r#""name":"gold","extensions":{"KHR_materials_transmission":{"transmissionFactor":1},
+               "KHR_materials_ior":{"ior":1.5},
+               "KHR_materials_volume":{"attenuationColor":[0.5,1.0,0.25],"attenuationDistance":2.0},
+               "KHR_materials_dispersion":{"dispersion":0.5}},"#,
+        );
+        let m = parse_gltf(glass.as_bytes(), Path::new("."), &mut no_assets, &[]).unwrap();
+        let Material::Dielectric { ior, dispersion, absorption, .. } = m.triangles[0].material else {
+            panic!("expected glass, got {:?}", m.triangles[0].material);
+        };
+        assert!((ior - 1.5).abs() < 1e-12);
+        // σa = -ln(c) / d
+        let want = [0.5f64.ln() / -2.0, 0.0, 0.25f64.ln() / -2.0];
+        for (a, w) in absorption.iter().zip(want) {
+            assert!((*a as f64 - w).abs() < 1e-6, "{absorption:?}");
+        }
+        // dispersion 0.5 = 20/V -> V = 40, n_F - n_C = 0.5/40 = 0.0125.
+        let dn = crate::spectral::cauchy_ior(ior, dispersion as f64, 486.13)
+            - crate::spectral::cauchy_ior(ior, dispersion as f64, 656.27);
+        assert!((dn - 0.0125).abs() < 1e-5, "n_F - n_C {dn}");
     }
 
     #[test]
