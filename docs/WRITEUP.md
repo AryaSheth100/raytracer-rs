@@ -38,7 +38,7 @@ self-intersections caused by losing precision in the classic sphere test. Switch
 *Ray Tracing Gems* (ch. 7) formulation and skipping the primitive a ray just left brought the
 GPU within **0.03%** of the CPU's ray count.
 
-Result: **3.25 Grays/s** on the demo scene at 1080p, **20× the 32-thread CPU**.
+Result: **3.2 Grays/s** on the demo scene at 1080p, **about 21× the 32-thread CPU**.
 
 ## 3. Physically based light transport, and proving it
 
@@ -136,15 +136,91 @@ existing sphere test, shading code unchanged. On the RX 9070 XT:
 
 | Mrays/s | software (flat) | hardware RT |
 |---|---:|---:|
-| demo (spheres, 1080p) | 3186 | 4175 |
-| Stanford Bunny | 552 | 1285 |
-| Stanford Dragon (871k tris) | 721 | 1478 |
-| Crytek Sponza | 379 | 1128 |
+| demo (spheres, 1080p) | 3207 | 4035 |
+| Stanford Bunny | 554 | 1280 |
+| Stanford Dragon (871k tris) | 727 | 1497 |
+| Crytek Sponza | 368 | 1089 |
 
 Building the acceleration structure is also 15–60× faster than the CPU BVH build. WebGPU has no
 ray tracing API yet, so the browser keeps the software traversal.
 
-## 9. Things measured carefully, because they were wrong at first
+## 9. Normal maps without stored tangents
+
+glTF normal maps and Sponza's OBJ height maps now perturb the shading normal on both backends.
+Tangents are derived per triangle from position and UV differences, so meshes don't need a
+tangent attribute. The subtle part was the texture atlas: it is stored as sRGB, which is correct
+for colours but wrong for data. Normal and height maps are converted back to their raw values
+*before* bilinear filtering, which is the only order in which the CPU and GPU agree. Statistical
+CPU/GPU parity tests cover normal and height maps.
+
+## 10. ReSTIR DI, and when it doesn't pay off
+
+Reservoir resampling (Bitterli et al. 2020) reuses good light samples across pixels and frames.
+The implementation draws 32 candidates per pixel, reuses the previous frame's reservoir
+(found with the temporal denoiser's reprojection), and merges 4 spatial neighbours, with Talbot
+and pairwise MIS keeping it unbiased (unit-tested, and checked against MIS at 4096 spp: mean
+difference ≤ 1.5·10⁻⁴). On a hall lit by hundreds of small lights:
+
+| samples per pixel | MIS relMSE | ReSTIR relMSE |
+|---:|---:|---:|
+| 1 | 7.55 | 4.23 |
+| 4 | 1.77 | 1.00 |
+| 16 | 0.45 | 0.24 |
+
+ReSTIR **halves the error per sample**, but its extra passes make a frame **about 2× as
+expensive** (5.4 vs 2.7 ms), so at equal time it only **breaks even** on this GPU, and in the
+offline renderer MIS wins (RMSE 0.105 vs 0.148). It ships switched off, with those numbers in
+the README. Shaving the fixed passes (fusing them, reusing visibility) is what would make it
+pay off.
+
+## 11. Fog, light shafts and tinted glass
+
+![Sun shafts through fog in Sponza](fog_sponza.jpg)
+
+A homogeneous fog box with free-flight distance sampling, a Henyey–Greenstein phase function,
+and next-event estimation from points inside the fog (with shadow-ray transmittance) gives
+visible light shafts, e.g. sun beams in Sponza. Checks: a "medium white furnace" (non-absorbing
+fog under uniform light must stay exactly at 1) and Beer–Lambert attenuation for absorbing fog.
+
+![Stanford dragon in amber glass](glass_dragon.jpg)
+
+Glass can also hold an absorbing medium. The path remembers which glass interior it is in and
+attenuates each segment by e^(−σ·d), so thick parts of a model are more saturated than thin
+ones; it reads glTF's `KHR_materials_volume` (checked on Khronos' *DragonAttenuation*).
+
+Two performance lessons came from this:
+
+- A disabled fog branch still cost **4–9%** of throughput through register pressure, so fog,
+  glass media and spectral rendering are **compile-time specialisations**: a scene without them
+  runs a shader that doesn't contain them, and the variant with fog is compiled on first use.
+- That wasn't enough for hardware ray tracing: the fog's light-sampling call, never executed
+  without fog, still cost the ray-query kernel **16%** on RADV (most likely its two extra
+  ray queries are budgeted before the dead code is removed; I measured the effect, not the
+  mechanism). Benchmarking every commit since the hardware-RT backend located it; the fog-free
+  shader now drops that call from the source text, which removed the 16% loss.
+
+## 12. Spectral rendering: rainbows from glass
+
+![A flint-glass prism and ball splitting white light into spectra](dispersion.jpg)
+
+Glass that bends each wavelength differently (dispersion) can't be rendered in RGB. In spectral
+mode each path carries three wavelengths: a **hero** wavelength drawn from a distribution that
+follows the eye's sensitivity, and two companions at rotated positions (Wilkie et al. 2014).
+They travel in the same three slots RGB uses, so the whole transport code (NEE, MIS, fog) is
+shared; only the places where colour enters a path convert RGB to a spectrum (Smits 1999). At a
+dispersive surface the companions are dropped and the hero carries the path alone, which keeps
+the estimate unbiased. Spectral mode turns on only for scenes with dispersive glass, so all other
+scenes keep the RGB shader and lose no speed.
+
+The checks: the analytic CIE colour-matching fit reproduces the standard integrals; a flat
+spectrum is exactly RGB white; RGB → spectrum → RGB round-trips within 2% for typical colours
+(4% for pure primaries, a known limit of Smits' method); real glass data (Sellmeier coefficients
+for N-BK7) gives the right n_d and n_F − n_C; and CPU and GPU agree on a prism scene. One honest
+surprise: a spectral render of absorbing glass is *not* supposed to match the RGB render
+(averaging e^(−σ(λ)d) over wavelength is not e^(−σ_rgb d)), so its test compares against a
+numerically integrated spectral reference instead.
+
+## 13. Things measured carefully, because they were wrong at first
 
 - **Throughput readouts.** The on-screen Mrays/s was once 8× too high: ray counts are read back
   asynchronously, and the code divided several frames of rays by one frame's time. Fixed, and a
@@ -153,8 +229,13 @@ ray tracing API yet, so the browser keeps the software traversal.
   on a plane, so off-centre clicks focused slightly behind the object.
 - **glTF emission.** Models like DamagedHelmet set an emissive colour of 1.0 that is masked by a
   texture. Treating it as an untextured light turned the whole helmet into a white lamp.
+- **Benchmarks across sessions.** The same commit measured 3–5% apart on different days, so
+  every comparison table is re-measured in one session at one commit.
 
-## 10. What I would do next
+## 14. What I would do next
 
-See the project plan: ReSTIR for many-light scenes, participating media, spectral rendering, and
-normal maps are the current batch.
+- **Caustics from small lights.** A unidirectional path tracer finds a tiny light through glass
+  almost never; bidirectional path tracing or path guiding would fix the prism's floor caustics.
+- **Make ReSTIR win at equal time**, then extend it to indirect light (ReSTIR GI).
+- **Scattering inside objects** (subsurface) and heterogeneous volumes.
+- **Instancing** with a two-level BVH, which hardware ray tracing already uses internally.

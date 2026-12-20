@@ -76,10 +76,21 @@ struct GpuUniforms {
 
 /// Insert `const HAS_FOG: bool` into generated WGSL, after any leading `enable` directives
 /// (WGSL requires directives before declarations; the hardware-RT shader starts with one).
+///
+/// Without fog the `medium_nee` call is also removed textually: even though it is dead code
+/// (HAS_FOG = false), its two extra inlined ray queries cost the hardware-RT kernel 16%
+/// throughput on RADV (measured; likely ray-query state is budgeted before dead-code removal).
 fn with_fog_const(src: &str, has_fog: bool) -> String {
     let decl = format!("const HAS_FOG: bool = {has_fog};\n");
-    with_decl(src, &decl)
+    if has_fog {
+        return with_decl(src, &decl);
+    }
+    debug_assert_eq!(src.matches(MEDIUM_NEE_CALL).count(), 1, "medium_nee call site changed");
+    with_decl(&src.replace(MEDIUM_NEE_CALL, "vec3<f32>(0.0)"), &decl)
 }
+
+/// The fog NEE call in `trace_path` (see `with_fog_const`).
+const MEDIUM_NEE_CALL: &str = "medium_nee(p, cur_dir, rng, ray_count)";
 
 /// `SPECTRAL` switch and the CMF -> RGB weight matrix rows for the WGSL spectral helpers.
 fn spectral_wgsl_consts(spectral: bool) -> String {
