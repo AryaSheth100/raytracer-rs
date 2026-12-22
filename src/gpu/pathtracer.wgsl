@@ -319,13 +319,106 @@ fn pcg_next(state: ptr<function, u32>) -> u32 {
     return (word >> 22u) ^ word;
 }
 
+// ---- Quasi-Monte Carlo sampling (QMC, injected from Rust) ----
+// With QMC on, the per-path `rng` state is a *dimension counter* instead of a PCG state.
+// Dimension pair k of sample i is a padded 2D Sobol point (Burley 2020): the sample index is
+// shuffled per pair with a hash-based Owen scramble, and each coordinate is Owen-scrambled
+// with a per-pixel seed. Every point is uniformly distributed (unbiased), but the samples of a
+// pixel are stratified in every 2D projection.
+var<private> qmc_on: bool = false;
+var<private> qmc_index: u32 = 0u;
+var<private> qmc_seed: u32 = 0u;
+
+fn qmc_lk(x_in: u32, seed: u32) -> u32 {
+    var x = x_in + seed;
+    x = x ^ (x * 0x6c50b47cu);
+    x = x ^ (x * 0xb82f1e52u);
+    x = x ^ (x * 0xc7afe638u);
+    x = x ^ (x * 0x8d22f6e6u);
+    return x;
+}
+
+fn qmc_owen(x: u32, seed: u32) -> u32 {
+    return reverseBits(qmc_lk(reverseBits(x), seed));
+}
+
+// Second Sobol dimension: direction numbers v_0 = 2^31, v_j = v_{j-1} ^ (v_{j-1} >> 1).
+fn qmc_sobol1(i_in: u32) -> u32 {
+    var i = i_in;
+    var v = 0x80000000u;
+    var r = 0u;
+    loop {
+        if (i == 0u) {
+            break;
+        }
+        if ((i & 1u) != 0u) {
+            r = r ^ v;
+        }
+        i = i >> 1u;
+        v = v ^ (v >> 1u);
+    }
+    return r;
+}
+
+// The shuffled index is masked to 16 bits: Sobol points are linear in the index bits, and
+// the shuffle maps the first 2^m samples to one aligned block, so the high bits only add a
+// per-pixel digital shift that the output Owen scramble already randomises (exact for up to
+// 65536 samples per pixel). This halves the cost of `qmc_sobol1`.
+fn qmc_pair_index(pair_seed: u32) -> u32 {
+    return qmc_owen(qmc_index, pair_seed) & 0xffffu;
+}
+
+fn qmc_to_f32(x: u32) -> f32 {
+    return f32(x >> 8u) * (1.0 / 16777216.0);
+}
+
+fn qmc_sample(dim: u32) -> f32 {
+    let pair_seed = pcg_hash(qmc_seed ^ ((dim >> 1u) * 0x9e3779b9u));
+    let idx = qmc_pair_index(pair_seed);
+    if ((dim & 1u) == 0u) {
+        return qmc_to_f32(qmc_owen(reverseBits(idx), pair_seed ^ 0x68bc21ebu));
+    }
+    return qmc_to_f32(qmc_owen(qmc_sobol1(idx), pair_seed ^ 0x02e5be93u));
+}
+
+fn qmc_sample2(pair: u32) -> vec2<f32> {
+    let pair_seed = pcg_hash(qmc_seed ^ (pair * 0x9e3779b9u));
+    let idx = qmc_pair_index(pair_seed);
+    return vec2<f32>(
+        qmc_to_f32(qmc_owen(reverseBits(idx), pair_seed ^ 0x68bc21ebu)),
+        qmc_to_f32(qmc_owen(qmc_sobol1(idx), pair_seed ^ 0x02e5be93u)),
+    );
+}
+
 fn rand_f32(state: ptr<function, u32>) -> f32 {
+    if (QMC && qmc_on) {
+        let d = *state;
+        *state = d + 1u;
+        return qmc_sample(d);
+    }
     return f32(pcg_next(state) >> 8u) * (1.0 / 16777216.0);
 }
 
+// Two dimensions forming one stratified 2D point (QMC aligns to a dimension pair).
+fn rand2(state: ptr<function, u32>) -> vec2<f32> {
+    if (QMC && qmc_on) {
+        let d = (*state + 1u) & ~1u;
+        *state = d + 2u;
+        return qmc_sample2(d >> 1u);
+    }
+    let a = rand_f32(state);
+    let b = rand_f32(state);
+    return vec2<f32>(a, b);
+}
+
+// QMC dimension layout: 0-1 pixel, 2-3 lens, 4 wavelength; each bounce owns 32 dimensions.
+const QMC_PATH_BASE: u32 = 6u;
+const QMC_DIMS_PER_BOUNCE: u32 = 32u;
+
 fn rand_unit_disk(state: ptr<function, u32>) -> vec2<f32> {
-    let r = sqrt(rand_f32(state));
-    let theta = TWO_PI * rand_f32(state);
+    let uv = rand2(state);
+    let r = sqrt(uv.x);
+    let theta = TWO_PI * uv.y;
     return vec2<f32>(r * cos(theta), r * sin(theta));
 }
 
@@ -812,8 +905,9 @@ fn bsdf_sample(
     }
 
     if (sp.mat_type == MAT_LAMBERTIAN) {
-        let u1 = rand_f32(rng);
-        let u2 = rand_f32(rng);
+        let u12 = rand2(rng);
+        let u1 = u12.x;
+        let u2 = u12.y;
         let r = sqrt(u1);
         let phi = TWO_PI * u2;
         let z = sqrt(max(0.0, 1.0 - u1));
@@ -837,7 +931,8 @@ fn bsdf_sample(
             return BsdfSample(normalize(to_world(onb, wi_l)), f, 1.0, true);
         }
         let alpha = roughness * roughness;
-        let h = sample_ggx_vndf(wo_l, alpha, rand_f32(rng), rand_f32(rng));
+        let uh = rand2(rng);
+        let h = sample_ggx_vndf(wo_l, alpha, uh.x, uh.y);
         let wi_l = reflect(-wo_l, h);
         if (wi_l.z <= 1e-6) {
             return BsdfSample(onb.n, vec3<f32>(0.0), 0.0, false);
@@ -891,7 +986,8 @@ fn bsdf_sample(
         }
 
         let alpha = roughness * roughness;
-        let h = sample_ggx_vndf(wo_l, alpha, rand_f32(rng), rand_f32(rng));
+        let uh = rand2(rng);
+        let h = sample_ggx_vndf(wo_l, alpha, uh.x, uh.y);
         let cos_oh = clamp(dot(wo_l, h), 0.0, 1.0);
         let f_r = fresnel_dielectric(cos_oh, eta_o, eta_i);
         var wi_l: vec3<f32>;
@@ -999,8 +1095,9 @@ fn sample_sphere_cone(
         return vec4<f32>(0.0);
     }
 
-    let u1 = rand_f32(rng);
-    let u2 = rand_f32(rng);
+    let u12 = rand2(rng);
+    let u1 = u12.x;
+    let u2 = u12.y;
     let cos_theta = 1.0 - u1 * one_minus_cos;
     let sin_theta = sqrt(max(0.0, u1 * one_minus_cos * (2.0 - u1 * one_minus_cos)));
     let phi = TWO_PI * u2;
@@ -1039,8 +1136,9 @@ fn sample_tri_light(origin: vec3<f32>, tri: TriGeom, rng: ptr<function, u32>) ->
         return vec4<f32>(0.0);
     }
     let ng = cross_e / len;
-    let r1 = rand_f32(rng);
-    let r2 = rand_f32(rng);
+    let r12 = rand2(rng);
+    let r1 = r12.x;
+    let r2 = r12.y;
     let su = sqrt(r1);
     let b0 = 1.0 - su;
     let b1 = r2 * su;
@@ -1184,8 +1282,9 @@ struct EnvSample {
 };
 
 fn env_sample(rng: ptr<function, u32>) -> EnvSample {
-    let u1 = clamp(rand_f32(rng), 0.0, 0.9999999);
-    let u2 = clamp(rand_f32(rng), 0.0, 0.9999999);
+    let u12 = rand2(rng);
+    let u1 = clamp(u12.x, 0.0, 0.9999999);
+    let u2 = clamp(u12.y, 0.0, 0.9999999);
     let marg_len = params.env_height + 1u;
     let row_res = sample_cdf(0u, marg_len, u2);
     let iy = u32(row_res.x);
@@ -1377,8 +1476,9 @@ fn hg_phase(cos_t: f32, g: f32) -> f32 {
 
 // Exact inverse-CDF Henyey-Greenstein sampling around `dir`: (wi, pdf).
 fn hg_sample(dir: vec3<f32>, g: f32, rng: ptr<function, u32>) -> vec4<f32> {
-    let u1 = rand_f32(rng);
-    let u2 = rand_f32(rng);
+    let u12 = rand2(rng);
+    let u1 = u12.x;
+    let u2 = u12.y;
     var cos_t = 1.0 - 2.0 * u1;
     if (abs(g) >= 1e-3) {
         let s = (1.0 - g * g) / (1.0 - g + 2.0 * g * u1);
@@ -1601,6 +1701,9 @@ fn trace_path(
     }
 
     for (var bounce: u32 = 0u; bounce < params.max_depth; bounce = bounce + 1u) {
+        if (QMC && qmc_on) {
+            *rng = QMC_PATH_BASE + bounce * QMC_DIMS_PER_BOUNCE;
+        }
         if (!(restir_active && bounce == 0u)) {
             *ray_count = *ray_count + 1u;
         }
@@ -1950,11 +2053,19 @@ fn main(
 
         for (var s: u32 = 0u; s < params.batch_samples; s = s + 1u) {
             let sample_idx = params.sample_offset + s;
-            var rng = pcg_hash(pixel_idx ^ pcg_hash(sample_idx + 1u));
+            var rng = pcg_hash(pixel_idx ^ pcg_hash(sample_idx + 1u) ^ SEED);
             let _warm = pcg_next(&rng);
+            // QMC (not with ReSTIR, whose G-buffer pass regenerates the same PCG camera ray).
+            qmc_on = QMC && !restir_active;
+            if (qmc_on) {
+                qmc_index = sample_idx;
+                qmc_seed = pcg_hash((pixel_idx * 0x9e3779b9u + 0x85ebca6bu) ^ SEED);
+                rng = 0u;
+            }
 
-            let u = (f32(px) + rand_f32(&rng)) / denom_w;
-            let v = (f32(params.height - 1u - py) + rand_f32(&rng)) / denom_h;
+            let jit = rand2(&rng);
+            let u = (f32(px) + jit.x) / denom_w;
+            let v = (f32(params.height - 1u - py) + jit.y) / denom_h;
 
             let rd = rand_unit_disk(&rng) * params.cam_origin_lens.w;
             let offset = params.cam_u.xyz * rd.x + params.cam_v.xyz * rd.y;
@@ -2012,11 +2123,12 @@ fn restir_primary(
         let base = pixel_idx * 3u;
         let denom_w = f32(params.width);
         let denom_h = f32(params.height);
-        var rng = pcg_hash(pixel_idx ^ pcg_hash(params.sample_offset + 1u));
+        var rng = pcg_hash(pixel_idx ^ pcg_hash(params.sample_offset + 1u) ^ SEED);
         let _warm = pcg_next(&rng);
 
-        let u = (f32(px) + rand_f32(&rng)) / denom_w;
-        let v = (f32(params.height - 1u - py) + rand_f32(&rng)) / denom_h;
+        let jit = rand2(&rng);
+        let u = (f32(px) + jit.x) / denom_w;
+        let v = (f32(params.height - 1u - py) + jit.y) / denom_h;
         let rd = rand_unit_disk(&rng) * params.cam_origin_lens.w;
         let offset = params.cam_u.xyz * rd.x + params.cam_v.xyz * rd.y;
         let ray_origin = params.cam_origin_lens.xyz + offset;

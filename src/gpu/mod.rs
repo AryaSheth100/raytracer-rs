@@ -92,6 +92,13 @@ fn with_fog_const(src: &str, has_fog: bool) -> String {
 /// The fog NEE call in `trace_path` (see `with_fog_const`).
 const MEDIUM_NEE_CALL: &str = "medium_nee(p, cur_dir, rng, ray_count)";
 
+/// Quasi-Monte Carlo sampling (Owen-scrambled Sobol) in the path tracing kernel; read when
+/// a renderer is created.
+pub static QMC_SAMPLING: AtomicBool = AtomicBool::new(false);
+
+/// Seed of the GPU sample generator (`--seed`); different seeds give independent renders.
+pub static SAMPLE_SEED: AtomicU32 = AtomicU32::new(0);
+
 /// `SPECTRAL` switch and the CMF -> RGB weight matrix rows for the WGSL spectral helpers.
 fn spectral_wgsl_consts(spectral: bool) -> String {
     let m = crate::spectral::xyz_to_rgb_weight_matrix();
@@ -1544,6 +1551,15 @@ impl GpuRenderer {
             scene.spheres.iter().any(|s| absorbs(&s.material)) || scene.tri_attribs.iter().any(|a| absorbs(&a.material))
         };
         let shader_src = with_decl(&shader_src, &format!("const HAS_MEDIA: bool = {has_media};\n"));
+        let shader_src = with_decl(
+            &shader_src,
+            &format!(
+                "const QMC: bool = {};\nconst SEED: u32 = {}u;\n",
+                QMC_SAMPLING.load(Ordering::Relaxed),
+                // Spread small seeds over all bits; seed 0 keeps the original sequence.
+                SAMPLE_SEED.load(Ordering::Relaxed).wrapping_mul(0x9e37_79b9)
+            ),
+        );
         let has_fog = scene.fog.is_some();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pathtracer-wgsl"),
@@ -2940,6 +2956,7 @@ impl GpuRenderer {
         let bands = self.height.div_ceil(rows);
         // Keep the work per submission bounded: fewer samples per batch when banding.
         let batch = if bands > 1 { 1 } else { self.batch_size };
+        let mut in_flight: Option<wgpu::SubmissionIndex> = None;
 
         while remaining > 0 {
             let cur_batch = remaining.min(batch);
@@ -2964,13 +2981,21 @@ impl GpuRenderer {
                     pass.set_bind_group(0, &self.bind_group, &[]);
                     pass.dispatch_workgroups(wg_x, band_h.div_ceil(4), 1);
                 }
-                self.queue.submit(Some(encoder.finish()));
-                let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+                let sub = self.queue.submit(Some(encoder.finish()));
+                // Keep at most two submissions in flight: the GPU never idles between
+                // batches, and the queue stays short.
+                if let Some(prev) = std::mem::replace(&mut in_flight, sub) {
+                    let _ = self.device.poll(wgpu::PollType::Wait {
+                        submission_index: Some(prev),
+                        timeout: None,
+                    });
+                }
             }
 
             self.total_samples += cur_batch;
             remaining -= cur_batch;
         }
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         self.uniforms.row_offset = 0;
     }
 
@@ -4131,6 +4156,45 @@ mod tests {
         assert_cpu_gpu_match("tinted-glass", &rgb, &cam, (w, h), 1024, 16, 0.02);
         let spec = crate::scene::tinted_glass_test_scene(AccelMode::Bvh4).with_spectral(Some(true));
         assert_cpu_gpu_match("tinted-glass-spectral", &spec, &cam, (w, h), 2048, 16, 0.02);
+    }
+
+    /// Sobol and PCG sampling agree on the image mean, and Sobol has clearly lower error at
+    /// equal sample count (its reference uses Sobol with another seed: a PCG reference of
+    /// the same cost is noisier than the images under test). Ignored by default: it sets process-wide sampler globals
+    /// (run with `--ignored --test-threads=1`).
+    #[test]
+    #[ignore]
+    fn gpu_sobol_is_unbiased_and_beats_random() {
+        let (w, h) = (96u32, 54u32);
+        let cam = cornell_mesh_camera(w as f64 / h as f64);
+        let scene = cornell_mesh_scene(AccelMode::Bvh4);
+        let render = |qmc: bool, seed: u32, spp: u32| {
+            QMC_SAMPLING.store(qmc, Ordering::Relaxed);
+            SAMPLE_SEED.store(seed, Ordering::Relaxed);
+            let r = GpuRenderer::new(&scene, &cam, w, h);
+            QMC_SAMPLING.store(false, Ordering::Relaxed);
+            SAMPLE_SEED.store(0, Ordering::Relaxed);
+            r.ok().map(|mut r| {
+                r.render_samples(spp);
+                r.read_image()
+            })
+        };
+        let Some(reference) = render(true, 99, 16384) else {
+            eprintln!("skipping gpu_sobol_is_unbiased_and_beats_random: no GPU adapter");
+            return;
+        };
+        let mse = |a: &[Color]| {
+            a.iter().zip(&reference).map(|(x, y)| (*x - *y).dot(*x - *y)).sum::<f64>() / a.len() as f64
+        };
+        let mean = |a: &[Color]| a.iter().map(|c| c.x + c.y + c.z).sum::<f64>() / a.len() as f64;
+        let sobol = render(true, 1, 256).unwrap();
+        let random = render(false, 1, 256).unwrap();
+        let random_mean = mean(&render(false, 98, 16384).unwrap());
+        assert!((mean(&sobol) / random_mean - 1.0).abs() < 0.005, "biased mean");
+        let (es, er) = (mse(&sobol), mse(&random));
+        assert!(es < 0.75 * er, "sobol mse {es} vs random {er}");
+        assert!(mse(&render(true, 1, 4096).unwrap()) < 0.2 * es, "sobol error must keep falling");
+        assert!(mse(&render(false, 1, 4096).unwrap()) < 0.2 * er, "PCG must converge to it too");
     }
 
     /// Spectral transport with dispersive glass (prism showcase) matches the CPU.

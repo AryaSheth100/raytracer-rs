@@ -11,7 +11,8 @@
 A multithreaded **path tracer** in Rust with a **zero-dependency CPU core**, an optional **`wgpu` GPU compute backend** (`--features gpu`), and a **WebGPU + WebAssembly browser demo** (`web/`). It simulates light bouncing around a scene to render photorealistic images with soft shadows, reflections, glass refraction, emissive area lights, HDRI lighting, triangle meshes with alpha cutouts, and edge-avoiding denoising.
 
 **Headline numbers** (32-thread AMD Ryzen 9 5900XT CPU / AMD Radeon RX 9070 XT GPU via Vulkan RADV):
-- **3.20 Grays/s** on `demo` (1920×1080 @ 256 spp, **20.7×** over 32-thread CPU), **5.43 Grays/s** on `cornell` (1280×720 @ 2048 spp), **2.85 Grays/s** on `field` (10,002 spheres); up to **4.0 Grays/s** with hardware ray tracing
+- **3.60 Grays/s** on `demo` (1920×1080 @ 256 spp, **23.3×** over 32-thread CPU), **5.57 Grays/s** on `cornell` (1280×720 @ 2048 spp), **3.19 Grays/s** on `field` (10,002 spheres); **4.64 Grays/s** on `demo` with hardware ray tracing
+- **Same image quality 13–61× sooner** on 5 of 6 test scenes with hardware RT + denoiser + Sobol sampling, vs. plain GPU path tracing ([equal-quality benchmark](#equal-quality-benchmark-time-to-a-clean-image))
 - **684 Mrays/s** on Stanford Dragon (871k triangles, **12.0×** over CPU), **530 Mrays/s** on glass Stanford Bunny (144k triangles, **9.6×** over CPU), **322 Mrays/s** on Crytek Sponza (262k triangles, 24 textures + `map_d` alpha cutouts, **10.2×** over CPU)
 - **3.8–4.0 ms** GPU À-trous wavelet denoiser at 1280×720 (**55–59×** faster than 32-thread CPU)
 - **Interactive GPU viewer** (`--features viewer`): **386 fps** (`demo`), **297 fps** (`cornell`), **182 fps** (`dragon`), and **41.4 fps** (`sponza`) at 1280×720 @ 1 spp/frame + À-trous denoiser
@@ -83,7 +84,7 @@ All `.rtscene` bundles stay well under WebGPU's default `128 MiB` `maxStorageBuf
 - Zero-dependency **Radiance `.hdr` (RGBE + RLE)** environment map loader with 2D piecewise-constant (marginal + conditional CDF) importance sampling participating in MIS (`assets/venice_sunset_1k.hdr` from Poly Haven, CC0)
 - Thin-lens camera with **depth of field** and anti-aliasing via random sub-pixel sampling
 - **4-wide SIMD bounding volume hierarchy (BVH4)** collapsed from a parallelized binary SAH tree (`std::thread::scope`), with SoA `f32` child boxes and `x86_64` SSE intrinsics (plus a portable scalar fallback): renders a 10,000-sphere scene **147× faster** than brute force
-- **Parallel rendering** across all CPU cores using scoped threads and an atomic work queue, plus an optional **`wgpu` GPU compute backend** (`--features gpu --backend gpu`) reaching **5.43 Grays/s** on an AMD RX 9070 XT
+- **Parallel rendering** across all CPU cores using scoped threads and an atomic work queue, plus an optional **`wgpu` GPU compute backend** (`--features gpu --backend gpu`) reaching **5.57 Grays/s** on an AMD RX 9070 XT
 - **Zero-dependency À-trous wavelet denoiser** (`--denoise atrous`) on both CPU (multithreaded) and GPU (`GpuDenoiser` WGSL compute, reusable on `GpuRenderer`'s accumulation buffer), guided by first-hit **AOVs** (`--aov-out prefix`: albedo, world-space normal, linear depth, and Welford per-pixel luminance variance) with albedo demodulation and optional firefly suppression (`--firefly-suppress`)
 - **Interactive GPU viewer (`--features viewer`)** (`raytracer-rs view`): real-time progressive path tracing on the GPU with zero-copy ACES/Reinhard tonemapping + sRGB display pass, WASD+QE fly & orbit camera, adaptive ~60 fps frame pacing via GPU timestamp queries, toggleable per-frame À-trous denoising (`F`) with **SVGF-style temporal reprojection & accumulation** (`T`) while the camera moves, and a `--headless` offscreen mode sharing the exact same platform-independent `ViewerApp` core (ready for `wasm32-unknown-unknown` WebGPU)
 - Hand-written vector math and PRNG (xorshift64\* on CPU, PCG hash on GPU)
@@ -113,7 +114,7 @@ cargo test --release --features gpu
 cargo test --release --features viewer
 ```
 
-Flags: `--width` (default height is 16:9), `--height` (explicit pixel height), `--aspect` (aspect ratio as decimal like `1.0` or `W:H` like `4:3`, ignored if `--height` is set), `--samples` per pixel, `--depth` (max bounces), `--out` (`.ppm` for gamma-2 8-bit PPM, or `.pfm` for linear float32 Portable Float Map), `--scene demo|field|cornell|cornell-diffuse|cornell-mesh|materials|diffuse-env`, `--scene-file path.json` (load a JSON scene placing `.obj` meshes with transforms, material overrides, spheres, camera, HDRI, and optional `sun` light), `--spheres N` (size of the `field` scene), `--integrator naive|nee|mis` (default `mis`), `--env path.hdr` (Radiance `.hdr` equirectangular environment map), `--env-intensity F` (default `1.0`), `--no-dof` (force pinhole camera), `--export-scene scene.json` (export scene/camera/materials/OBJ meshes as JSON and exit), `--accel bvh4|bvh2|none` (default `bvh4`), `--no-bvh` (alias for `--accel none`), `--threads N`, `--backend cpu|gpu` (default `cpu`; requires `--features gpu` for `gpu`), `--gpu-traversal stack|flat|threaded|hwrt` (default `flat` on native; `hwrt` uses native experimental hardware ray queries on Vulkan/DX12 when supported), `--denoise none|atrous` (default `none`), `--aov-out prefix` (write `{prefix}_albedo.pfm`, `{prefix}_normal.pfm`, `{prefix}_depth.pfm`, `{prefix}_variance.pfm` in linear 3-channel PFM), `--firefly-suppress` (enable optional 3×3 neighbor outlier clamp at `mean_8 + 4·std_8 + 0.05` in demodulated space; or `--firefly-threshold K`), `--bench` (or `bench` subcommand — renders a fixed benchmark scene without writing an image and reports total primary + bounce + shadow rays and Mrays/s), `--compare a b` (compares two binary PPMs or two linear PFMs and prints RMSE and per-channel bias/difference). Output defaults to binary PPM (`.ppm`), or linear float32 PFM when `--out` ends with `.pfm`.
+Flags: `--width` (default height is 16:9), `--height` (explicit pixel height), `--aspect` (aspect ratio as decimal like `1.0` or `W:H` like `4:3`, ignored if `--height` is set), `--samples` per pixel, `--depth` (max bounces), `--out` (`.ppm` for gamma-2 8-bit PPM, or `.pfm` for linear float32 Portable Float Map), `--scene demo|field|cornell|cornell-diffuse|cornell-mesh|materials|diffuse-env`, `--scene-file path.json` (load a JSON scene placing `.obj` meshes with transforms, material overrides, spheres, camera, HDRI, and optional `sun` light), `--spheres N` (size of the `field` scene), `--integrator naive|nee|mis` (default `mis`), `--env path.hdr` (Radiance `.hdr` equirectangular environment map), `--env-intensity F` (default `1.0`), `--no-dof` (force pinhole camera), `--export-scene scene.json` (export scene/camera/materials/OBJ meshes as JSON and exit), `--accel bvh4|bvh2|none` (default `bvh4`), `--no-bvh` (alias for `--accel none`), `--threads N`, `--backend cpu|gpu` (default `cpu`; requires `--features gpu` for `gpu`), `--sampler random|sobol` (GPU, default `random`), `--seed N` (GPU, independent renders), `--warmup MS` (GPU, untimed warm-up before the timed render), `--gpu-traversal stack|flat|threaded|hwrt` (default `flat` on native; `hwrt` uses native experimental hardware ray queries on Vulkan/DX12 when supported), `--denoise none|atrous` (default `none`), `--aov-out prefix` (write `{prefix}_albedo.pfm`, `{prefix}_normal.pfm`, `{prefix}_depth.pfm`, `{prefix}_variance.pfm` in linear 3-channel PFM), `--firefly-suppress` (enable optional 3×3 neighbor outlier clamp at `mean_8 + 4·std_8 + 0.05` in demodulated space; or `--firefly-threshold K`), `--bench` (or `bench` subcommand — renders a fixed benchmark scene without writing an image and reports total primary + bounce + shadow rays and Mrays/s), `--compare a b` (compares two binary PPMs or two linear PFMs and prints RMSE and per-channel bias/difference). Output defaults to binary PPM (`.ppm`), or linear float32 PFM when `--out` ends with `.pfm`.
 
 ## How it works
 
@@ -183,14 +184,14 @@ One-time GPU setup (Vulkan device initialization, WGSL shader compilation, and B
 
 | Scene | Resolution & SPP | CPU wall time | CPU Mrays/s | GPU wall time | GPU Mrays/s | Speed-up |
 |---|---|---:|---:|---:|---:|---:|
-| `demo` (144 spheres) | 640×360 @ 128 spp | 0.5712 s | 154.57 | **0.0413 s** | **2138.87** | **13.84×** |
-| `demo` (144 spheres) | 1280×720 @ 128 spp | 2.2830 s | 154.71 | **0.1068 s** | **3307.07** | **21.38×** |
-| `demo` (144 spheres) | 1920×1080 @ 256 spp | 10.2896 s | 154.46 | **0.4974 s** | **3195.08** | **20.69×** |
-| `field` (10,002 spheres) | 640×360 @ 128 spp | 0.5271 s | 129.62 | **0.0399 s** | **1711.08** | **13.20×** |
-| `field` (10,002 spheres) | 1280×720 @ 128 spp | 2.0524 s | 133.15 | **0.0959 s** | **2849.12** | **21.40×** |
-| `field` (10,002 spheres) | 1920×1080 @ 256 spp | 9.1306 s | 134.68 | **0.4310 s** | **2853.38** | **21.19×** |
+| `demo` (144 spheres) | 640×360 @ 128 spp | 0.5712 s | 154.57 | **0.0403 s** | **2190.67** | **14.17×** |
+| `demo` (144 spheres) | 1280×720 @ 128 spp | 2.2830 s | 154.71 | **0.1026 s** | **3442.82** | **22.25×** |
+| `demo` (144 spheres) | 1920×1080 @ 256 spp | 10.2896 s | 154.46 | **0.4419 s** | **3596.87** | **23.29×** |
+| `field` (10,002 spheres) | 640×360 @ 128 spp | 0.5271 s | 129.62 | **0.0386 s** | **1768.47** | **13.64×** |
+| `field` (10,002 spheres) | 1280×720 @ 128 spp | 2.0524 s | 133.15 | **0.0924 s** | **2956.74** | **22.21×** |
+| `field` (10,002 spheres) | 1920×1080 @ 256 spp | 9.1306 s | 134.68 | **0.3855 s** | **3189.94** | **23.69×** |
 
-At 1920×1080 @ 256 spp (nearly 1.59 billion rays on `demo` and 1.23 billion rays on `field`), the GPU keeps all shader cores saturated and reaches **3.20 Grays/s** on `demo` (**20.7×** faster than 32 CPU threads) and **2.85 Grays/s** on `field` (**21.2×** faster).
+At 1920×1080 @ 256 spp (nearly 1.59 billion rays on `demo` and 1.23 billion rays on `field`), the GPU keeps all shader cores saturated and reaches **3.60 Grays/s** on `demo` (**23.3×** faster than 32 CPU threads) and **3.19 Grays/s** on `field` (**23.7×** faster). Keeping two batches in flight instead of waiting for the GPU after each one gave the sphere scenes about 13% (bit-identical images).
 
 ### Physically based light transport (`bsdf.rs`, `hdr.rs`, `scene.rs`, `pathtracer.wgsl`)
 
@@ -278,20 +279,41 @@ Measured on **AMD Radeon RX 9070 XT (Vulkan RADV)** via `--bench --backend gpu -
 
 | Scene | Primitives | `flat` Mrays/s | `threaded` Mrays/s | `hwrt` Mrays/s | `hwrt` vs `flat` | Accel build: `flat` / `hwrt` | Accel mem: `flat` / `hwrt` |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `demo` (1920×1080 @ 256 spp) | 144 spheres | 3207 | 3265 | **4035** | **1.26×** | 0.29 ms / **2.66 ms** | 0.01 MiB / 0.03 MiB |
-| `field` (1920×1080 @ 256 spp) | 10,002 spheres | 2848 | 2093 | **3407** | **1.20×** | 8.09 ms / **3.23 ms** | 0.61 MiB / 2.10 MiB |
-| `cornell-mesh` (1280×720 @ 256 spp) | 38 tris | 2331 | 2478 | **3798** | **1.63×** | 0.11 ms / **2.98 ms** | 0.00 MiB / 0.01 MiB |
-| `bunny` (1280×720 @ 128 spp) | 144,046 tris + 1 sphere | 554 | 588 | **1280** | **2.31×** | 79.3 ms / **5.23 ms** | 7.75 MiB / 21.08 MiB |
-| `dragon` (1280×720 @ 128 spp) | 871,198 tris + 1 sphere | 727 | 633 | **1497** | **2.06×** | 535.7 ms / **9.21 ms** | 42.17 MiB / 137.58 MiB |
-| `sponza` (1280×720 @ 128 spp) | 262,266 tris (`map_d`) + 1 sphere | 368 | 388 | **1089** | **2.96×** | 194.1 ms / **7.93 ms** | 11.46 MiB / 40.02 MiB |
-| `breakfast_room` (1280×720 @ 128 spp) | 269,764 tris + 1 sphere | 257 | 274 | **351** | **1.37×** | 142.9 ms / **7.58 ms** | 9.54 MiB / 41.22 MiB |
+| `demo` (1920×1080 @ 256 spp) | 144 spheres | 3592 | 3541 | **4642** | **1.29×** | 0.29 ms / **2.66 ms** | 0.01 MiB / 0.03 MiB |
+| `field` (1920×1080 @ 256 spp) | 10,002 spheres | 3186 | 2262 | **3851** | **1.21×** | 8.09 ms / **3.23 ms** | 0.61 MiB / 2.10 MiB |
+| `cornell-mesh` (1280×720 @ 256 spp) | 38 tris | 2381 | 2544 | **3934** | **1.65×** | 0.11 ms / **2.98 ms** | 0.00 MiB / 0.01 MiB |
+| `bunny` (1280×720 @ 128 spp) | 144,046 tris + 1 sphere | 557 | 594 | **1283** | **2.30×** | 79.3 ms / **5.23 ms** | 7.75 MiB / 21.08 MiB |
+| `dragon` (1280×720 @ 128 spp) | 871,198 tris + 1 sphere | 734 | 657 | **1511** | **2.06×** | 535.7 ms / **9.21 ms** | 42.17 MiB / 137.58 MiB |
+| `sponza` (1280×720 @ 128 spp) | 262,266 tris (`map_d`) + 1 sphere | 370 | 388 | **1095** | **2.96×** | 194.1 ms / **7.93 ms** | 11.46 MiB / 40.02 MiB |
+| `breakfast_room` (1280×720 @ 128 spp) | 269,764 tris + 1 sphere | 258 | 275 | **354** | **1.37×** | 142.9 ms / **7.58 ms** | 9.54 MiB / 41.22 MiB |
 
-Best of 3 runs each, all measured in one session at the current commit. Hardware RT cuts BVH build times on large meshes from **79–536 ms** (CPU SAH + upload) down to **5.2–9.2 ms** on the GPU while using **2.7–4.3×** more BVH memory (uncompacted RADV BVH) and delivering **2.06×–2.96×** higher ray throughput on `bunny`, `dragon`, and `sponza`. Even on `field` (10,002 procedural sphere AABBs), RDNA 4's hardware BVH traversal outweighs candidate callback overhead (**1.20×** over `flat`), though the gain is smaller than on opaque triangle meshes; `breakfast_room` sees a **1.37×** gain because indoor diffuse interreflection spends a larger share of time in shading and MIS sampling rather than traversal. In the interactive viewer (`1280×720`, 1 spp/frame + À-trous denoiser, measured when the backend was added), `--gpu-traversal hwrt` runs `dragon` at **261.8 fps** (`3.82 ms/frame`) and `sponza` at **122.7 fps** (`8.15 ms/frame`).
+Best of 3 runs each, all measured in one session at the current commit. Hardware RT cuts BVH build times on large meshes from **79–536 ms** (CPU SAH + upload) down to **5.2–9.2 ms** on the GPU while using **2.7–4.3×** more BVH memory (uncompacted RADV BVH) and delivering **2.06×–2.96×** higher ray throughput on `bunny`, `dragon`, and `sponza`. Even on `field` (10,002 procedural sphere AABBs), RDNA 4's hardware BVH traversal outweighs candidate callback overhead (**1.21×** over `flat`), though the gain is smaller than on opaque triangle meshes; `breakfast_room` sees a **1.37×** gain because indoor diffuse interreflection spends a larger share of time in shading and MIS sampling rather than traversal. In the interactive viewer (`1280×720`, 1 spp/frame + À-trous denoiser, measured when the backend was added), `--gpu-traversal hwrt` runs `dragon` at **261.8 fps** (`3.82 ms/frame`) and `sponza` at **122.7 fps** (`8.15 ms/frame`).
 
 Shader size matters for ray queries: dead code that contains extra ray-query sites still costs throughput on RADV. The fog NEE call (never executed without fog) cost the `hwrt` kernel 16% until the fog-free variant started dropping it from the source text (`with_fog_const` in `src/gpu/mod.rs`); the likely cause is ray-query state being budgeted before dead code is removed, though only the effect was measured.
 
 ### Making it look right
 The renderer works in *linear* light, but monitors expect gamma-encoded values. Taking the square root of each channel (gamma 2) before converting to 0–255 is what keeps the image from looking too dark.
+
+## Equal-quality benchmark: time to a clean image
+
+Rays per second says nothing about noise, so [`scripts/bench_equal_quality.py`](scripts/bench_equal_quality.py) measures how long a render takes to reach a given error. Baseline: this GPU path tracer with software traversal, random sampling and no denoiser. Optimised: `--gpu-traversal hwrt --denoise atrous --sampler sobol --firefly-suppress`. RX 9070 XT, 1280×720, warmed-up GPU for both, reference with an independent seed. Error is the RMSE of the displayed (clamped, gamma-encoded) image in 0–255 units:
+
+| Scene | Error target | Baseline | Optimised | Speed-up |
+|---|---:|---:|---:|---:|
+| `many-lights` | 5 | 4915 ms | 80.5 ms | **61×** |
+| `sponza` | 3 | 5047 ms | 97.9 ms | **52×** |
+| `cornell-mesh` | 2 | 164 ms | 4.3 ms | **38×** |
+| `breakfast_room` | 8 | 10393 ms | 282 ms | **37×** |
+| `materials` | 3 | 294 ms | 11.4 ms | **26×** |
+| `dragon` | 8 | 74 ms | 5.5 ms | **13×** |
+| `dragon` | 5 | 244 ms | 61.3 ms | **4×** |
+| `dragon` | 3 | 2125 ms | 2921 ms | **0.7×** (slower) |
+
+- Except for the extra `dragon` rows, each row is the target with the largest speed-up among those tested (8, 5, 4, 3, 2). Looser targets gain less, down to 3–7× on `cornell-mesh` and `materials` at 8.
+- **Where it stops helping:** on the glossy `dragon`, the denoiser blurs sharp reflections, so at high quality plain path tracing wins.
+- **Why not relMSE:** by linear relative MSE the same renders reach 220× on `dragon` and over 100× on `materials`, but a few firefly pixels dominate that number, so it is not used as a claim.
+- **Sobol** (`--sampler sobol`: Owen-scrambled, padded 2D points per bounce) costs up to 17% per sample and cuts equal-quality time by up to about 2× on `sponza` and `many-lights`; it does little on `dragon` and `materials`, so random sampling stays the default.
+- **Tried and dropped:** path regeneration (up to 15% slower with hardware RT) and earlier Russian roulette (helped `sponza`, hurt `many-lights` and `cornell-mesh`).
 
 ## Denoising
 

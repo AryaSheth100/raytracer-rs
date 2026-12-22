@@ -38,7 +38,7 @@ self-intersections caused by losing precision in the classic sphere test. Switch
 *Ray Tracing Gems* (ch. 7) formulation and skipping the primitive a ray just left brought the
 GPU within **0.03%** of the CPU's ray count.
 
-Result: **3.2 Grays/s** on the demo scene at 1080p, **about 21× the 32-thread CPU**.
+Result: **3.6 Grays/s** on the demo scene at 1080p, **about 23× the 32-thread CPU**.
 
 ## 3. Physically based light transport, and proving it
 
@@ -136,10 +136,10 @@ existing sphere test, shading code unchanged. On the RX 9070 XT:
 
 | Mrays/s | software (flat) | hardware RT |
 |---|---:|---:|
-| demo (spheres, 1080p) | 3207 | 4035 |
-| Stanford Bunny | 554 | 1280 |
-| Stanford Dragon (871k tris) | 727 | 1497 |
-| Crytek Sponza | 368 | 1089 |
+| demo (spheres, 1080p) | 3592 | 4642 |
+| Stanford Bunny | 557 | 1283 |
+| Stanford Dragon (871k tris) | 734 | 1511 |
+| Crytek Sponza | 370 | 1095 |
 
 Building the acceleration structure is also 15–60× faster than the CPU BVH build. WebGPU has no
 ray tracing API yet, so the browser keeps the software traversal.
@@ -229,6 +229,10 @@ numerically integrated spectral reference instead.
   on a plane, so off-centre clicks focused slightly behind the object.
 - **glTF emission.** Models like DamagedHelmet set an emissive colour of 1.0 that is masked by a
   texture. Treating it as an untextured light turned the whole helmet into a white lamp.
+- **A 220× speed-up that wasn't.** Measured by relative MSE, hardware RT + denoising + Sobol
+  sampling reached equal quality 220× sooner on the dragon. A handful of firefly pixels
+  dominated that metric; on the displayed image the gain is 13× at best, and at high quality
+  the denoiser loses. The README reports the stricter numbers (13–61× at best per scene).
 - **Benchmarks across sessions.** The same commit measured 3–5% apart on different days, so
   every comparison table is re-measured in one session at one commit.
 

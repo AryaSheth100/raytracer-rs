@@ -131,6 +131,31 @@ fn parse_backend(val: &str) -> Backend {
     }
 }
 
+/// `--sampler random|sobol`: GPU sample generator (independent PCG or Owen-scrambled Sobol).
+fn set_sampler(val: &str) {
+    let qmc = match val {
+        "sobol" | "qmc" => true,
+        "random" | "pcg" => false,
+        other => panic!("unknown sampler {other} (use random/sobol)"),
+    };
+    #[cfg(feature = "gpu")]
+    raytracer_rs::gpu::QMC_SAMPLING.store(qmc, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(feature = "gpu"))]
+    let _ = qmc;
+}
+
+/// `--warmup MS`: untimed GPU rendering before the timed render (benchmarking).
+static WARMUP_MS: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+
+/// `--seed N`: GPU sample generator seed (independent renders of the same scene).
+fn set_seed(val: &str) {
+    let seed: u32 = val.parse().expect("seed must be a non-negative integer");
+    #[cfg(feature = "gpu")]
+    raytracer_rs::gpu::SAMPLE_SEED.store(seed, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(feature = "gpu"))]
+    let _ = seed;
+}
+
 /// `--gpu-traversal stack|flat|threaded|hwrt`: GPU BVH traversal baked into the shader.
 fn set_gpu_traversal(val: &str) {
     #[cfg(feature = "gpu")]
@@ -260,6 +285,9 @@ fn parse_args() -> Args {
             "--spheres" => spheres = Some(val.parse().expect("spheres must be a number")),
             "--accel" => accel = parse_accel(val),
             "--gpu-traversal" => set_gpu_traversal(val),
+            "--sampler" => set_sampler(val),
+            "--seed" => set_seed(val),
+            "--warmup" => *WARMUP_MS.lock().unwrap() = val.parse().expect("warmup is in milliseconds"),
             "--backend" => backend = parse_backend(val),
             "--integrator" => integrator = parse_integrator(val),
             "--env" => env = Some(val.clone()),
@@ -653,6 +681,9 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
             }
             "--frames" => frames = val.parse().expect("frames must be a number"),
             "--gpu-traversal" => set_gpu_traversal(val),
+            "--sampler" => set_sampler(val),
+            "--seed" => set_seed(val),
+            "--warmup" => *WARMUP_MS.lock().unwrap() = val.parse().expect("warmup is in milliseconds"),
             "--script" => script = Some(PathBuf::from(val)),
             "--out-dir" => out_dir_opt = Some(val.clone()),
             "--pfm-out" => pfm_out = Some(PathBuf::from(val)),
@@ -954,9 +985,35 @@ fn main() -> std::io::Result<()> {
                     accel_mb
                 );
 
+                let denoiser = (args.denoise == DenoiseMode::Atrous && !args.bench).then(|| {
+                    let d = gpu::GpuDenoiser::new(gpu.device(), w as u32, h as u32);
+                    let target = d.create_target(gpu.device(), gpu.accum_buffer());
+                    (d, target)
+                });
+
+                // `--warmup MS`: render untimed first so GPU clocks ramp up from idle (short
+                // renders are otherwise dominated by the ramp), then start over.
+                let warmup = std::time::Duration::from_millis(*WARMUP_MS.lock().unwrap());
+                if !warmup.is_zero() {
+                    let tw = Instant::now();
+                    while tw.elapsed() < warmup {
+                        gpu.render_samples(1);
+                    }
+                    if let Some((d, target)) = &denoiser {
+                        d.run(gpu.device(), gpu.queue(), target, gpu.total_samples(), &denoise_cfg, false);
+                    }
+                    gpu.reset_accumulation();
+                }
+
                 let t0 = Instant::now();
                 gpu.render_samples(args.samples);
                 let elapsed = t0.elapsed();
+                // Denoise right after tracing (before any readback lets the GPU go idle).
+                let denoise_elapsed = denoiser.as_ref().map_or(std::time::Duration::ZERO, |(d, target)| {
+                    let td = Instant::now();
+                    d.run(gpu.device(), gpu.queue(), target, gpu.total_samples(), &denoise_cfg, false);
+                    td.elapsed()
+                });
                 let total_rays = gpu.total_rays();
                 let pixels = if args.bench {
                     Vec::new()
@@ -968,19 +1025,7 @@ fn main() -> std::io::Result<()> {
                     match args.denoise {
                         DenoiseMode::None => gpu.read_image(),
                         DenoiseMode::Atrous => {
-                            let denoiser =
-                                gpu::GpuDenoiser::new(gpu.device(), w as u32, h as u32);
-                            let target = denoiser.create_target(gpu.device(), gpu.accum_buffer());
-                            let td = Instant::now();
-                            denoiser.run(
-                                gpu.device(),
-                                gpu.queue(),
-                                &target,
-                                gpu.total_samples(),
-                                &denoise_cfg,
-                                false,
-                            );
-                            let denoise_elapsed = td.elapsed();
+                            let (denoiser, _) = denoiser.as_ref().expect("denoiser created above");
                             eprintln!("denoised (gpu, atrous) in {:.2?}", denoise_elapsed);
                             denoiser.read_output(gpu.device(), gpu.queue())
                         }
