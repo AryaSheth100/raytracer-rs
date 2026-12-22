@@ -141,6 +141,9 @@ existing sphere test, shading code unchanged. On the RX 9070 XT:
 | Stanford Dragon (871k tris) | 734 | 1511 |
 | Crytek Sponza | 370 | 1095 |
 
+The native renderer uses the ray tracing cores by default when the GPU has them, and keeps the
+software BVH for scenes of up to 32 primitives, where it is faster.
+
 Building the acceleration structure is also 15–60× faster than the CPU BVH build. WebGPU has no
 ray tracing API yet, so the browser keeps the software traversal.
 

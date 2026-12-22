@@ -156,18 +156,50 @@ fn set_seed(val: &str) {
     let _ = seed;
 }
 
-/// `--gpu-traversal stack|flat|threaded|hwrt`: GPU BVH traversal baked into the shader.
+/// True until `--gpu-traversal` names a specific mode: pick hardware RT automatically.
+#[cfg(feature = "gpu")]
+static AUTO_TRAVERSAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// `auto`, before loading the scene: assume hardware RT if the GPU has it, which also skips
+/// the CPU BVH build. Returns the acceleration structure the scene should be loaded with.
+#[cfg(feature = "gpu")]
+fn gpu_scene_accel() -> AccelMode {
+    if AUTO_TRAVERSAL.load(std::sync::atomic::Ordering::Relaxed) && gpu::hardware_rt_available() {
+        gpu::set_traversal_mode(gpu::TraversalMode::HardwareRt);
+    }
+    if gpu::traversal_mode() == gpu::TraversalMode::HardwareRt {
+        AccelMode::None
+    } else {
+        AccelMode::Bvh2
+    }
+}
+
+/// `auto`, once the scene is known: tiny scenes go back to the software BVH (built during
+/// GPU setup).
+#[cfg(feature = "gpu")]
+fn finish_auto_traversal(scene: &Scene) {
+    if AUTO_TRAVERSAL.load(std::sync::atomic::Ordering::Relaxed) {
+        let hardware = gpu::traversal_mode() == gpu::TraversalMode::HardwareRt;
+        gpu::set_traversal_mode(gpu::auto_traversal(hardware, scene.spheres.len() + scene.tri_geoms.len()));
+    }
+}
+
+/// `--gpu-traversal auto|stack|flat|threaded|hwrt`: GPU ray traversal baked into the shader.
 fn set_gpu_traversal(val: &str) {
     #[cfg(feature = "gpu")]
     {
         use raytracer_rs::gpu::{set_traversal_mode, TraversalMode};
+        AUTO_TRAVERSAL.store(val == "auto", std::sync::atomic::Ordering::Relaxed);
+        if val == "auto" {
+            return;
+        }
         set_traversal_mode(match val {
             "stack" => TraversalMode::Stack,
             "flat" => TraversalMode::Flat,
             "threaded" => TraversalMode::Threaded,
             #[cfg(not(target_arch = "wasm32"))]
             "hwrt" => TraversalMode::HardwareRt,
-            other => panic!("unknown --gpu-traversal {other} (use stack, flat, threaded, or hwrt)"),
+            other => panic!("unknown --gpu-traversal {other} (use auto, stack, flat, threaded, or hwrt)"),
         });
     }
     #[cfg(not(feature = "gpu"))]
@@ -720,11 +752,7 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
 
     #[cfg(feature = "gpu")]
     {
-        let view_accel = if gpu::traversal_mode() == gpu::TraversalMode::HardwareRt {
-            AccelMode::None
-        } else {
-            AccelMode::Bvh2
-        };
+        let view_accel = gpu_scene_accel();
         let (scene, cam, _env_path, scene_label, scene_exposure) = load_configured_scene(
             &scene_name,
             scene_file.as_deref(),
@@ -736,6 +764,7 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
             no_dof,
             integrator,
         );
+        finish_auto_traversal(&scene);
         let config = ViewerConfig {
             scene_name: scene_label,
             integrator,
@@ -808,11 +837,7 @@ fn main() -> std::io::Result<()> {
             }
             #[cfg(feature = "gpu")]
             {
-                if gpu::traversal_mode() == gpu::TraversalMode::HardwareRt {
-                    AccelMode::None
-                } else {
-                    AccelMode::Bvh2
-                }
+                gpu_scene_accel()
             }
         }
     };
@@ -830,6 +855,11 @@ fn main() -> std::io::Result<()> {
         args.no_dof,
         args.integrator,
     );
+
+    #[cfg(feature = "gpu")]
+    if matches!(args.backend, Backend::Gpu) {
+        finish_auto_traversal(&scene);
+    }
 
     if let Some(ref json_path) = args.export_scene {
         let json = scene.to_json_with_meshes(

@@ -871,7 +871,7 @@ pub enum TraversalMode {
     /// D3D12 backend, and is also the slowest of the three on RDNA4/Vulkan.
     Stack = 0,
     /// Same near-child-first ordering with a single u32 stack and one flat loop (no nested
-    /// loop). Default: 5-20% faster than `Stack` on every benchmark scene.
+    /// loop). Library default and `auto` fallback: 5-20% faster than `Stack` on every benchmark scene.
     Flat = 1,
     /// Stackless skip-pointer ("threaded") traversal: no arrays, one loop with a strictly
     /// increasing index, so it terminates by construction. Children are visited in fixed
@@ -916,7 +916,7 @@ pub fn configure_device_for_traversal(
         *limits = limits
             .clone()
             .using_acceleration_structure_values(adapter.limits());
-        // SAFETY: Caller explicitly selected `--gpu-traversal hwrt` and adapter supports EXPERIMENTAL_RAY_QUERY.
+        // SAFETY: Hardware RT was selected (explicitly or by `auto`) and the adapter supports it.
         Ok(unsafe { wgpu::ExperimentalFeatures::enabled() })
     } else {
         Ok(wgpu::ExperimentalFeatures::disabled())
@@ -926,6 +926,31 @@ pub fn configure_device_for_traversal(
 #[cfg(test)]
 std::thread_local! {
     static TEST_TRAVERSAL_OVERRIDE: std::cell::Cell<Option<TraversalMode>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the default (high-performance) adapter supports hardware ray queries.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn hardware_rt_available() -> bool {
+    pollster::block_on(wgpu::Instance::default().request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .is_ok_and(|a| a.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY))
+}
+
+/// Up to this many primitives the software BVH beats hardware ray tracing (measured on an
+/// RX 9070 XT: the crossover is around 32; at 8 spheres hardware RT is about 7% slower).
+pub const SOFTWARE_TRAVERSAL_MAX_PRIMS: usize = 32;
+
+/// Traversal for `--gpu-traversal auto`: the GPU's ray tracing cores whenever available,
+/// except on tiny scenes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn auto_traversal(hardware_rt: bool, prim_count: usize) -> TraversalMode {
+    if hardware_rt && prim_count > SOFTWARE_TRAVERSAL_MAX_PRIMS {
+        TraversalMode::HardwareRt
+    } else {
+        TraversalMode::Flat
+    }
 }
 
 /// Select the traversal used by renderers created after this call.
@@ -4215,6 +4240,13 @@ mod tests {
         let scene = cornell_scene(AccelMode::Bvh4).with_spectral(Some(true));
         // Wavelength sampling adds colour noise; 2048 spp keeps the noise RMSE under the bound.
         assert_cpu_gpu_match("spectral-cornell", &scene, &cam, (w, h), 2048, 16, 0.02);
+    }
+
+    #[test]
+    fn auto_traversal_uses_hardware_except_on_tiny_scenes() {
+        assert_eq!(auto_traversal(true, 38), TraversalMode::HardwareRt);
+        assert_eq!(auto_traversal(true, SOFTWARE_TRAVERSAL_MAX_PRIMS), TraversalMode::Flat);
+        assert_eq!(auto_traversal(false, 1_000_000), TraversalMode::Flat);
     }
 
     #[test]
