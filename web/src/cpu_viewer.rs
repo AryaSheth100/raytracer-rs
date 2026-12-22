@@ -419,7 +419,7 @@ impl CpuCoordinator {
                 };
             }
         }
-        let cfg = DenoiseConfig::default();
+        let cfg = DenoiseConfig::default().viewer(min_spp);
         let mut aovs = AovBuffers {
             width: w,
             height: h,

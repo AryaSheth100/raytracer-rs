@@ -1163,56 +1163,6 @@ async function main() {
     if (!ok) window.history.replaceState(null, "", link);
   });
 
-  // Apply settings from a shared link (URL parameters win over remembered preferences).
-  {
-    const int = params0.get("int");
-    if (int && [...els.integratorSelect.options].some((o) => o.value === int)) {
-      els.integratorSelect.value = int;
-      els.integratorSelect.dispatchEvent(new Event("change"));
-    }
-    if (params0.get("dn") === "1" || params0.get("dn") === "0") {
-      els.denoiseToggle.checked = params0.get("dn") === "1";
-      els.denoiseToggle.dispatchEvent(new Event("change"));
-    }
-    if (params0.get("rs") === "1" || params0.get("rs") === "0") {
-      if (els.restirToggle) {
-        els.restirToggle.checked = params0.get("rs") === "1";
-        els.restirToggle.dispatchEvent(new Event("change"));
-      }
-    }
-    const exp = parseFloat(params0.get("exp"));
-    if (Number.isFinite(exp)) {
-      els.exposureSlider.value = String(Math.min(4, Math.max(-4, exp)));
-      els.exposureSlider.dispatchEvent(new Event("input"));
-    }
-    const rays = parseInt(params0.get("rays"), 10);
-    if (RAYS_STEPS.includes(rays)) {
-      els.raysSlider.value = String(RAYS_STEPS.indexOf(rays));
-      applyRays(false);
-    }
-    const stop = params0.get("stop");
-    if (stop && [...els.targetSelect.options].some((o) => o.value === stop)) {
-      els.targetSelect.value = stop;
-    }
-    applyTarget();
-    const scl = parseFloat(params0.get("scale"));
-    if (Number.isFinite(scl) && els.resSelect.value === "fit") {
-      els.scaleSlider.value = String(Math.min(2, Math.max(0.25, scl)));
-      els.scaleSlider.dispatchEvent(new Event("input"));
-    }
-    const cam = (params0.get("cam") || "").split(",").map(Number);
-    if (cam.length === 9 && cam.every(Number.isFinite)) {
-      if (activeController().set_camera_state(new Float64Array(cam))) {
-        els.dofToggle.checked = cam[7] > 1e-9;
-        if (cam[7] > 1e-9) {
-          els.apertureSlider.value = String(Math.min(100, Math.max(1, Math.round(cam[7] / cam[5] / APERTURE_SCALE))));
-        }
-        refreshDofUi();
-        kickCpu();
-      }
-    }
-  }
-
   els.resSelect.addEventListener("change", () => {
     if (!safeMode) {
       try { localStorage.setItem(RES_KEY, els.resSelect.value); } catch (_) { /* ignore */ }
@@ -1394,6 +1344,58 @@ async function main() {
   els.envSelect.addEventListener("change", () => {
     switchSceneOrEnv(activeSceneId, els.envSelect.value, true);
   });
+
+  // Apply settings from a shared link (URL parameters win over remembered preferences).
+  // Must run after every control's listener is attached: it works by firing their events.
+  {
+    const int = params0.get("int");
+    if (int && [...els.integratorSelect.options].some((o) => o.value === int)) {
+      els.integratorSelect.value = int;
+      els.integratorSelect.dispatchEvent(new Event("change"));
+    }
+    // Denoiser: on by default on the GPU, so the first frames already look clean. The CPU
+    // fallback would run it on the main thread, so there it stays opt-in.
+    const dn = params0.get("dn");
+    els.denoiseToggle.checked = dn === "1" || (dn !== "0" && backendMode === "webgpu");
+    els.denoiseToggle.dispatchEvent(new Event("change"));
+    if (params0.get("rs") === "1" || params0.get("rs") === "0") {
+      if (els.restirToggle) {
+        els.restirToggle.checked = params0.get("rs") === "1";
+        els.restirToggle.dispatchEvent(new Event("change"));
+      }
+    }
+    const exp = parseFloat(params0.get("exp"));
+    if (Number.isFinite(exp)) {
+      els.exposureSlider.value = String(Math.min(4, Math.max(-4, exp)));
+      els.exposureSlider.dispatchEvent(new Event("input"));
+    }
+    const rays = parseInt(params0.get("rays"), 10);
+    if (RAYS_STEPS.includes(rays)) {
+      els.raysSlider.value = String(RAYS_STEPS.indexOf(rays));
+      applyRays(false);
+    }
+    const stop = params0.get("stop");
+    if (stop && [...els.targetSelect.options].some((o) => o.value === stop)) {
+      els.targetSelect.value = stop;
+    }
+    applyTarget();
+    const scl = parseFloat(params0.get("scale"));
+    if (Number.isFinite(scl) && els.resSelect.value === "fit") {
+      els.scaleSlider.value = String(Math.min(2, Math.max(0.25, scl)));
+      els.scaleSlider.dispatchEvent(new Event("input"));
+    }
+    const cam = (params0.get("cam") || "").split(",").map(Number);
+    if (cam.length === 9 && cam.every(Number.isFinite)) {
+      if (activeController().set_camera_state(new Float64Array(cam))) {
+        els.dofToggle.checked = cam[7] > 1e-9;
+        if (cam[7] > 1e-9) {
+          els.apertureSlider.value = String(Math.min(100, Math.max(1, Math.round(cam[7] / cam[5] / APERTURE_SCALE))));
+        }
+        refreshDofUi();
+        kickCpu();
+      }
+    }
+  }
 
   let lastTs = performance.now();
   let gpuLostHandled = false;

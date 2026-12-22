@@ -947,7 +947,8 @@ fn main() -> std::io::Result<()> {
     let denoise_cfg = DenoiseConfig {
         firefly_threshold: args.firefly_threshold,
         ..DenoiseConfig::default()
-    };
+    }
+    .for_spp(args.samples);
 
     let (pixels, total_rays, elapsed, threads_label) = match args.backend {
         Backend::Cpu => {

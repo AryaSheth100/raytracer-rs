@@ -319,6 +319,10 @@ Rays per second says nothing about noise, so [`scripts/bench_equal_quality.py`](
 
 ## Denoising
 
+**On by default in the web demo** (GPU), so the first frames already look clean; shared links keep whatever the sender used.
+
+**Detail recovery.** From 8 samples per pixel on, each pixel compares the filtered and unfiltered image over a 7×7 window. A difference larger than the known noise means the filter blurred something real, so the noisy input is mixed back in by bias² / (bias² + variance). Displayed-image RMSE (0–255) before → after: `dragon` 4.25 → 4.05 at 128 spp and 3.21 → 2.88 at 1024 spp, `many-lights` 2.25 → 2.08 at 1024 spp, other scenes within ±0.02 from 32 spp. The gain is small because the luminance weight already limits blur to about the noise level; what remains on the dragon is mostly rare bright paths, not filter blur.
+
 Offline renders default to `--denoise none` so Monte Carlo validation against Mitsuba 3 remains strictly unbiased. Enabling `--denoise atrous` runs a zero-dependency **edge-avoiding À-trous wavelet filter** (Dammertz et al. 2010) with **SVGF-style variance-guided luminance weights** (Schied et al. 2017) on both CPU (`src/denoise.rs`) and GPU (`src/gpu/denoise.rs`, `src/gpu/denoise.wgsl`).
 
 ### Feature buffers (AOVs) & variance estimation

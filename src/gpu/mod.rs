@@ -4454,7 +4454,7 @@ mod tests {
         gpu.reset_accumulation();
         gpu.render_samples(1);
         let aovs_1 = gpu.read_aovs();
-        let cpu_1 = crate::denoise::denoise_cpu(&aovs_1, &cfg, 4);
+        let cpu_1 = crate::denoise::denoise_cpu(&aovs_1, &cfg.for_spp(1), 4);
         denoiser.run(gpu.device(), gpu.queue(), &target, gpu.total_samples(), &cfg, false);
         let gpu_1 = denoiser.read_output(gpu.device(), gpu.queue());
         let max_diff_1 = cpu_1

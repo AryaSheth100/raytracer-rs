@@ -30,6 +30,8 @@ struct GpuDenoiseUniforms {
     variance_is_ready: u32,
     ping_to_pong: u32,
     remod_from_pong: u32,
+    detail_recovery: u32,
+    _pad: [u32; 3],
 }
 
 /// Bound GPU input buffers (either `GpuRenderer`'s live accumulation/AOV buffers
@@ -256,6 +258,8 @@ impl GpuDenoiser {
             variance_is_ready: u32::from(variance_is_ready),
             ping_to_pong: 0,
             remod_from_pong: u32::from(iters.is_multiple_of(2)),
+            detail_recovery: u32::from(cfg.detail_recovery),
+            _pad: [0; 3],
         };
 
         let mut staging = vec![0u8; (2 + iters) * UNIFORM_STRIDE as usize];

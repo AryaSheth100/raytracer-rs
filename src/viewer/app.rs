@@ -965,7 +965,7 @@ impl ViewerApp {
                     self.renderer.queue(),
                     &self.temporal_denoise_target,
                     1,
-                    &self.denoise_cfg,
+                    &self.denoise_cfg.viewer(1),
                     true,
                     ts_denoise_writes,
                 );
@@ -975,7 +975,7 @@ impl ViewerApp {
                     self.renderer.queue(),
                     &self.denoise_target,
                     self.renderer.total_samples(),
-                    &self.denoise_cfg,
+                    &self.denoise_cfg.viewer(self.renderer.total_samples()),
                     false,
                     ts_denoise_writes,
                 );

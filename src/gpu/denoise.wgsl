@@ -17,6 +17,10 @@ struct DenoiseUniforms {
     variance_is_ready: u32,
     ping_to_pong: u32,
     remod_from_pong: u32,
+    detail_recovery: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: DenoiseUniforms;
@@ -301,6 +305,47 @@ fn atrous_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
+fn filtered(q: u32) -> vec3<f32> {
+    if (params.remod_from_pong != 0u) {
+        return pong[q].xyz;
+    }
+    return ping[q].xyz;
+}
+
+// Weight of the noisy input against the filtered image: bias^2 / (bias^2 + variance), with
+// the filter's bias estimated from the residual in a 7x7 window. Mirrors `blend_weight` in
+// src/denoise.rs.
+fn recovery_weight(x: u32, y: u32, inv_n: f32) -> f32 {
+    var var_scale = 1.0;
+    if (params.variance_is_ready == 0u) {
+        if (params.sample_count < 2u) {
+            return 0.0; // no per-pixel variance yet
+        }
+        var_scale = 1.0 / (f32(params.sample_count) * f32(params.sample_count - 1u));
+    }
+    var sum_d2 = 0.0;
+    var sum_v = 0.0;
+    var n = 0.0;
+    for (var dy: i32 = -3; dy <= 3; dy = dy + 1) {
+        let qy = i32(y) + dy;
+        if (qy < 0 || qy >= i32(params.height)) { continue; }
+        for (var dx: i32 = -3; dx <= 3; dx = dx + 1) {
+            let qx = i32(x) + dx;
+            if (qx < 0 || qx >= i32(params.width)) { continue; }
+            let q = u32(qy) * params.width + u32(qx);
+            let acc = raw_accum[q * 3u];
+            let a = raw_accum[q * 3u + 1u].xyz * inv_n;
+            let d = luma(filtered(q)) - luma(demod_color(acc.xyz * inv_n, a));
+            sum_d2 = sum_d2 + d * d;
+            sum_v = sum_v + demod_var(max(0.0, acc.w) * var_scale, a);
+            n = n + 1.0;
+        }
+    }
+    let v = sum_v / n;
+    let bias_sq = max(0.0, sum_d2 / n - 1.5 * v);
+    return bias_sq / (bias_sq + v + 1e-12);
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn remodulate(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x = gid.x;
@@ -311,6 +356,10 @@ fn remodulate(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = y * params.width + x;
     let inv_n = sample_scale();
     let a = raw_accum[p * 3u + 1u].xyz * inv_n;
-    let c_demod = select(ping[p].xyz, pong[p].xyz, params.remod_from_pong != 0u);
+    var c_demod = filtered(p);
+    if (params.detail_recovery != 0u) {
+        let noisy = demod_color(raw_accum[p * 3u].xyz * inv_n, a);
+        c_demod = mix(c_demod, noisy, recovery_weight(x, y, inv_n));
+    }
     output[p] = vec4<f32>(remod_color(c_demod, a), 1.0);
 }

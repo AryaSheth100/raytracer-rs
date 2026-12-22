@@ -22,6 +22,35 @@ pub struct DenoiseConfig {
     /// Optional 3x3 outlier clamp (`mean_8 + k * std_8 + 0.05`) in demodulated
     /// space. Disabled (`None`) by default so highlights/caustics are unbiased.
     pub firefly_threshold: Option<f64>,
+    /// Blend the filtered image back towards the noisy input where the filter's estimated
+    /// blur (bias) outweighs the input's noise (see `blend_weight`). Keeps glossy
+    /// reflections sharp and lets the result converge to the unfiltered image.
+    pub detail_recovery: bool,
+}
+
+/// Samples per pixel from which `detail_recovery` is applied: below this the per-pixel
+/// variance estimate is too unreliable and noise leaks back in (measured on six scenes).
+pub const RECOVERY_MIN_SPP: u32 = 8;
+/// The interactive viewers suppress fireflies only below this many samples, so the
+/// accumulated image still converges to the unbiased result.
+pub const VIEWER_FIREFLY_MAX_SPP: u32 = 64;
+
+/// Radius of the window over which the filter's bias is estimated.
+pub const RECOVERY_RADIUS: i32 = 3;
+/// Excess of the mean squared residual over the noise variance that counts as bias. Above 1
+/// because both are noisy estimates; without the margin plain noise leaks back in.
+pub const RECOVERY_NOISE_MARGIN: f64 = 1.5;
+
+/// Weight of the noisy input when combining it with the filtered image.
+///
+/// Over a small window, E[(filtered - noisy)^2] = bias^2 + noise variance (the filtered
+/// image's own noise is small). Subtracting the known variance leaves the bias, and the
+/// combination with the least mean squared error weights the noisy input by
+/// bias^2 / (bias^2 + variance).
+#[inline]
+pub fn blend_weight(mean_sq_residual: f64, mean_variance: f64) -> f64 {
+    let bias_sq = (mean_sq_residual - RECOVERY_NOISE_MARGIN * mean_variance).max(0.0);
+    bias_sq / (bias_sq + mean_variance + 1e-12)
 }
 
 impl Default for DenoiseConfig {
@@ -33,7 +62,21 @@ impl Default for DenoiseConfig {
             sigma_albedo: 0.2,
             sigma_luma: 4.0,
             firefly_threshold: None,
+            detail_recovery: true,
         }
+    }
+}
+
+impl DenoiseConfig {
+    /// This configuration for an image with `spp` samples per pixel.
+    pub fn for_spp(self, spp: u32) -> Self {
+        Self { detail_recovery: self.detail_recovery && spp >= RECOVERY_MIN_SPP, ..self }
+    }
+
+    /// Settings of the interactive viewers: also suppress fireflies while samples are few.
+    pub fn viewer(self, spp: u32) -> Self {
+        let firefly_threshold = if spp < VIEWER_FIREFLY_MAX_SPP { Some(4.0) } else { self.firefly_threshold };
+        Self { firefly_threshold, ..self }.for_spp(spp)
     }
 }
 
@@ -413,7 +456,24 @@ pub fn denoise_cpu(aovs: &AovBuffers, cfg: &DenoiseConfig, threads: usize) -> Ve
             let y = start_y + ly;
             for x in 0..w {
                 let p = y * w + x;
-                chunk[ly * w + x] = remodulate_color(final_demod[p].color, aovs.albedo[p]);
+                let mut c = final_demod[p].color;
+                if cfg.detail_recovery {
+                    let r = RECOVERY_RADIUS;
+                    let (mut sum_d2, mut sum_v, mut n) = (0.0, 0.0, 0.0);
+                    for qy in (y as i32 - r).max(0)..=(y as i32 + r).min(h as i32 - 1) {
+                        for qx in (x as i32 - r).max(0)..=(x as i32 + r).min(w as i32 - 1) {
+                            let q = qy as usize * w + qx as usize;
+                            let a = aovs.albedo[q];
+                            let d = luminance(final_demod[q].color) - luminance(demodulate_color(aovs.color[q], a));
+                            sum_d2 += d * d;
+                            sum_v += demodulate_variance(aovs.variance[q].max(0.0), a);
+                            n += 1.0;
+                        }
+                    }
+                    let k = blend_weight(sum_d2 / n, sum_v / n);
+                    c = c * (1.0 - k) + demodulate_color(aovs.color[p], aovs.albedo[p]) * k;
+                }
+                chunk[ly * w + x] = remodulate_color(c, aovs.albedo[p]);
             }
         }
     });
@@ -435,6 +495,33 @@ mod tests {
             depth: vec![depth; n],
             variance: vec![var; n],
         }
+    }
+
+    #[test]
+    fn blend_weight_trusts_noisy_input_only_beyond_the_noise() {
+        // Residual explained by noise alone: keep the filtered image.
+        assert_eq!(blend_weight(0.01, 0.01), 0.0);
+        // Residual far above the noise (the filter blurred real detail): keep the input.
+        assert!(blend_weight(1.0, 0.001) > 0.99);
+        assert_eq!(blend_weight(0.0, 0.0), 0.0);
+    }
+
+    /// A fine pattern the guide buffers cannot see (like a sharp reflection) with little
+    /// noise: with the luminance guard loosened the filter blurs it, detail recovery restores it.
+    #[test]
+    fn detail_recovery_restores_blurred_low_noise_detail() {
+        let (w, h) = (32, 32);
+        let mut aovs = flat_aovs(w, h, Color::default(), Color::new(1.0, 1.0, 1.0), Vec3::new(0.0, 0.0, 1.0), 5.0, 1e-4);
+        for (i, c) in aovs.color.iter_mut().enumerate() {
+            let v = if (i % w + i / w) % 2 == 0 { 0.46 } else { 0.54 };
+            *c = Color::new(v, v, v);
+        }
+        let err = |recover: bool| {
+            let cfg = DenoiseConfig { detail_recovery: recover, sigma_luma: 100.0, ..Default::default() };
+            let out = denoise_cpu(&aovs, &cfg, 2);
+            out.iter().zip(&aovs.color).map(|(a, b)| (a.x - b.x).powi(2)).sum::<f64>()
+        };
+        assert!(err(true) < 0.35 * err(false), "with {} vs without {}", err(true), err(false));
     }
 
     #[test]
