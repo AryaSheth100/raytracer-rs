@@ -46,6 +46,31 @@
           </div>
         </div>
         <div id="focus-reticle" class="focus-reticle" aria-hidden="true"></div>
+        <!-- Object editor: appears when an object in the image is clicked -->
+        <div id="object-editor" class="object-editor hidden" role="dialog" aria-label="Edit object">
+          <div class="editor-head">
+            <strong id="editor-title">Object</strong>
+            <button id="editor-close" class="editor-close" type="button" aria-label="Close">×</button>
+          </div>
+          <div class="segmented" id="editor-kind" role="radiogroup" aria-label="Material">
+            <button type="button" role="radio" data-kind="matte">Matte</button>
+            <button type="button" role="radio" data-kind="metal">Metal</button>
+            <button type="button" role="radio" data-kind="glass">Glass</button>
+            <button type="button" role="radio" data-kind="lamp">Lamp</button>
+          </div>
+          <div class="editor-row" id="editor-color-row">
+            <label for="editor-color">Colour</label>
+            <input type="color" id="editor-color" value="#ffffff" />
+          </div>
+          <div class="editor-row" id="editor-rough-row">
+            <label for="editor-rough">Roughness</label>
+            <input type="range" id="editor-rough" min="0" max="1" step="0.01" value="0" />
+          </div>
+          <div class="editor-row" id="editor-power-row">
+            <label for="editor-power">Brightness</label>
+            <input type="range" id="editor-power" min="0.5" max="40" step="0.5" value="8" />
+          </div>
+        </div>
         <div id="toast" class="toast" role="status" aria-live="polite"></div>
         <!-- Floating frosted status capsule -->
         <div class="hud-stats" aria-live="off">
@@ -66,6 +91,7 @@
               <label for="scene-select">Scene</label>
               <div class="popup">
                 <select id="scene-select">
+                  <option value="playground">Playground — grab and throw (built-in)</option>
                   <option value="demo">Demo Spheres (built-in)</option>
                   <option value="cornell">Cornell Box (Spheres, built-in)</option>
                   <option value="cornell-mesh">Cornell Box (Mesh, built-in)</option>
@@ -103,6 +129,28 @@
             </div>
           </div>
           <p class="group-footer">Open or drag in any glTF 2.0 model (.glb or .gltf). It is rendered locally in your browser and never uploaded.</p>
+        </section>
+
+        <section class="group" id="play-group">
+          <h2 class="group-header">Play</h2>
+          <div class="group-card">
+            <div class="row">
+              <span>Balls</span>
+              <button id="throw-btn" class="btn" type="button">Throw a Ball</button>
+            </div>
+            <div class="row">
+              <label for="sky-toggle">Sun &amp; Sky</label>
+              <input type="checkbox" id="sky-toggle" class="switch" role="switch" />
+            </div>
+            <div class="row row-stacked dof-dependent disabled" id="time-group">
+              <div class="slider-header">
+                <label for="time-slider">Time of Day</label>
+                <span id="time-value">15:00</span>
+              </div>
+              <input type="range" id="time-slider" min="5.5" max="18.5" step="0.05" value="15" />
+            </div>
+          </div>
+          <p class="group-footer" id="play-hint">Drag any ball to pick it up and let go to throw it. Click an object to change its material.</p>
         </section>
 
         <section class="group">
@@ -271,6 +319,8 @@
         <section class="group">
           <h2 class="group-header">Keyboard Shortcuts</h2>
           <div class="group-card shortcuts">
+            <div class="row"><span>Throw a ball</span><span><kbd>B</kbd></span></div>
+            <div class="row"><span>Held ball nearer / farther</span><span><kbd>Scroll</kbd></span></div>
             <div class="row"><span>Look / orbit</span><span><kbd>Drag</kbd></span></div>
             <div class="row"><span>Move</span><span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> <kbd>Q</kbd><kbd>E</kbd></span></div>
             <div class="row"><span>Move speed</span><span><kbd>Scroll</kbd></span></div>

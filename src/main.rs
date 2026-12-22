@@ -558,8 +558,13 @@ fn load_configured_scene(
                 "many-lights" => (many_lights_scene(scene_accel), many_lights_camera(aspect)),
                 "diffuse-env" => (diffuse_env_scene(scene_accel), diffuse_env_camera(aspect)),
                 "prism" => (prism_scene(scene_accel), prism_camera(aspect)),
+                "playground" => {
+                    use raytracer_rs::scene::{playground_camera, playground_scene, PLAYGROUND_HOUR};
+                    let sky = Arc::new(raytracer_rs::sky::sun_sky(PLAYGROUND_HOUR));
+                    (playground_scene(scene_accel).with_env(Some(sky), 1.0), playground_camera(aspect))
+                }
                 other => panic!(
-                    "unknown scene {other} (use demo, field, cornell, cornell-diffuse, cornell-mesh, materials, many-lights, diffuse-env, or prism)"
+                    "unknown scene {other} (use demo, field, cornell, cornell-diffuse, cornell-mesh, materials, many-lights, diffuse-env, prism, or playground)"
                 ),
             };
             (sc, cm, None, 1.0, scene_name.to_string(), None)
@@ -585,6 +590,8 @@ fn load_configured_scene(
     if no_dof {
         cam = cam.without_dof();
     }
+    // Built-in scenes may bring their own sky.
+    let env_map = env_map.or_else(|| scene.env.take());
     scene = scene
         .with_env(env_map, final_env_intensity)
         .with_integrator(integrator);

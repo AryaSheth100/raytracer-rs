@@ -127,6 +127,14 @@ pub enum BvhNode {
 }
 type Node = BvhNode;
 
+impl BvhNode {
+    pub fn bounds(&self) -> &Aabb {
+        match self {
+            BvhNode::Leaf { bounds, .. } | BvhNode::Inner { bounds, .. } => bounds,
+        }
+    }
+}
+
 pub struct Bvh {
     nodes: Vec<Node>,
     /// Encoded primitive references (`sphere_idx` or `tri_idx | PRIM_TRI_BIT | optional PRIM_ALPHA_BIT`).

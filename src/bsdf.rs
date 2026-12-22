@@ -4,7 +4,7 @@ use std::f64::consts::{PI, TAU};
 
 const DELTA_ROUGHNESS: f64 = 1e-3;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Material {
     /// Matte surface that scatters light with a cosine-weighted Lambertian BRDF.
     Lambertian { albedo: Color },

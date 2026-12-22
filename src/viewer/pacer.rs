@@ -32,6 +32,9 @@ pub struct FramePacer {
     ema_frame_ms: Option<f64>,
 }
 
+/// Most samples per frame while the image restarts every frame.
+const MAX_MOVING_SPP: u32 = 4;
+
 impl FramePacer {
     pub fn new(fixed_spp: Option<u32>, max_spp_per_frame: u32) -> Self {
         let max_spp = max_spp_per_frame.max(1);
@@ -66,7 +69,9 @@ impl FramePacer {
             return fixed.max(1);
         }
         if just_reset {
-            return 1;
+            // Camera or objects moving: every frame starts over, so spend spare GPU time on
+            // it, within reason. `current_spp` only grows when real GPU timings allow it.
+            return self.current_spp.clamp(1, self.max_spp_per_frame.min(MAX_MOVING_SPP));
         }
         self.current_spp.clamp(1, self.max_spp_per_frame)
     }

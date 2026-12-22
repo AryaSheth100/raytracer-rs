@@ -580,6 +580,9 @@ pub struct Scene {
     pub fog: Option<Fog>,
     /// Hero-wavelength spectral transport (see `spectral`); needed for dispersive glass.
     pub spectral: bool,
+    /// Spheres may move and change at runtime: they are kept out of the BVH (see
+    /// `into_dynamic`).
+    pub dynamic: bool,
     pub sky: bool,
     pub env: Option<Arc<EnvMap>>,
     pub env_intensity: f64,
@@ -680,6 +683,7 @@ impl Scene {
             texture_bumps: Vec::new(),
             fog: None,
             spectral: false,
+            dynamic: false,
             sky,
             env: None,
             env_intensity: 1.0,
@@ -690,6 +694,40 @@ impl Scene {
             accel,
             bvh_build_secs,
         }
+    }
+
+    /// Make the spheres movable: the BVH2 is built over the triangles only and the spheres
+    /// are handled separately, so moving them never touches the (possibly huge) mesh BVH.
+    pub fn into_dynamic(self) -> Scene {
+        let mode = if self.tri_geoms.is_empty() { AccelMode::None } else { AccelMode::Bvh2 };
+        let base = Scene::with_prims(
+            Vec::new(),
+            self.tri_geoms,
+            self.tri_attribs,
+            self.textures,
+            self.texture_paths,
+            self.sky,
+            mode,
+        );
+        let mut scene = Scene {
+            spheres: self.spheres,
+            texture_bumps: self.texture_bumps,
+            fog: self.fog,
+            spectral: self.spectral,
+            dynamic: true,
+            env: self.env,
+            env_intensity: self.env_intensity,
+            integrator: self.integrator,
+            ..base
+        };
+        scene.rebuild_lights();
+        scene
+    }
+
+    /// Recompute the light list after spheres or materials changed.
+    pub fn rebuild_lights(&mut self) {
+        (self.lights, self.light_prob_by_sphere, self.light_prob_by_tri) =
+            build_lights(&self.spheres, &self.tri_geoms, &self.tri_attribs);
     }
 
     /// Add a homogeneous fog box. `bounds = None` uses `default_fog_bounds`.
@@ -830,6 +868,33 @@ impl Scene {
 
     #[inline]
     fn hit_ignoring_raw(&self, ray: &Ray, t_min: f64, t_max: f64, ignore_prim: u32) -> Option<Hit> {
+        if self.dynamic {
+            return self.hit_dynamic(ray, t_min, t_max, ignore_prim);
+        }
+        self.hit_accel(ray, t_min, t_max, ignore_prim)
+    }
+
+    /// Dynamic scenes: triangles through the BVH, spheres (a few hundred at most) directly.
+    fn hit_dynamic(&self, ray: &Ray, t_min: f64, t_max: f64, ignore_prim: u32) -> Option<Hit> {
+        let mut best = if self.tri_geoms.is_empty() { None } else { self.hit_accel(ray, t_min, t_max, ignore_prim) };
+        let mut closest = best.as_ref().map_or(t_max, |h| h.t);
+        let mut sphere = None;
+        for (i, s) in self.spheres.iter().enumerate() {
+            if i as u32 != ignore_prim {
+                if let Some(t) = s.hit_t(ray, t_min, closest) {
+                    closest = t;
+                    sphere = Some(i);
+                }
+            }
+        }
+        if let Some(i) = sphere {
+            best = Some(self.spheres[i].make_hit(ray, closest, i));
+        }
+        best
+    }
+
+    #[inline]
+    fn hit_accel(&self, ray: &Ray, t_min: f64, t_max: f64, ignore_prim: u32) -> Option<Hit> {
         match &self.accel {
             Accel::Bvh4(b) => b.hit(
                 &self.spheres,
@@ -864,6 +929,17 @@ impl Scene {
         ignore1: u32,
         ignore2: u32,
     ) -> bool {
+        if self.dynamic
+            && self.spheres.iter().enumerate().any(|(i, s)| {
+                let i = i as u32;
+                i != ignore1 && i != ignore2 && s.hit_t(ray, t_min, t_max).is_some()
+            })
+        {
+            return true;
+        }
+        if self.dynamic && self.tri_geoms.is_empty() {
+            return false;
+        }
         match &self.accel {
             Accel::Bvh4(b) => b.occluded(
                 &self.spheres,
@@ -2365,6 +2441,80 @@ fn push_prism(
     }
     push_tri_outward(geoms, attribs, v(0, y0), v(1, y0), v(2, y0), inside, mat);
     push_tri_outward(geoms, attribs, v(0, y1), v(1, y1), v(2, y1), inside, mat);
+}
+
+/// Hour of the playground's default sun and sky (see `sky::sun_sky`): late afternoon.
+pub const PLAYGROUND_HOUR: f64 = 16.4;
+
+/// Interactive playground: a pyramid of glass, metal, matte and glowing balls on a plinth
+/// in an open studio, with loose balls around it. Everything round can be grabbed and thrown.
+pub fn playground_scene(accel: AccelMode) -> Scene {
+    let mut geoms = Vec::new();
+    let mut attribs = Vec::new();
+    let matte = |r: f64, g: f64, b: f64| Material::Lambertian { albedo: Color::new(r, g, b) };
+    let metal = |r: f64, g: f64, b: f64, roughness: f64| Material::Metal { albedo: Color::new(r, g, b), roughness };
+    let glass = Material::Dielectric { ior: 1.5, roughness: 0.0, dispersion: 0.0, absorption: [0.0; 3] };
+    let lamp = |r: f64, g: f64, b: f64| Material::Emissive { color: Color::new(r, g, b) };
+    push_quad(
+        &mut geoms,
+        &mut attribs,
+        Point::new(-14.0, 0.0, -14.0),
+        Point::new(-14.0, 0.0, 14.0),
+        Point::new(14.0, 0.0, 14.0),
+        Point::new(14.0, 0.0, -14.0),
+        matte(0.42, 0.42, 0.45),
+    );
+    let mut block = |lo: [f64; 3], hi: [f64; 3], m: Material| {
+        push_box(&mut geoms, &mut attribs, Point::new(lo[0], lo[1], lo[2]), Point::new(hi[0], hi[1], hi[2]), m);
+    };
+    block([-1.5, 0.0, -1.5], [1.5, 0.35, 1.5], matte(0.75, 0.73, 0.7));
+    // Low walls keep thrown balls on stage.
+    block([-6.0, 0.0, -5.2], [6.0, 1.1, -5.0], matte(0.62, 0.2, 0.16));
+    block([-6.2, 0.0, -5.2], [-6.0, 0.55, 4.0], matte(0.75, 0.73, 0.7));
+    block([6.0, 0.0, -5.2], [6.2, 0.55, 4.0], matte(0.75, 0.73, 0.7));
+
+    let mut spheres = Vec::new();
+    let mut ball = |x: f64, y: f64, z: f64, radius: f64, material: Material| {
+        spheres.push(Sphere { center: Point::new(x, y, z), radius, material });
+    };
+    // Square pyramid: each layer sits in the hollows of the one below.
+    let r = 0.3;
+    let palette = [
+        metal(1.0, 0.78, 0.34, 0.08),
+        glass,
+        matte(0.85, 0.16, 0.12),
+        metal(0.95, 0.95, 0.97, 0.0),
+        matte(0.12, 0.35, 0.8),
+        glass,
+        metal(0.95, 0.6, 0.45, 0.2),
+        matte(0.95, 0.65, 0.1),
+    ];
+    let mut k = 0;
+    for layer in 0..4 {
+        let n = 4 - layer;
+        for i in 0..n {
+            for j in 0..n {
+                let off = |a: usize| (a as f64 - (n as f64 - 1.0) * 0.5) * 2.0 * r;
+                let y = 0.35 + r + layer as f64 * r * std::f64::consts::SQRT_2;
+                let m = if layer == 3 { lamp(9.0, 6.5, 3.6) } else { palette[(k * 5 + layer) % palette.len()] };
+                ball(off(i), y, off(j), r, m);
+                k += 1;
+            }
+        }
+    }
+    ball(-3.1, 0.75, 0.4, 0.75, metal(0.95, 0.95, 0.97, 0.0));
+    ball(3.0, 0.6, 0.9, 0.6, glass);
+    ball(2.1, 0.3, 2.3, 0.3, lamp(2.0, 5.0, 9.0));
+    ball(-1.6, 0.25, 2.6, 0.25, matte(0.15, 0.65, 0.35));
+    ball(-2.3, 0.3, 2.0, 0.3, metal(1.0, 0.78, 0.34, 0.25));
+    ball(0.4, 0.22, 2.9, 0.22, matte(0.9, 0.9, 0.9));
+    ball(4.2, 0.35, -1.6, 0.35, lamp(8.0, 2.2, 5.0));
+    ball(-4.4, 0.4, -2.0, 0.4, matte(0.6, 0.2, 0.7));
+    Scene::with_prims(spheres, geoms, attribs, Vec::new(), Vec::new(), true, accel)
+}
+
+pub fn playground_camera(aspect: f64) -> Camera {
+    Camera::new(Vec3::new(3.0, 1.75, 7.6), Vec3::new(-0.1, 1.05, 0.0), 36.0, aspect, 0.0)
 }
 
 /// Dispersion showcase: an upright SF11 flint-glass prism (n_d = 1.785, Cauchy B = 0.016 µm²,

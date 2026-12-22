@@ -10,6 +10,9 @@ pub mod display;
 #[cfg(feature = "gpu")]
 pub mod app;
 
+#[cfg(feature = "gpu")]
+pub mod interact;
+
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 pub mod headless;
 

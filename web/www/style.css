@@ -1148,3 +1148,84 @@ kbd {
   -webkit-mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M12 2 3 7v10l9 5 9-5V7l-9-5Zm0 2.3 6.7 3.7L12 11.7 5.3 8 12 4.3ZM5 9.7l6 3.3v6.6l-6-3.3V9.7Zm8 9.9V13l6-3.3v6.6l-6 3.3Z' fill='black'/></svg>") center / contain no-repeat;
   mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M12 2 3 7v10l9 5 9-5V7l-9-5Zm0 2.3 6.7 3.7L12 11.7 5.3 8 12 4.3ZM5 9.7l6 3.3v6.6l-6-3.3V9.7Zm8 9.9V13l6-3.3v6.6l-6 3.3Z' fill='black'/></svg>") center / contain no-repeat;
 }
+
+/* ---------- Object editor (floats over the image) ---------- */
+.object-editor {
+  position: absolute;
+  left: 16px;
+  top: 16px;
+  z-index: 4;
+  width: 268px;
+  padding: 12px 14px 14px;
+  border-radius: var(--radius-window);
+  background: color-mix(in srgb, var(--card-bg) 82%, transparent);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  backdrop-filter: blur(24px) saturate(180%);
+  box-shadow: var(--shadow-viewport);
+  animation: editor-in 0.18s var(--ease);
+}
+
+.object-editor.hidden,
+.editor-row.hidden {
+  display: none;
+}
+
+.object-editor .segmented button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.editor-head,
+.editor-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.editor-head {
+  margin-bottom: 10px;
+}
+
+.editor-row {
+  margin-top: 12px;
+}
+
+.editor-row input[type="range"] {
+  flex: 0 1 150px;
+}
+
+.editor-row input[type="color"] {
+  width: 44px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--separator-strong);
+  border-radius: 7px;
+  background: none;
+  cursor: pointer;
+}
+
+.editor-close {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 50%;
+  background: var(--fill);
+  color: var(--label-2);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+@keyframes editor-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .object-editor {
+    animation: none;
+  }
+}

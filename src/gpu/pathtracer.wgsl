@@ -65,8 +65,11 @@ struct Uniforms {
     restir_flags: u32,
     // Number of shadow rays in `accum` for the `restir_shadow_vis` pass.
     restir_ray_count: u32,
-    _restir_pad0: u32,
-    _restir_pad1: u32,
+    // Added to the sample index in the random seed: a new sequence for every frame of a
+    // moving scene (0 otherwise).
+    frame_seed: u32,
+    // Luminance cap for light found by bounced rays (0 = off, unbiased).
+    indirect_clamp: f32,
     fog_params: vec4<f32>,
     fog_albedo: vec4<f32>,
     fog_min: vec4<f32>,
@@ -1663,6 +1666,15 @@ fn spec_cauchy_ior(ior: f32, b: f32, l_nm: f32) -> f32 {
     return ior + b * (1.0 / (l * l) - 1.0 / (0.5876 * 0.5876));
 }
 
+// Rare bounced paths that find a tiny bright light (e.g. the sun in a mirror ball) show up as
+// speckles; the interactive viewer caps them while its denoiser is on.
+fn clamp_indirect(c: vec3<f32>, active_here: bool) -> vec3<f32> {
+    if (!active_here || params.indirect_clamp <= 0.0) {
+        return c;
+    }
+    return c * min(1.0, params.indirect_clamp / max(luma(c), 1e-6));
+}
+
 fn trace_path(
     init_origin: vec3<f32>,
     init_dir: vec3<f32>,
@@ -1762,6 +1774,9 @@ fn trace_path(
                 }
             }
         }
+        // Light seen directly or in a mirror is never capped, only light a rough surface
+        // happened to find.
+        let after_surface = aov_recorded;
         if (hit.prim_ref == EMPTY_NODE) {
             let bg = background(cur_dir);
             if (!aov_recorded) {
@@ -1779,7 +1794,7 @@ fn trace_path(
                     w = power_heuristic(prev_bsdf_pdf, env_pdf(cur_dir));
                 }
             }
-            radiance = radiance + throughput * spec_up(bg) * w;
+            radiance = radiance + clamp_indirect(throughput * spec_up(bg) * w, after_surface);
             break;
         }
 
@@ -1824,7 +1839,7 @@ fn trace_path(
                     }
                 }
             }
-            radiance = radiance + throughput * spec_up(sp.albedo_param.xyz) * w;
+            radiance = radiance + clamp_indirect(throughput * spec_up(sp.albedo_param.xyz) * w, after_surface);
             break;
         }
 
@@ -2053,7 +2068,7 @@ fn main(
 
         for (var s: u32 = 0u; s < params.batch_samples; s = s + 1u) {
             let sample_idx = params.sample_offset + s;
-            var rng = pcg_hash(pixel_idx ^ pcg_hash(sample_idx + 1u) ^ SEED);
+            var rng = pcg_hash(pixel_idx ^ pcg_hash(sample_idx + 1u + params.frame_seed) ^ SEED);
             let _warm = pcg_next(&rng);
             // QMC (not with ReSTIR, whose G-buffer pass regenerates the same PCG camera ray).
             qmc_on = QMC && !restir_active;
@@ -2123,7 +2138,7 @@ fn restir_primary(
         let base = pixel_idx * 3u;
         let denom_w = f32(params.width);
         let denom_h = f32(params.height);
-        var rng = pcg_hash(pixel_idx ^ pcg_hash(params.sample_offset + 1u) ^ SEED);
+        var rng = pcg_hash(pixel_idx ^ pcg_hash(params.sample_offset + 1u + params.frame_seed) ^ SEED);
         let _warm = pcg_next(&rng);
 
         let jit = rand2(&rng);

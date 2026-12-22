@@ -7,7 +7,6 @@ pub mod denoise;
 pub mod restir;
 pub mod temporal;
 
-#[cfg(not(target_arch = "wasm32"))]
 use crate::bvh::Aabb;
 use crate::bvh::{
     aabb_to_f32_conservative, Bvh, BvhNode, EMPTY_CHILD, LEAF_BIT, PRIM_ALPHA_BIT,
@@ -65,8 +64,8 @@ struct GpuUniforms {
     restir_flags: u32,
     /// Number of shadow rays for `restir_shadow_vis`.
     restir_ray_count: u32,
-    _restir_pad0: u32,
-    _restir_pad1: u32,
+    frame_seed: u32,
+    indirect_clamp: f32,
     /// Fog: (sigma_t, g, enabled 0/1, 0), scattering albedo, box min, box max.
     fog_params: [f32; 4],
     fog_albedo: [f32; 4],
@@ -264,6 +263,8 @@ struct FlattenedBvh {
     bvh_indices: Vec<u32>,
     prim_order_offset: u32,
     root: u32,
+    /// Scene triangle index -> GPU triangle index.
+    tri_order: Vec<u32>,
 }
 
 fn encode_leaf_ref(
@@ -502,24 +503,30 @@ fn build_gpu_lights(
         .collect()
 }
 
-fn flatten_scene_bvh(scene: &Scene) -> FlattenedBvh {
-    if scene.spheres.is_empty() && scene.tri_geoms.is_empty() {
+/// Flatten the scene and its BVH2 for the GPU. With `dynamic`, spheres keep their scene
+/// order and stay out of the nodes: they live in the dynamic region (`DynamicRegion`).
+fn flatten_scene_bvh(scene: &Scene, dynamic: bool) -> FlattenedBvh {
+    if scene.tri_geoms.is_empty() && (scene.spheres.is_empty() || dynamic) {
+        let mut spheres: Vec<GpuSphere> = scene.spheres.iter().map(GpuSphere::from).collect();
+        let identity: Vec<u32> = (0..spheres.len() as u32).collect();
+        let lights = build_gpu_lights(scene, &identity, &[], &mut spheres, &[]);
         return FlattenedBvh {
-            spheres: Vec::new(),
+            spheres,
             tri_geoms: Vec::new(),
             tri_attribs: Vec::new(),
             materials: Vec::new(),
-            lights: Vec::new(),
+            lights,
             nodes: Vec::new(),
             bvh_indices: Vec::new(),
             prim_order_offset: 0,
             root: EMPTY_CHILD,
+            tri_order: Vec::new(),
         };
     }
 
     let owned_bvh;
     let bvh = match scene.accel() {
-        Accel::Bvh2(b) => b,
+        Accel::Bvh2(b) if dynamic || !scene.dynamic => b,
         _ => {
             owned_bvh = Bvh::build_with_attribs(&scene.spheres, &scene.tri_geoms, &scene.tri_attribs);
             &owned_bvh
@@ -556,6 +563,10 @@ fn flatten_scene_bvh(scene: &Scene) -> FlattenedBvh {
         }
     }
 
+    if dynamic {
+        spheres = scene.spheres.iter().map(GpuSphere::from).collect();
+        orig_to_gpu_sphere = (0..spheres.len() as u32).collect();
+    }
     let lights = build_gpu_lights(
         scene,
         &orig_to_gpu_sphere,
@@ -582,6 +593,7 @@ fn flatten_scene_bvh(scene: &Scene) -> FlattenedBvh {
         bvh_indices: leaves,
         prim_order_offset,
         root,
+        tri_order: orig_to_gpu_tri,
     }
 }
 
@@ -815,7 +827,9 @@ pub struct GpuRenderer {
     tri_geoms_buf: wgpu::Buffer,
     tri_attribs_buf: wgpu::Buffer,
     scene_data_buf: wgpu::Buffer,
+    env_tex: wgpu::Texture,
     env_view: wgpu::TextureView,
+    dynamic: Option<DynamicRegion>,
     atlas_view: wgpu::TextureView,
     accum_buf: wgpu::Buffer,
     stats_buf: wgpu::Buffer,
@@ -1020,6 +1034,106 @@ fn build_threaded(nodes: &[GpuBvhNode], root: u32) -> Vec<ThreadEntry> {
             }
         }
     }
+    out
+}
+
+/// Extra spheres that can be added to a dynamic scene at runtime.
+pub const DYNAMIC_SPHERE_HEADROOM: usize = 96;
+
+/// Movable spheres in the threaded BVH.
+///
+/// The threaded BVH is one depth-first list that is walked front to back, so appending the
+/// entries of a second, small BVH over the spheres after the static mesh entries gives a
+/// combined BVH without any change to the traversal shader. The region has a fixed capacity
+/// (the entry count is a shader constant); unused entries are ended by a box that is never
+/// hit and whose `miss` link leaves the list.
+struct DynamicRegion {
+    /// Index of the first dynamic entry in the threaded list, and its byte offset.
+    first_entry: u32,
+    byte_offset: u64,
+    max_spheres: usize,
+    max_lights: usize,
+    /// CPU copy of the material records, for edits.
+    materials: Vec<[f32; 4]>,
+    /// Scene triangle index -> GPU triangle index, and GPU triangle -> material record.
+    tri_order: Vec<u32>,
+    tri_material: Vec<u32>,
+}
+
+fn tri_bounds(scene: &Scene) -> ([f32; 3], [f32; 3]) {
+    let mut b = Aabb::of_triangle(&scene.tri_geoms[0]);
+    for t in &scene.tri_geoms[1..] {
+        b = b.union(Aabb::of_triangle(t));
+    }
+    aabb_to_f32_conservative(b)
+}
+
+/// Conservative f32 box (min, max).
+type Box3 = ([f32; 3], [f32; 3]);
+
+fn sphere_box(s: &Sphere) -> Box3 {
+    aabb_to_f32_conservative(Aabb::of_sphere(s))
+}
+
+fn union_box(a: Box3, b: Box3) -> Box3 {
+    (std::array::from_fn(|k| a.0[k].min(b.0[k])), std::array::from_fn(|k| a.1[k].max(b.1[k])))
+}
+
+fn half_area(b: &Box3) -> f64 {
+    let d: [f64; 3] = std::array::from_fn(|k| (b.1[k] - b.0[k]) as f64);
+    d[0] * d[1] + d[1] * d[2] + d[2] * d[0]
+}
+
+/// Threaded BVH over the spheres (one per leaf, full SAH sweep), padded to `2 * capacity`
+/// entries. Links are absolute, starting at `first`.
+fn sphere_entries(spheres: &[Sphere], first: u32, capacity: usize) -> Vec<ThreadEntry> {
+    fn build(items: &mut [(u32, Box3)], first: u32, out: &mut Vec<ThreadEntry>) {
+        let bounds = items.iter().skip(1).fold(items[0].1, |a, b| union_box(a, b.1));
+        let me = out.len();
+        out.push(ThreadEntry { bmin: bounds.0, leaf: 0, bmax: bounds.1, miss: 0 });
+        if items.len() == 1 {
+            // Direct sphere leaf of one primitive (see `test_leaf` in WGSL).
+            out[me].leaf = LEAF_BIT | items[0].0;
+        } else {
+            let n = items.len();
+            let mut best = (f64::INFINITY, 0usize, n / 2);
+            let sort = |items: &mut [(u32, Box3)], k: usize| {
+                items.sort_by(|a, b| (a.1 .0[k] + a.1 .1[k]).total_cmp(&(b.1 .0[k] + b.1 .1[k])));
+            };
+            for axis in 0..3 {
+                sort(items, axis);
+                let mut right = vec![0.0; n];
+                let mut acc = items[n - 1].1;
+                for i in (1..n).rev() {
+                    acc = union_box(acc, items[i].1);
+                    right[i] = half_area(&acc);
+                }
+                let mut acc = items[0].1;
+                for i in 1..n {
+                    let cost = half_area(&acc) * i as f64 + right[i] * (n - i) as f64;
+                    if cost < best.0 {
+                        best = (cost, axis, i);
+                    }
+                    acc = union_box(acc, items[i].1);
+                }
+            }
+            sort(items, best.1);
+            let (l, r) = items.split_at_mut(best.2);
+            build(l, first, out);
+            build(r, first, out);
+        }
+        out[me].miss = first + out.len() as u32;
+    }
+    let total = 2 * capacity;
+    let mut out = Vec::with_capacity(total);
+    let mut items: Vec<_> = spheres.iter().take(capacity).enumerate().map(|(i, s)| (i as u32, sphere_box(s))).collect();
+    if !items.is_empty() {
+        build(&mut items, first, &mut out);
+    }
+    let end = first + total as u32;
+    // A point beyond every ray's reach. (An inverted box would be hit by *every* ray: the slab
+    // test sorts its corners.)
+    out.resize(total, ThreadEntry { bmin: [1e30; 3], leaf: 0, bmax: [1e30; 3], miss: end });
     out
 }
 
@@ -1339,6 +1453,7 @@ impl GpuRenderer {
             .iter()
             .any(|a| a.has_alpha && a.tex_id != NO_TEX);
 
+        let mut dynamic_region: Option<DynamicRegion> = None;
         let create_ro_storage = |label: &str, data: &[u8], extra: wgpu::BufferUsages| {
             let buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -1405,7 +1520,8 @@ impl GpuRenderer {
             )
         } else {
             let t_sw = std::time::Instant::now();
-            let flat = flatten_scene_bvh(scene);
+            let is_dynamic = scene.dynamic && traversal == TraversalMode::Threaded;
+            let flat = flatten_scene_bvh(scene, is_dynamic);
             let inner_depth = gpu_bvh_inner_depth(&flat.nodes, flat.root);
             let stack_size = stack_size_for_depth(inner_depth);
             if inner_depth > stack_size {
@@ -1415,13 +1531,35 @@ impl GpuRenderer {
                 );
             }
             let node_count = flat.nodes.len().max(1) as u32;
-            let threaded = if traversal == TraversalMode::Threaded {
+            let mut threaded = if traversal == TraversalMode::Threaded {
                 build_threaded(&flat.nodes, flat.root)
             } else {
                 Vec::new()
             };
-            let threaded_count = threaded.len() as u32;
             let threaded_base = node_count;
+            let mut bvh_root = flat.root;
+            if is_dynamic {
+                if flat.root != EMPTY_CHILD && (flat.root & LEAF_BIT) != 0 {
+                    // A handful of triangles: a single static leaf.
+                    let (bmin, bmax) = tri_bounds(scene);
+                    threaded = vec![ThreadEntry { bmin, leaf: flat.root, bmax, miss: 1 }];
+                }
+                let first_entry = threaded.len() as u32;
+                let max_spheres = flat.spheres.len() + DYNAMIC_SPHERE_HEADROOM;
+                threaded.extend(sphere_entries(&scene.spheres, first_entry, max_spheres));
+                // Only tested for "empty" and "single leaf" in threaded mode; it is neither.
+                bvh_root = 0;
+                dynamic_region = Some(DynamicRegion {
+                    first_entry,
+                    byte_offset: threaded_base as u64 * 64 + first_entry as u64 * 32,
+                    max_spheres,
+                    max_lights: flat.lights.len() + DYNAMIC_SPHERE_HEADROOM + flat.spheres.len(),
+                    materials: flat.materials.clone(),
+                    tri_material: flat.tri_attribs.iter().map(|a| a.uv12_mat[3].to_bits()).collect(),
+                    tri_order: flat.tri_order.clone(),
+                });
+            }
+            let threaded_count = threaded.len() as u32;
             let wgsl_src = format!(
                 "const HAS_TRIS: bool = {};\nconst HAS_ALPHA: bool = {};\nconst STACK_SIZE: u32 = {}u;\nconst NODE_COUNT: u32 = {}u;\nconst TRACE_IN_KERNEL: bool = {};\nconst DEBUG_STAGE: u32 = {}u;\nconst TRAVERSAL_MODE: u32 = {}u;\nconst THREADED_BASE: u32 = {}u;\nconst THREADED_COUNT: u32 = {}u;\n{}\n{}\n{}",
                 !scene.tri_geoms.is_empty(),
@@ -1473,7 +1611,7 @@ impl GpuRenderer {
                 None,
                 None,
                 None,
-                flat.root,
+                bvh_root,
                 flat.prim_order_offset,
                 stack_size,
                 wgsl_src,
@@ -1499,17 +1637,40 @@ impl GpuRenderer {
             sw_accel_bytes,
             sw_accel_secs,
         ) = {
-            let flat = flatten_scene_bvh(scene);
+            let is_dynamic = scene.dynamic && traversal == TraversalMode::Threaded;
+            let flat = flatten_scene_bvh(scene, is_dynamic);
             let inner_depth = gpu_bvh_inner_depth(&flat.nodes, flat.root);
             let stack_size = stack_size_for_depth(inner_depth);
             let node_count = flat.nodes.len().max(1) as u32;
-            let threaded = if traversal == TraversalMode::Threaded {
+            let mut threaded = if traversal == TraversalMode::Threaded {
                 build_threaded(&flat.nodes, flat.root)
             } else {
                 Vec::new()
             };
-            let threaded_count = threaded.len() as u32;
             let threaded_base = node_count;
+            let mut bvh_root = flat.root;
+            if is_dynamic {
+                if flat.root != EMPTY_CHILD && (flat.root & LEAF_BIT) != 0 {
+                    // A handful of triangles: a single static leaf.
+                    let (bmin, bmax) = tri_bounds(scene);
+                    threaded = vec![ThreadEntry { bmin, leaf: flat.root, bmax, miss: 1 }];
+                }
+                let first_entry = threaded.len() as u32;
+                let max_spheres = flat.spheres.len() + DYNAMIC_SPHERE_HEADROOM;
+                threaded.extend(sphere_entries(&scene.spheres, first_entry, max_spheres));
+                // Only tested for "empty" and "single leaf" in threaded mode; it is neither.
+                bvh_root = 0;
+                dynamic_region = Some(DynamicRegion {
+                    first_entry,
+                    byte_offset: threaded_base as u64 * 64 + first_entry as u64 * 32,
+                    max_spheres,
+                    max_lights: flat.lights.len() + DYNAMIC_SPHERE_HEADROOM + flat.spheres.len(),
+                    materials: flat.materials.clone(),
+                    tri_material: flat.tri_attribs.iter().map(|a| a.uv12_mat[3].to_bits()).collect(),
+                    tri_order: flat.tri_order.clone(),
+                });
+            }
+            let threaded_count = threaded.len() as u32;
             let wgsl_src = format!(
                 "const HAS_TRIS: bool = {};\nconst HAS_ALPHA: bool = {};\nconst STACK_SIZE: u32 = {}u;\nconst NODE_COUNT: u32 = {}u;\nconst TRACE_IN_KERNEL: bool = {};\nconst DEBUG_STAGE: u32 = {}u;\nconst TRAVERSAL_MODE: u32 = {}u;\nconst THREADED_BASE: u32 = {}u;\nconst THREADED_COUNT: u32 = {}u;\n{}\n{}\n{}",
                 !scene.tri_geoms.is_empty(),
@@ -1556,7 +1717,7 @@ impl GpuRenderer {
                 flat.lights,
                 Some(nodes_buf),
                 Some(bvh_indices_buf),
-                flat.root,
+                bvh_root,
                 flat.prim_order_offset,
                 stack_size,
                 wgsl_src,
@@ -1594,11 +1755,14 @@ impl GpuRenderer {
         let tri_count = tri_geoms_vec.len() as u32;
         let light_count = lights_vec.len() as u32;
 
-        let spheres_upload = if spheres_vec.is_empty() {
+        let mut spheres_upload = if spheres_vec.is_empty() {
             vec![GpuSphere::zeroed()]
         } else {
             spheres_vec
         };
+        if let Some(d) = &dynamic_region {
+            spheres_upload.resize(d.max_spheres, GpuSphere::zeroed());
+        }
         let tri_geoms_upload = if tri_geoms_vec.is_empty() {
             vec![GpuTriGeom::zeroed()]
         } else {
@@ -1638,6 +1802,9 @@ impl GpuRenderer {
         let mut scene_data: Vec<[f32; 4]> = materials_vec;
         let lights_offset = scene_data.len() as u32;
         scene_data.extend_from_slice(&lights_vec);
+        if let Some(d) = &dynamic_region {
+            scene_data.resize(lights_offset as usize + d.max_lights, [0.0; 4]);
+        }
         let tex_rects_offset = scene_data.len() as u32;
         scene_data.extend_from_slice(&tex_rects);
         let env_cdf_offset = scene_data.len() as u32;
@@ -1686,8 +1853,8 @@ impl GpuRenderer {
             row_offset: 0,
             restir_flags: 0,
             restir_ray_count: 0,
-            _restir_pad0: 0,
-            _restir_pad1: 0,
+            frame_seed: 0,
+            indirect_clamp: 0.0,
             fog_params: fog_uniforms(scene.fog)[0],
             fog_albedo: fog_uniforms(scene.fog)[1],
             fog_min: fog_uniforms(scene.fog)[2],
@@ -2155,6 +2322,8 @@ impl GpuRenderer {
             spheres_buf,
             tri_geoms_buf,
             tri_attribs_buf,
+            env_tex,
+            dynamic: dynamic_region,
             scene_data_buf,
             env_view,
             atlas_view,
@@ -2257,6 +2426,127 @@ impl GpuRenderer {
         self.uniforms.cam_vertical = cam_fields[3];
         self.uniforms.cam_u = cam_fields[4];
         self.uniforms.cam_v = cam_fields[5];
+    }
+
+    /// Decorrelate the frames of a moving scene (0 = the normal sequence). Set with a reset.
+    pub fn set_frame_seed(&mut self, seed: u32) {
+        self.uniforms.frame_seed = seed;
+    }
+
+    /// Cap the luminance of light found by bounced rays (`None` = unbiased). Set with a reset.
+    pub fn set_indirect_clamp(&mut self, max_luminance: Option<f32>) {
+        self.uniforms.indirect_clamp = max_luminance.unwrap_or(0.0);
+    }
+
+    /// Whether spheres can be moved, added and edited (`update_spheres`, ...).
+    pub fn is_dynamic(&self) -> bool {
+        self.dynamic.is_some()
+    }
+
+    /// Most spheres a dynamic scene can hold.
+    pub fn max_spheres(&self) -> usize {
+        self.dynamic.as_ref().map_or(0, |d| d.max_spheres)
+    }
+
+    /// Upload the scene's spheres (moved, added or edited) and rebuild their BVH region.
+    /// The mesh BVH is untouched, so the cost does not depend on the triangle count.
+    pub fn update_spheres(&mut self, scene: &Scene) {
+        let Some(d) = &self.dynamic else { return };
+        let n = scene.spheres.len().min(d.max_spheres);
+        let mut gpu: Vec<GpuSphere> = scene.spheres[..n].iter().map(GpuSphere::from).collect();
+        for l in scene.lights.iter().filter(|l| (l.prim_ref & PRIM_TRI_BIT) == 0) {
+            if let Some(s) = gpu.get_mut(l.prim_ref as usize) {
+                s.param2 = l.select_prob as f32;
+            }
+        }
+        self.queue.write_buffer(&self.spheres_buf, 0, bytemuck::cast_slice(&gpu));
+        let entries = sphere_entries(&scene.spheres[..n], d.first_entry, d.max_spheres);
+        let bytes: Vec<u32> = entries
+            .iter()
+            .flat_map(|e| {
+                let f = |v: [f32; 3]| v.map(f32::to_bits);
+                let (lo, hi) = (f(e.bmin), f(e.bmax));
+                [lo[0], lo[1], lo[2], e.leaf, hi[0], hi[1], hi[2], e.miss]
+            })
+            .collect();
+        if let Some(nodes) = &self.nodes_buf {
+            self.queue.write_buffer(nodes, d.byte_offset, bytemuck::cast_slice(&bytes));
+        }
+        self.uniforms.sphere_count = n as u32;
+    }
+
+    /// Upload lights and the light-selection probabilities stored with emissive surfaces.
+    /// Call after `Scene::rebuild_lights`, together with `update_spheres`.
+    pub fn update_lights(&mut self, scene: &Scene) {
+        let Some(d) = &mut self.dynamic else { return };
+        let mut data = Vec::with_capacity(scene.lights.len());
+        for l in scene.lights.iter().take(d.max_lights) {
+            let (gpu_ref, mat) = if (l.prim_ref & PRIM_TRI_BIT) == 0 {
+                (l.prim_ref, 0.0)
+            } else {
+                let gti = d.tri_order[(l.prim_ref & !PRIM_TRI_BIT) as usize];
+                let mat = d.tri_material[gti as usize];
+                d.materials[mat as usize * 2 + 1][2] = l.select_prob as f32;
+                (gti | PRIM_TRI_BIT, f32::from_bits(mat))
+            };
+            data.push([f32::from_bits(gpu_ref), l.select_prob as f32, l.cdf as f32, mat]);
+        }
+        if !d.materials.is_empty() {
+            self.queue.write_buffer(&self.scene_data_buf, 0, bytemuck::cast_slice(&d.materials));
+        }
+        if !data.is_empty() {
+            let offset = self.uniforms.lights_offset as u64 * 16;
+            self.queue.write_buffer(&self.scene_data_buf, offset, bytemuck::cast_slice(&data));
+        }
+        self.uniforms.light_count = data.len() as u32;
+        // ReSTIR caches the light count and reservoirs refer to the old lights.
+        self.restir = None;
+        if self.restir_enabled {
+            self.ensure_restir();
+        }
+    }
+
+    /// Whether two scene triangles share one GPU material record (and so change together).
+    pub fn shares_material(&self, a: usize, b: usize) -> bool {
+        let Some(d) = &self.dynamic else { return a == b };
+        d.tri_material[d.tri_order[a] as usize] == d.tri_material[d.tri_order[b] as usize]
+    }
+
+    /// Replace the (untextured) material of scene triangle `tri`'s GPU material record; all
+    /// triangles sharing the record change. Upload with `update_lights`.
+    pub fn set_triangle_material(&mut self, tri: usize, material: Material) {
+        if let Some(d) = &mut self.dynamic {
+            let id = d.tri_material[d.tri_order[tri] as usize] as usize;
+            let enc = encode_material(material, NO_TEX, 0.0);
+            d.materials[id * 2] = enc[0];
+            d.materials[id * 2 + 1] = enc[1];
+        }
+    }
+
+    /// Replace the environment map's contents. Its size must match the current one; returns
+    /// false (and changes nothing) otherwise.
+    pub fn update_env(&mut self, env: &crate::hdr::EnvMap, intensity: f64) -> bool {
+        let (w, h) = (self.uniforms.env_width, self.uniforms.env_height);
+        if self.uniforms.has_env == 0 || (env.width as u32, env.height as u32) != (w, h) {
+            return false;
+        }
+        let px: Vec<f32> = env
+            .pixels
+            .iter()
+            .zip(&env.p_uv)
+            .flat_map(|(c, &p)| [c.x as f32, c.y as f32, c.z as f32, p as f32])
+            .collect();
+        self.queue.write_texture(
+            self.env_tex.as_image_copy(),
+            bytemuck::cast_slice(&px),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 16), rows_per_image: Some(h) },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        let cdf: Vec<f32> = env.marginal_cdf.iter().chain(&env.cond_cdf).map(|&v| v as f32).collect();
+        let offset = self.uniforms.env_cdf_offset as u64 * 16;
+        self.queue.write_buffer(&self.scene_data_buf, offset, bytemuck::cast_slice(&cdf));
+        self.uniforms.env_intensity = intensity as f32;
+        true
     }
 
     pub fn restir_enabled(&self) -> bool {
@@ -3524,7 +3814,7 @@ mod tests {
             attribs.push(TriAttrib::flat(mat));
         }
         scene = Scene::with_prims(scene.spheres, geoms, attribs, Vec::new(), Vec::new(), true, AccelMode::Bvh2);
-        let flat = flatten_scene_bvh(&scene);
+        let flat = flatten_scene_bvh(&scene, false);
         let th = build_threaded(&flat.nodes, flat.root);
 
         // Structure: one entry per inner node + one per leaf; miss pointers move forward
@@ -3601,13 +3891,13 @@ mod tests {
         assert_eq!(stack_size_for_depth(1000), MAX_STACK_SIZE);
 
         let empty = Scene::with_accel(vec![], true, AccelMode::Bvh2);
-        let flat = flatten_scene_bvh(&empty);
+        let flat = flatten_scene_bvh(&empty, false);
         assert_eq!(gpu_bvh_inner_depth(&flat.nodes, flat.root), 0);
 
         // The inner-node depth must bound the live stack entries of a real traversal:
         // simulate near-child-first traversal with every child "hit" and track the peak.
         let scene = field_scene(3000, 5, AccelMode::Bvh2);
-        let flat = flatten_scene_bvh(&scene);
+        let flat = flatten_scene_bvh(&scene, false);
         let depth = gpu_bvh_inner_depth(&flat.nodes, flat.root);
         assert!(depth > 0);
         let mut stack: Vec<u32> = Vec::new();
@@ -3644,7 +3934,7 @@ mod tests {
     #[test]
     fn flattened_bvh_matches_brute_force() {
         let empty = Scene::with_accel(vec![], true, AccelMode::Bvh2);
-        let flat_empty = flatten_scene_bvh(&empty);
+        let flat_empty = flatten_scene_bvh(&empty, false);
         assert_eq!(flat_empty.root, EMPTY_CHILD);
         assert!(hit_flat_bvh(&flat_empty, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], 0.001).is_none());
 
@@ -3657,7 +3947,7 @@ mod tests {
             true,
             AccelMode::Bvh2,
         );
-        let flat_single = flatten_scene_bvh(&single);
+        let flat_single = flatten_scene_bvh(&single, false);
         assert_ne!(flat_single.root & LEAF_BIT, 0);
         let hit = hit_flat_bvh(&flat_single, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], 0.001).unwrap();
         assert!((hit.0 - 4.0).abs() < 1e-5);
@@ -3676,7 +3966,7 @@ mod tests {
             attribs.push(TriAttrib::flat(mat));
         }
         scene = Scene::with_prims(scene.spheres, geoms, attribs, Vec::new(), Vec::new(), true, AccelMode::Bvh2);
-        let flat = flatten_scene_bvh(&scene);
+        let flat = flatten_scene_bvh(&scene, false);
         let mut rng = Rng::new(777);
         let mut dirs = vec![
             Vec3::new(1.0, 0.0, 0.0),
@@ -4181,6 +4471,127 @@ mod tests {
         assert_cpu_gpu_match("tinted-glass", &rgb, &cam, (w, h), 1024, 16, 0.02);
         let spec = crate::scene::tinted_glass_test_scene(AccelMode::Bvh4).with_spectral(Some(true));
         assert_cpu_gpu_match("tinted-glass-spectral", &spec, &cam, (w, h), 2048, 16, 0.02);
+    }
+
+    fn threaded_render(scene: &Scene, cam: &Camera, edit: impl FnOnce(&mut GpuRenderer)) -> Option<Vec<Color>> {
+        TEST_TRAVERSAL_OVERRIDE.with(|c| c.set(Some(TraversalMode::Threaded)));
+        let r = GpuRenderer::new(scene, cam, 96, 54);
+        TEST_TRAVERSAL_OVERRIDE.with(|c| c.set(None));
+        let mut r = r.ok()?;
+        edit(&mut r);
+        r.reset_accumulation();
+        r.render_samples(256);
+        Some(r.read_image())
+    }
+
+    fn assert_same_image(label: &str, a: &[Color], b: &[Color]) {
+        let g = |v: f64| v.clamp(0.0, 1.0).sqrt();
+        let mse = a
+            .iter()
+            .zip(b)
+            .map(|(p, q)| (g(p.x) - g(q.x)).powi(2) + (g(p.y) - g(q.y)).powi(2) + (g(p.z) - g(q.z)).powi(2))
+            .sum::<f64>()
+            / (3 * a.len()) as f64;
+        println!("{label}: rmse {:.6}", mse.sqrt());
+        assert!(mse.sqrt() < 0.004, "{label}: rmse {}", mse.sqrt());
+    }
+
+    /// The dynamic sphere region renders the same image as one BVH over everything: sphere
+    /// scenes, mesh scenes, a mesh small enough to be a single leaf, and lights of both kinds.
+    #[test]
+    fn dynamic_spheres_match_static_bvh() {
+        let aspect = 96.0 / 54.0;
+        let tinted = crate::scene::tinted_glass_test_scene;
+        let small_mesh = |accel| {
+            let quad = cornell_mesh_scene(AccelMode::None);
+            let keep = 2; // the floor
+            Scene::with_prims(
+                demo_scene(2026, AccelMode::None).spheres,
+                quad.tri_geoms[..keep].to_vec(),
+                quad.tri_attribs[..keep].to_vec(),
+                vec![],
+                vec![],
+                true,
+                accel,
+            )
+        };
+        let cases: [(&str, Scene, Scene, Camera); 5] = [
+            ("demo", demo_scene(2026, AccelMode::Bvh2), demo_scene(2026, AccelMode::None), demo_camera(aspect)),
+            ("tinted", tinted(AccelMode::Bvh2), tinted(AccelMode::None), crate::scene::tinted_glass_test_camera(aspect)),
+            ("mesh only", cornell_mesh_scene(AccelMode::Bvh2), cornell_mesh_scene(AccelMode::None), cornell_mesh_camera(aspect)),
+            ("small mesh", small_mesh(AccelMode::Bvh2), small_mesh(AccelMode::None), demo_camera(aspect)),
+            (
+                "playground",
+                crate::scene::playground_scene(AccelMode::Bvh2),
+                crate::scene::playground_scene(AccelMode::None),
+                crate::scene::playground_camera(aspect),
+            ),
+        ];
+        for (label, fixed, dynamic, cam) in cases {
+            let Some(a) = threaded_render(&fixed, &cam, |_| {}) else { return };
+            let b = threaded_render(&dynamic.into_dynamic(), &cam, |r| assert!(r.is_dynamic())).unwrap();
+            assert_same_image(label, &a, &b);
+        }
+    }
+
+    /// Moving, adding and editing spheres, editing a mesh material and replacing the sky in
+    /// place give the same image as building a new renderer for the changed scene.
+    #[test]
+    fn dynamic_updates_match_a_fresh_renderer() {
+        let cam = crate::scene::playground_camera(96.0 / 54.0);
+        let env = |k: f64| {
+            let px = (0..64 * 32).map(|i| Color::new(0.2 + k * (i % 64) as f64 / 64.0, 0.4, 0.9 - k * 0.5)).collect();
+            Arc::new(crate::hdr::EnvMap::from_pixels(64, 32, px))
+        };
+        let scene = || crate::scene::playground_scene(AccelMode::None).into_dynamic().with_env(Some(env(0.1)), 1.0);
+        let mut changed = scene().with_env(Some(env(1.0)), 1.5);
+        for (i, s) in changed.spheres.iter_mut().enumerate() {
+            s.center += crate::vec3::Vec3::new((i % 5) as f64 * 0.2, (i % 3) as f64 * 0.4, 0.1);
+        }
+        changed.spheres[1].material = Material::Emissive { color: Color::new(4.0, 8.0, 2.0) };
+        let mut extra = changed.spheres[0];
+        extra.center = Point::new(0.0, 2.6, 2.0);
+        changed.spheres.push(extra);
+        // Every triangle with the floor's material turns to gold.
+        let gold = Material::Metal { albedo: Color::new(1.0, 0.78, 0.34), roughness: 0.3 };
+        let floor = changed.tri_attribs[0].material;
+        let tri = 0;
+        for a in changed.tri_attribs.iter_mut().filter(|a| a.material == floor) {
+            a.material = gold;
+        }
+        changed.rebuild_lights();
+
+        let Some(fresh) = threaded_render(&changed, &cam, |_| {}) else { return };
+        let updated = threaded_render(&scene(), &cam, |r| {
+            r.set_triangle_material(tri, gold);
+            r.update_lights(&changed);
+            r.update_spheres(&changed);
+            assert!(r.update_env(changed.env.as_ref().unwrap(), 1.5));
+            assert!(!r.update_env(&crate::hdr::EnvMap::from_pixels(2, 1, vec![Color::default(); 2]), 1.0));
+        })
+        .unwrap();
+        assert_same_image("updated", &fresh, &updated);
+    }
+
+    /// Prints threaded traversal speed: one BVH over everything vs the dynamic sphere region.
+    #[test]
+    #[ignore]
+    fn dynamic_sphere_throughput() {
+        for (label, make) in [("demo", demo_scene as fn(u64, AccelMode) -> Scene), ("playground", |_, a| crate::scene::playground_scene(a))] {
+            let cam = if label == "demo" { demo_camera(16.0 / 9.0) } else { crate::scene::playground_camera(16.0 / 9.0) };
+            for (kind, scene) in [("static", make(2026, AccelMode::Bvh2)), ("dynamic", make(2026, AccelMode::None).into_dynamic())] {
+                TEST_TRAVERSAL_OVERRIDE.with(|c| c.set(Some(TraversalMode::Threaded)));
+                let r = GpuRenderer::new(&scene, &cam, 1280, 720);
+                TEST_TRAVERSAL_OVERRIDE.with(|c| c.set(None));
+                let Ok(mut r) = r else { return };
+                r.render_samples(200);
+                let rays0 = r.total_rays();
+                let t = std::time::Instant::now();
+                r.render_samples(400);
+                let secs = t.elapsed().as_secs_f64();
+                println!("{label} {kind}: {:.0} Mrays/s", (r.total_rays() - rays0) as f64 / secs / 1e6);
+            }
+        }
     }
 
     /// Sobol and PCG sampling agree on the image mean, and Sobol has clearly lower error at
@@ -4692,7 +5103,7 @@ mod tests {
                 None,
             )
             .unwrap_or_else(|e| panic!("failed to load {}: {e}", path.display()));
-            let flat = flatten_scene_bvh(&loaded.scene);
+            let flat = flatten_scene_bvh(&loaded.scene, false);
             let threaded = build_threaded(&flat.nodes, flat.root);
             let nodes_bytes =
                 (flat.nodes.len() + pack_threaded(&threaded).len()) as u64 * 64;

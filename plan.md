@@ -13,10 +13,10 @@ Element ids stay stable. Numbers are measured, never estimated.
 - [ ] D2. **Guided tour** on the plain URL: camera flights with captions through demo spheres,
       foggy room, prism, glass dragon. Any input hands over control; links with parameters,
       reduced-motion users and the CPU fallback don't autoplay. Replay button.
-- [ ] D3. **Grab and throw**: dynamic sphere BVH appended to the static threaded BVH, rebuilt per
+- [x] D3. **Grab and throw**: dynamic sphere BVH appended to the static threaded BVH, rebuilt per
       frame; rigid-sphere physics against the real scene meshes; drag/throw, spawn balls in any
       scene; "Playground" scene. Temporal denoiser follows moving objects.
-- [ ] D4. **Live editing**: click an object, change it to matte/metal/mirror/glass/lamp, colour,
+- [x] D4. **Live editing**: click an object, change it to matte/metal/mirror/glass/lamp, colour,
       roughness; time-of-day sun and sky slider.
 - [ ] D5. **How it works**: click a pixel to draw its light paths in 3D over the image; split
       slider raw vs denoised and few vs many bounces.

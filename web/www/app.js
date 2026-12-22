@@ -4,6 +4,7 @@ import init, {
   init_panic_hook,
   set_gpu_traversal,
 } from "./pkg/raytracer_web.js";
+import { setupPlay } from "./play.js";
 
 // GPU BVH traversal: threaded (stackless) by default on the web. The stack traversal hung
 // AMD RDNA4 GPUs under Chrome's D3D12 backend; threaded has no arrays and a loop that
@@ -152,7 +153,7 @@ function showGpuLostOverlay(message) {
   els.loadingText.replaceWith(box);
 }
 
-const BUILTIN_NO_BUNDLE = new Set(["demo", "cornell", "cornell-mesh", "many-lights", "prism", "materials", "bunny"]);
+const BUILTIN_NO_BUNDLE = new Set(["playground", "demo", "cornell", "cornell-mesh", "many-lights", "prism", "materials", "bunny"]);
 // A glTF model the user opened or dropped: { name, rtgl } (see packGltfFiles).
 let customModel = null;
 
@@ -841,14 +842,17 @@ async function main() {
 
     canvas.addEventListener("mousedown", (e) => {
       canvas.focus();
+      if (play.pointerDown(e.clientX, e.clientY, e.button)) return;
       activeController().on_mouse_button(e.button, true);
     });
 
     window.addEventListener("mouseup", (e) => {
+      play.pointerUp(e.clientX, e.clientY, e.button);
       activeController().on_mouse_button(e.button, false);
     });
 
     window.addEventListener("mousemove", (e) => {
+      if (play.pointerMove(e.clientX, e.clientY)) return;
       const rect = els.canvas.getBoundingClientRect();
       activeController().on_pointer_move(e.clientX - rect.left, e.clientY - rect.top);
     });
@@ -858,6 +862,7 @@ async function main() {
       (e) => {
         e.preventDefault();
         const deltaLines = e.deltaMode === 1 ? -e.deltaY : -e.deltaY / 40.0;
+        if (play.wheel(deltaLines)) return;
         activeController().on_wheel(deltaLines);
       },
       { passive: false }
@@ -869,6 +874,7 @@ async function main() {
       (e) => {
         if (e.touches.length === 1) {
           lastTouch = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+          play.pointerDown(lastTouch.x, lastTouch.y, 0);
         }
       },
       { passive: true }
@@ -883,27 +889,43 @@ async function main() {
           const dx = t.clientX - lastTouch.x;
           const dy = t.clientY - lastTouch.y;
           lastTouch = { x: t.clientX, y: t.clientY };
-          activeController().on_touch_drag(dx, dy);
+          if (!play.pointerMove(t.clientX, t.clientY)) activeController().on_touch_drag(dx, dy);
         }
       },
       { passive: false }
     );
 
     canvas.addEventListener("touchend", () => {
+      if (lastTouch) play.pointerUp(lastTouch.x, lastTouch.y, 0);
       lastTouch = null;
     });
     canvas.addEventListener("touchcancel", () => {
+      play.cancel();
       lastTouch = null;
     });
   }
 
+  // Grab and throw, object editor, time of day (play.js). GPU only: the CPU fallback's
+  // workers each hold their own copy of the scene.
+  const play = setupPlay({
+    viewer: () => (backendMode === "webgpu" && !sceneSwitching ? gpuViewer : null),
+    canvas: () => els.canvas,
+    clickSelects: () => !els.dofToggle.checked, // with depth of field on, a click focuses
+    // Without the physical sky, the playground falls back to the plain analytic one.
+    reloadScene: () => switchSceneOrEnv(activeSceneId, activeSceneId === "playground" ? "sky" : els.envSelect.value, true),
+    sceneSky: () => (activeEnvChoice === "default" ? activeSceneId : ""),
+    showToast,
+  });
   bindInputListeners(els.canvas);
+  // For the browser tests and curious visitors with the console open.
+  window.raytracer = { get viewer() { return activeController(); } };
 
   window.addEventListener("keydown", (e) => {
     const tag = e.target?.tagName;
     if (tag === "SELECT" || tag === "INPUT") {
       return;
     }
+    if (play.key(e.code)) return;
     if (activeController().on_key(e.code, true)) {
       if (["Equal", "Minus", "BracketLeft", "BracketRight"].includes(e.code)) {
         e.preventDefault();
@@ -1137,6 +1159,8 @@ async function main() {
       q.set("fog", els.fogSlider.value);
       q.set("fog_g", els.fogGSlider.value);
     }
+    const time = play.timeOfDay();
+    if (time !== null) q.set("time", time.toFixed(2));
     q.set("cam", camState().map((v) => Number(v.toPrecision(7))).join(","));
     return url.toString();
   }
@@ -1268,6 +1292,7 @@ async function main() {
       }
       activeSceneId = nextScene;
       activeEnvChoice = nextEnv;
+      play.sceneChanged();
       syncDofFromScene();
     } catch (err) {
       console.error("Failed to switch scene:", err);
@@ -1384,6 +1409,8 @@ async function main() {
       els.scaleSlider.value = String(Math.min(2, Math.max(0.25, scl)));
       els.scaleSlider.dispatchEvent(new Event("input"));
     }
+    const time = parseFloat(params0.get("time"));
+    if (Number.isFinite(time)) play.setTimeOfDay(time);
     const cam = (params0.get("cam") || "").split(",").map(Number);
     if (cam.length === 9 && cam.every(Number.isFinite)) {
       if (activeController().set_camera_state(new Float64Array(cam))) {

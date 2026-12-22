@@ -197,6 +197,8 @@ pub struct ViewerApp {
     sync_timing: bool,
     /// Render-to-target: stop tracing once this many samples per pixel are accumulated.
     target_spp: Option<u32>,
+    /// Spheres moved since the last frame: use the shorter, clamped temporal history.
+    scene_moved: bool,
     /// The scene's default fog box (fog is set later by optical depth).
     fog_bounds: (crate::vec3::Point, crate::vec3::Point),
     /// Click-to-focus: pixel whose primary-hit depth should become the focus distance.
@@ -218,6 +220,9 @@ pub const MAX_FIXED_SPP: u32 = 32;
 
 /// Frames allowed in flight before the viewer stops submitting new path-tracing work.
 pub const MAX_FRAMES_IN_FLIGHT: u32 = 2;
+
+/// Luminance cap for bounced light while the denoiser is on (see `set_indirect_clamp`).
+const INDIRECT_CLAMP: f32 = 6.0;
 
 /// Stationary samples before temporal transition finishes and hands over to
 /// direct unbiased progressive accumulation.
@@ -320,6 +325,7 @@ impl ViewerApp {
             win_secs: 0.0,
             sync_timing: false,
             target_spp: None,
+            scene_moved: false,
             fog_bounds: scene.default_fog_bounds(),
             focus_pick: None,
             focus_slot: ReadbackSlot::new(renderer_device_for_focus, "viewer-focus", 16),
@@ -435,6 +441,43 @@ impl ViewerApp {
         }
     }
 
+    /// Upload moved spheres. `motion[i]` is sphere i's previous minus its current centre.
+    /// Restarts accumulation; the temporal denoiser keeps history along the motion.
+    pub fn move_spheres(&mut self, scene: &Scene, motion: &[crate::vec3::Vec3]) {
+        self.renderer.update_spheres(scene);
+        let m: Vec<[f32; 4]> = motion.iter().map(|v| [v.x as f32, v.y as f32, v.z as f32, 0.0]).collect();
+        self.temporal.set_sphere_motion(&self.renderer.queue().clone(), &m);
+        self.scene_moved = true;
+        self.logic.needs_reset = true;
+    }
+
+    /// Upload a scene with added spheres (and possibly lights) without dropping history.
+    pub fn add_sphere(&mut self, scene: &Scene) {
+        self.renderer.update_lights(scene);
+        self.renderer.update_spheres(scene);
+        self.logic.needs_reset = true;
+    }
+
+    /// Upload edited materials, lights and spheres. Old history shows the old materials, so
+    /// it is dropped.
+    pub fn apply_scene_edit(&mut self, scene: &Scene, triangle_material: Option<(usize, crate::bsdf::Material)>) {
+        if let Some((tri, m)) = triangle_material {
+            self.renderer.set_triangle_material(tri, m);
+        }
+        self.renderer.update_lights(scene);
+        self.renderer.update_spheres(scene);
+        self.logic.needs_reset = true;
+        self.logic.hard_reset = true;
+    }
+
+    /// Replace the environment's contents (same size). Restarts accumulation.
+    pub fn update_env(&mut self, env: &crate::hdr::EnvMap, intensity: f64) -> bool {
+        let ok = self.renderer.update_env(env, intensity);
+        self.scene_moved |= ok;
+        self.logic.needs_reset |= ok;
+        ok
+    }
+
     pub fn renderer(&self) -> &GpuRenderer {
         &self.renderer
     }
@@ -448,6 +491,8 @@ impl ViewerApp {
     }
 
     pub fn set_denoiser(&mut self, enabled: bool) {
+        // The denoised view caps rare bright paths, the plain one is unbiased: start over.
+        self.logic.needs_reset |= enabled != self.logic.denoiser_enabled;
         self.logic.denoiser_enabled = enabled;
         if !enabled {
             self.history_valid = false;
@@ -758,6 +803,17 @@ impl ViewerApp {
             self.in_temporal_motion = false;
         }
 
+        // Moving objects: shadows and reflections of them change too, which motion vectors
+        // can't follow, so history is kept short (they lag by a few frames). Clamping it to
+        // the current neighbourhood instead lets the 1-sample noise back in.
+        let scene_moved = std::mem::take(&mut self.scene_moved);
+        let temporal_cfg = if scene_moved {
+            TemporalConfig { alpha_min: 0.16, max_history_len: 8.0, ..self.temporal_cfg }
+        } else {
+            self.temporal.set_sphere_motion(&self.renderer.queue().clone(), &[]);
+            self.temporal_cfg
+        };
+
         let mut encoder =
             self.renderer
                 .device()
@@ -809,6 +865,14 @@ impl ViewerApp {
             self.win_rays = 0;
             self.win_secs = 0.0;
             self.last_total_rays = 0;
+        }
+        if hard_reset || just_reset {
+            // The camera (or nothing) moved: the normal sequence. The scene moved while the
+            // camera may be still: repeating the same random numbers every frame would leave
+            // the same noise in place no matter how many frames the history averages.
+            let seed = if scene_moved { (self.generation as u32).wrapping_mul(4096) } else { 0 };
+            self.renderer.set_frame_seed(seed);
+            self.renderer.set_indirect_clamp(denoiser_on.then_some(INDIRECT_CLAMP));
         }
         self.logic.needs_reset = false;
         self.logic.hard_reset = false;
@@ -927,7 +991,7 @@ impl ViewerApp {
                     &curr_cam,
                     &self.prev_camera,
                     self.renderer.total_samples(),
-                    &self.temporal_cfg,
+                    &temporal_cfg,
                     ts_temporal_writes,
                 );
                 self.history_valid = true;

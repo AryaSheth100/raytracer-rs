@@ -3,7 +3,12 @@ use crate::scenes::{build_scene, integrator_name, parse_integrator};
 use crate::FrameStats;
 use raytracer_rs::scene::AccelMode;
 use raytracer_rs::viewer::app::{ViewerApp, ViewerConfig};
+use raytracer_rs::bsdf::Material;
+use raytracer_rs::gpu::TraversalMode;
+use raytracer_rs::scene::Scene;
+use raytracer_rs::vec3::Color;
 use raytracer_rs::viewer::camera::ViewerAction;
+use raytracer_rs::viewer::interact::{Interaction, Target};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use wasm_bindgen::prelude::*;
@@ -15,6 +20,44 @@ const WEB_MAX_SPP_PER_FRAME: u32 = 4;
 /// Scattering albedo of the web demo's fog (slightly absorbing, light grey).
 const FOG_ALBEDO: f64 = 0.95;
 
+/// Movable spheres need the threaded traversal (the web default); other traversals are for
+/// diagnostics and show the scene as a still.
+fn prepare_scene(scene: Scene) -> Scene {
+    if raytracer_rs::gpu::traversal_mode() == TraversalMode::Threaded {
+        scene.into_dynamic()
+    } else {
+        scene
+    }
+}
+
+fn encode_srgb(v: f64) -> f64 {
+    if v <= 0.0031308 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn describe_material(m: Material) -> String {
+    let hex = |c: Color| {
+        let b = |v: f64| (encode_srgb(v.clamp(0.0, 1.0)) * 255.0).round() as u8;
+        format!("#{:02x}{:02x}{:02x}", b(c.x), b(c.y), b(c.z))
+    };
+    match m {
+        Material::Lambertian { albedo } => format!(r#""type":"matte","color":"{}","roughness":1,"power":0"#, hex(albedo)),
+        Material::Metal { albedo, roughness } => {
+            format!(r#""type":"metal","color":"{}","roughness":{roughness},"power":0"#, hex(albedo))
+        }
+        Material::Dielectric { roughness, .. } => {
+            format!(r##""type":"glass","color":"#ffffff","roughness":{roughness},"power":0"##)
+        }
+        Material::Emissive { color } => {
+            let peak = color.x.max(color.y).max(color.z).max(1e-9);
+            format!(r#""type":"lamp","color":"{}","roughness":1,"power":{peak}"#, hex(color / peak))
+        }
+    }
+}
+
 #[wasm_bindgen]
 pub struct WebGpuViewer {
     device: wgpu::Device,
@@ -23,6 +66,10 @@ pub struct WebGpuViewer {
     surface_config: wgpu::SurfaceConfiguration,
     adapter_name: String,
     app: ViewerApp,
+    /// CPU side of the scene: picking, physics and edits.
+    interaction: Interaction,
+    /// The last thing picked with `pick` (what `edit_selected` changes).
+    selected: Option<Target>,
     width: u32,
     height: u32,
     max_spp_per_frame: u32,
@@ -175,7 +222,7 @@ impl WebGpuViewer {
         let built = build_scene(
             scene_id,
             aspect,
-            AccelMode::Bvh2,
+            AccelMode::None,
             hdr_bytes.as_deref(),
             bunny_bytes.as_deref(),
             rtscene_bytes.as_deref(),
@@ -183,6 +230,7 @@ impl WebGpuViewer {
         )
         .map_err(|e| JsValue::from_str(&e))?;
 
+        let scene = prepare_scene(built.scene);
         let config = ViewerConfig {
             scene_name: built.label,
             exposure_ev: built.default_exposure_ev,
@@ -195,13 +243,15 @@ impl WebGpuViewer {
             queue.clone(),
             adapter_name.clone(),
             format,
-            &built.scene,
+            &scene,
             &built.camera,
             w,
             h,
             config,
         )
         .map_err(|e| JsValue::from_str(&e))?;
+
+        let interaction = Interaction::new(scene, app.renderer().max_spheres());
 
         Ok(Self {
             device,
@@ -210,6 +260,8 @@ impl WebGpuViewer {
             surface_config,
             adapter_name,
             app,
+            interaction,
+            selected: None,
             width: w,
             height: h,
             max_spp_per_frame: WEB_MAX_SPP_PER_FRAME,
@@ -342,7 +394,7 @@ impl WebGpuViewer {
         let built = build_scene(
             scene_id,
             aspect,
-            AccelMode::Bvh2,
+            AccelMode::None,
             hdr_bytes.as_deref(),
             bunny_bytes.as_deref(),
             rtscene_bytes.as_deref(),
@@ -356,6 +408,7 @@ impl WebGpuViewer {
             built.default_exposure_ev
         };
 
+        let scene = prepare_scene(built.scene);
         let config = ViewerConfig {
             scene_name: built.label,
             integrator: self.app.integrator(),
@@ -374,17 +427,140 @@ impl WebGpuViewer {
             self.queue.clone(),
             self.adapter_name.clone(),
             self.surface_config.format,
-            &built.scene,
+            &scene,
             &built.camera,
             self.width,
             self.height,
             config,
         )
         .map_err(|e| JsValue::from_str(&e))?;
+        self.interaction = Interaction::new(scene, self.app.renderer().max_spheres());
+        self.selected = None;
         self.app.set_target_spp(self.target_spp);
         if self.fog.0 > 0.0 {
             self.app.set_fog(self.fog.0, self.fog.1, FOG_ALBEDO);
         }
+        Ok(())
+    }
+
+    /// True when balls can be grabbed and materials edited.
+    pub fn is_interactive(&self) -> bool {
+        self.app.renderer().is_dynamic()
+    }
+
+    /// What is at image position `(x, y)` (0..1, y down), as JSON, or an empty string.
+    /// Remembered as the target of `edit_selected` when `select` is true.
+    pub fn pick(&mut self, x: f64, y: f64, select: bool) -> String {
+        if !self.is_interactive() {
+            return String::new();
+        }
+        let pick = self.interaction.pick(&self.app.camera(), x, y);
+        if select {
+            self.selected = pick.map(|p| p.target);
+        }
+        let Some(p) = pick else { return String::new() };
+        let (kind, movable) = match p.target {
+            Target::Sphere { movable, .. } => ("ball", movable),
+            Target::Mesh { .. } => ("mesh", false),
+        };
+        format!(r#"{{"kind":"{kind}","movable":{movable},{}}}"#, describe_material(p.material))
+    }
+
+    /// Change the selected object: `kind` is matte, metal, glass or lamp; colour is linear
+    /// RGB; `power` is the brightness of a lamp. False if that is not possible (mesh surfaces
+    /// can't become lamps).
+    #[allow(clippy::too_many_arguments)]
+    pub fn edit_selected(&mut self, kind: &str, r: f64, g: f64, b: f64, roughness: f64, power: f64) -> bool {
+        let Some(target) = self.selected else { return false };
+        let c = Color::new(r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0));
+        let roughness = roughness.clamp(0.0, 1.0);
+        let material = match kind {
+            "matte" => Material::Lambertian { albedo: c },
+            "metal" => Material::Metal { albedo: c, roughness },
+            "glass" => Material::Dielectric { ior: 1.5, roughness, dispersion: 0.0, absorption: [0.0; 3] },
+            "lamp" => Material::Emissive { color: c * power.clamp(0.0, 200.0) },
+            _ => return false,
+        };
+        self.interaction.set_material(&mut self.app, target, material)
+    }
+
+    pub fn grab(&mut self, x: f64, y: f64) -> bool {
+        self.is_interactive() && self.interaction.grab(&self.app.camera(), x, y)
+    }
+
+    pub fn drag(&mut self, x: f64, y: f64) {
+        self.interaction.drag(&self.app.camera(), x, y);
+    }
+
+    /// Move the held ball away from (+) or towards (-) the camera.
+    pub fn push_pull(&mut self, steps: f64) {
+        self.interaction.push_pull(steps);
+    }
+
+    pub fn release(&mut self) {
+        self.interaction.release();
+    }
+
+    pub fn throw_ball(&mut self, x: f64, y: f64) {
+        if self.is_interactive() {
+            let cam = self.app.camera();
+            self.interaction.throw_ball(&mut self.app, &cam, x, y);
+        }
+    }
+
+    /// True while physics is moving something.
+    pub fn is_moving(&self) -> bool {
+        self.interaction.is_moving()
+    }
+
+    /// Light the scene with a physical sun and sky at `hour` (6 = sunrise, 18 = sunset),
+    /// replacing its environment and distant suns. The first call rebuilds the viewer; later
+    /// ones only upload the new sky.
+    pub fn set_time_of_day(&mut self, hour: f64) -> Result<(), JsValue> {
+        let env = raytracer_rs::sky::sun_sky(hour.clamp(4.0, 20.0));
+        if self.interaction.set_env(&mut self.app, env.clone()) {
+            return Ok(());
+        }
+        self.interaction.remove_distant_suns();
+        let placeholder = Interaction::new(
+            Scene::with_prims(vec![], vec![], vec![], vec![], vec![], false, AccelMode::None),
+            0,
+        );
+        let scene = std::mem::replace(&mut self.interaction, placeholder)
+            .into_scene()
+            .with_env(Some(Arc::new(env)), 1.0);
+        let state = self.app.camera_state();
+        let config = ViewerConfig {
+            integrator: self.app.integrator(),
+            denoiser: self.app.denoiser_enabled(),
+            temporal: self.app.temporal_enabled(),
+            restir: self.app.restir_enabled(),
+            exposure_ev: self.app.exposure_ev(),
+            max_spp_per_frame: self.max_spp_per_frame,
+            fixed_spp: self.fixed_spp,
+            max_depth: self.max_depth,
+            ..Default::default()
+        };
+        let camera = self.app.camera();
+        self.app = ViewerApp::new(
+            self.device.clone(),
+            self.queue.clone(),
+            self.adapter_name.clone(),
+            self.surface_config.format,
+            &scene,
+            &camera,
+            self.width,
+            self.height,
+            config,
+        )
+        .map_err(|e| JsValue::from_str(&e))?;
+        self.app.set_camera_state(&state);
+        self.app.set_target_spp(self.target_spp);
+        if self.fog.0 > 0.0 {
+            self.app.set_fog(self.fog.0, self.fog.1, FOG_ALBEDO);
+        }
+        self.interaction = Interaction::new(scene, self.app.renderer().max_spheres());
+        self.selected = None;
         Ok(())
     }
 
@@ -416,6 +592,8 @@ impl WebGpuViewer {
             return None;
         }
         let dt_ms = dt_ms + std::mem::take(&mut self.skipped_dt_ms);
+        // Physics advances only with frames that are drawn, over the real elapsed time.
+        self.interaction.step(&mut self.app, dt_ms * 1e-3);
 
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) => f,

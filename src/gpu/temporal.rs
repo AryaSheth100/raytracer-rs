@@ -44,6 +44,9 @@ impl Default for TemporalConfig {
     }
 }
 
+/// Most spheres with individual motion vectors.
+const MAX_MOTION: usize = 1024;
+
 /// Camera parameters needed for 3D world-space <-> pixel reprojection.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TemporalCamera {
@@ -247,7 +250,9 @@ struct GpuTemporalUniforms {
     sigma_n_sq: f32,
     sigma_z: f32,
     sigma_a_sq: f32,
-    _pad: u32,
+    motion_count: u32,
+    camera_still: u32,
+    _pad: [u32; 3],
 }
 
 fn band_rows(width: u32, height: u32, max_pixels: u32) -> u32 {
@@ -267,6 +272,8 @@ pub struct GpuTemporal {
     history_bufs: [wgpu::Buffer; 2],
     temporal_accum_buf: wgpu::Buffer,
     bind_groups: [wgpu::BindGroup; 2],
+    motion_buf: wgpu::Buffer,
+    motion_count: u32,
     curr_idx: usize,
     max_pixels_per_dispatch: u32,
 }
@@ -348,6 +355,7 @@ impl GpuTemporal {
                 ro_entry(2),
                 rw_entry(3),
                 rw_entry(4),
+                ro_entry(5),
             ],
         });
 
@@ -368,6 +376,13 @@ impl GpuTemporal {
             })
         };
 
+        let motion_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("temporal-sphere-motion"),
+            size: MAX_MOTION as u64 * 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let bind_groups = [
             Self::make_bind_group(
                 device,
@@ -377,6 +392,7 @@ impl GpuTemporal {
                 &history_bufs[1],
                 &history_bufs[0],
                 &temporal_accum_buf,
+                &motion_buf,
             ),
             Self::make_bind_group(
                 device,
@@ -386,6 +402,7 @@ impl GpuTemporal {
                 &history_bufs[0],
                 &history_bufs[1],
                 &temporal_accum_buf,
+                &motion_buf,
             ),
         ];
 
@@ -400,11 +417,14 @@ impl GpuTemporal {
             history_bufs,
             temporal_accum_buf,
             bind_groups,
+            motion_buf,
+            motion_count: 0,
             curr_idx: 0,
             max_pixels_per_dispatch: MAX_PIXELS_PER_DISPATCH,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_bind_group(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
@@ -413,6 +433,7 @@ impl GpuTemporal {
         history_prev: &wgpu::Buffer,
         history_curr: &wgpu::Buffer,
         temporal_accum_buf: &wgpu::Buffer,
+        motion_buf: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("temporal-bg"),
@@ -438,6 +459,10 @@ impl GpuTemporal {
                     binding: 4,
                     resource: temporal_accum_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: motion_buf.as_entire_binding(),
+                },
             ],
         })
     }
@@ -462,6 +487,16 @@ impl GpuTemporal {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Displacement (previous minus current centre) of each sphere since the last frame, so
+    /// history follows moving objects. An empty slice means nothing moved.
+    pub fn set_sphere_motion(&mut self, queue: &wgpu::Queue, motion: &[[f32; 4]]) {
+        let motion = &motion[..motion.len().min(MAX_MOTION)];
+        self.motion_count = motion.len() as u32;
+        if !motion.is_empty() {
+            queue.write_buffer(&self.motion_buf, 0, bytemuck::cast_slice(motion));
+        }
+    }
+
     fn write_uniforms(
         &self,
         queue: &wgpu::Queue,
@@ -493,7 +528,9 @@ impl GpuTemporal {
             sigma_n_sq: cfg.sigma_normal * cfg.sigma_normal,
             sigma_z: cfg.sigma_depth,
             sigma_a_sq: cfg.sigma_albedo * cfg.sigma_albedo,
-            _pad: 0,
+            motion_count: self.motion_count,
+            camera_still: u32::from(c == p),
+            _pad: [0; 3],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
     }

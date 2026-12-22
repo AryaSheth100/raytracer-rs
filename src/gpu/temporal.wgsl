@@ -22,7 +22,13 @@ struct TemporalUniforms {
     sigma_n_sq: f32,
     sigma_z: f32,
     sigma_a_sq: f32,
-    _pad: u32,
+    // Number of entries in `sphere_motion` (0 = nothing in the scene moved).
+    motion_count: u32,
+    // 1 if the camera did not move since the last frame.
+    camera_still: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: TemporalUniforms;
@@ -33,6 +39,8 @@ struct TemporalUniforms {
 @group(0) @binding(3) var<storage, read_write> history_curr: array<vec4<f32>>;
 // Output in raw_accum layout for GpuDenoiser (with variance_is_ready = 1)
 @group(0) @binding(4) var<storage, read_write> temporal_accum: array<vec4<f32>>;
+// Per sphere: its previous minus its current centre (sphere i has mesh id i + 1).
+@group(0) @binding(5) var<storage, read> sphere_motion: array<vec4<f32>>;
 
 fn luma(c: vec3<f32>) -> f32 {
     return 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
@@ -128,14 +136,20 @@ fn reproject_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let curr_mesh_id = curr_nm.w;
     // Delta specular chains (mirror/glass) bend rays non-linearly so surface-based
     // pinhole reprojection does not track reflected/refracted parallax accurately.
-    let is_delta_chain = abs(curr_mesh_id - round(curr_mesh_id)) > 0.25;
+    // With a still camera (objects moving), the same pixel is the right history for them too.
+    let is_mirrored = abs(curr_mesh_id - round(curr_mesh_id)) > 0.25;
+    let is_delta_chain = params.camera_still == 0u && is_mirrored;
 
     let ray_dir = pixel_ray_dir_curr(x, y);
     let is_geom = curr_depth > 0.0;
     var proj_vec = ray_dir;
     var expected_prev_depth: f32 = 0.0;
     if (is_geom) {
-        let world_pos = params.curr_origin.xyz + ray_dir * curr_depth;
+        var world_pos = params.curr_origin.xyz + ray_dir * curr_depth;
+        if (curr_mesh_id > 0.75 && u32(curr_mesh_id + 0.5) <= params.motion_count) {
+            // Where this point of the moving sphere was in the previous frame.
+            world_pos = world_pos + sphere_motion[u32(curr_mesh_id + 0.5) - 1u].xyz;
+        }
         proj_vec = world_pos - params.prev_origin.xyz;
         expected_prev_depth = length(proj_vec);
     }
@@ -177,10 +191,14 @@ fn reproject_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let h1 = history_prev[q_base + 1u];
                 let h2 = history_prev[q_base + 2u];
 
-                let prev_is_geom = h1.w > 0.0;
-                if (is_geom != prev_is_geom) { continue; }
+                // Things seen in glass or mirrors only mix with the same: sky behind a mirror
+                // ball must not inherit the ball's reflection of the sky.
+                if (is_mirrored != (abs(h2.z - round(h2.z)) > 0.25)) { continue; }
 
-                if (is_geom) {
+                let prev_is_geom = h1.w > 0.0;
+                if (is_geom != prev_is_geom && !is_mirrored) { continue; }
+
+                if (is_geom && !is_mirrored) {
                     if (abs(curr_mesh_id - h2.z) > 0.5) { continue; }
                     if (dot(curr_normal, h1.xyz) < 0.8) { continue; }
                     if (abs(expected_prev_depth - h1.w) > depth_tol) { continue; }
