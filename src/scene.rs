@@ -4,6 +4,7 @@ use crate::denoise::{compute_spatial_variance_cpu, luminance, AovBuffers, Denois
 use crate::hdr::EnvMap;
 use crate::image::{BumpKind, BumpMap, Texture};
 use crate::json::{parse_json, JsonValue};
+use crate::parallel;
 use crate::obj::{load_obj, parse_obj_with_assets, transform_triangles, ObjTriangle};
 use crate::rng::Rng;
 use crate::vec3::{Color, Point, Vec3};
@@ -591,6 +592,8 @@ pub struct Scene {
     pub(crate) light_prob_by_sphere: Vec<f64>,
     pub(crate) light_prob_by_tri: Vec<f64>,
     accel: Accel,
+    /// `Bvh::topology` over `tri_geoms`, if the file came with one.
+    mesh_topology: Option<Vec<u8>>,
     pub bvh_build_secs: f64,
 }
 
@@ -623,18 +626,40 @@ impl Scene {
 
     pub fn with_prims(
         spheres: Vec<Sphere>,
+        tri_geoms: Vec<TriGeom>,
+        tri_attribs: Vec<TriAttrib>,
+        textures: Vec<Texture>,
+        texture_paths: Vec<String>,
+        sky: bool,
+        mode: AccelMode,
+    ) -> Scene {
+        Self::with_sorted_prims(spheres, tri_geoms, tri_attribs, textures, texture_paths, sky, mode, None)
+    }
+
+    /// `with_prims`, but if the triangles are in the leaf order of a BVH built earlier, its
+    /// `Bvh::topology` saves building it again.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_sorted_prims(
+        spheres: Vec<Sphere>,
         mut tri_geoms: Vec<TriGeom>,
         mut tri_attribs: Vec<TriAttrib>,
         textures: Vec<Texture>,
         texture_paths: Vec<String>,
         sky: bool,
         mode: AccelMode,
+        mut mesh_topology: Option<Vec<u8>>,
     ) -> Scene {
         #[cfg(not(target_arch = "wasm32"))]
         let t0 = std::time::Instant::now();
+        let restored = match (&mesh_topology, mode) {
+            (Some(t), AccelMode::Bvh2 | AccelMode::Bvh4) => Bvh::from_topology(&spheres, &tri_geoms, &tri_attribs, t),
+            _ => None,
+        };
+        let is_restored = restored.is_some();
+        let build = || restored.unwrap_or_else(|| Bvh::build_with_attribs(&spheres, &tri_geoms, &tri_attribs));
         let mut accel = match mode {
-            AccelMode::Bvh4 => Accel::Bvh4(Bvh4::build_with_attribs(&spheres, &tri_geoms, &tri_attribs)),
-            AccelMode::Bvh2 => Accel::Bvh2(Bvh::build_with_attribs(&spheres, &tri_geoms, &tri_attribs)),
+            AccelMode::Bvh4 => Accel::Bvh4(Bvh4::from_bvh2(build())),
+            AccelMode::Bvh2 => Accel::Bvh2(build()),
             AccelMode::None => Accel::None,
         };
         #[cfg(not(target_arch = "wasm32"))]
@@ -642,7 +667,8 @@ impl Scene {
         #[cfg(target_arch = "wasm32")]
         let bvh_build_secs = 0.0;
 
-        if tri_geoms.len() > 1 {
+        if tri_geoms.len() > 1 && !is_restored && !matches!(accel, Accel::None) {
+            mesh_topology = None; // describes another order
             let order_opt = match &accel {
                 Accel::Bvh4(b) => Some(b.order()),
                 Accel::Bvh2(b) => Some(b.order()),
@@ -651,19 +677,14 @@ impl Scene {
             if let Some(order) = order_opt {
                 let n_tris = tri_geoms.len();
                 let mut old_to_new = vec![0u32; n_tris];
-                let mut new_geoms = Vec::with_capacity(n_tris);
-                let mut new_attribs = Vec::with_capacity(n_tris);
-                for &r in order {
-                    if (r & PRIM_TRI_BIT) != 0 {
-                        let old = (r & PRIM_INDEX_MASK) as usize;
-                        old_to_new[old] = new_geoms.len() as u32;
-                        new_geoms.push(tri_geoms[old]);
-                        new_attribs.push(tri_attribs[old]);
-                    }
+                let sorted: Vec<u32> =
+                    order.iter().filter(|&r| r & PRIM_TRI_BIT != 0).map(|r| r & PRIM_INDEX_MASK).collect();
+                debug_assert_eq!(sorted.len(), n_tris);
+                for (new, &old) in sorted.iter().enumerate() {
+                    old_to_new[old as usize] = new as u32;
                 }
-                debug_assert_eq!(new_geoms.len(), n_tris);
-                tri_geoms = new_geoms;
-                tri_attribs = new_attribs;
+                tri_geoms = parallel::collect(n_tris, |i| tri_geoms[sorted[i] as usize]);
+                tri_attribs = parallel::collect(n_tris, |i| tri_attribs[sorted[i] as usize]);
                 match &mut accel {
                     Accel::Bvh4(b) => b.remap_tris(&old_to_new),
                     Accel::Bvh2(b) => b.remap_tris(&old_to_new),
@@ -681,6 +702,7 @@ impl Scene {
             textures,
             texture_paths,
             texture_bumps: Vec::new(),
+            mesh_topology,
             fog: None,
             spectral: false,
             dynamic: false,
@@ -700,7 +722,7 @@ impl Scene {
     /// are handled separately, so moving them never touches the (possibly huge) mesh BVH.
     pub fn into_dynamic(self) -> Scene {
         let mode = if self.tri_geoms.is_empty() { AccelMode::None } else { AccelMode::Bvh2 };
-        let base = Scene::with_prims(
+        let base = Scene::with_sorted_prims(
             Vec::new(),
             self.tri_geoms,
             self.tri_attribs,
@@ -708,6 +730,7 @@ impl Scene {
             self.texture_paths,
             self.sky,
             mode,
+            self.mesh_topology,
         );
         let mut scene = Scene {
             spheres: self.spheres,
@@ -761,10 +784,13 @@ impl Scene {
             lo = Point::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
             hi = Point::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
         };
-        for g in &self.tri_geoms {
-            grow(g.p0);
-            grow(g.p1);
-            grow(g.p2);
+        match &self.accel {
+            // A dynamic scene's BVH holds exactly the triangles.
+            Accel::Bvh2(b) if self.dynamic && b.node_count() > 0 => {
+                grow(b.nodes()[0].bounds().min);
+                grow(b.nodes()[0].bounds().max);
+            }
+            _ => self.tri_geoms.iter().for_each(|g| [g.p0, g.p1, g.p2].into_iter().for_each(&mut grow)),
         }
         for s in self.spheres.iter().filter(|s| s.radius < 100.0) {
             let r = Vec3::new(s.radius, s.radius, s.radius);
@@ -3448,6 +3474,14 @@ where
 
 type AssetLoader<'a> = dyn FnMut(&Path) -> Result<Option<Vec<u8>>, String> + 'a;
 
+fn append<T>(all: &mut Vec<T>, new: Vec<T>) {
+    if all.is_empty() {
+        *all = new;
+    } else {
+        all.extend(new);
+    }
+}
+
 fn load_scene_from_bytes_inner(
     text: &str,
     base_dir: &Path,
@@ -3635,55 +3669,35 @@ fn load_scene_from_bytes_inner(
             };
 
             let mat_names = mesh.material_names;
-            for ObjTriangle {
-                p0,
-                p1,
-                p2,
-                n0,
-                n1,
-                n2,
-                uv0,
-                uv1,
-                uv2,
-                material,
-                mat_id,
-                tex_id,
-                has_alpha,
-            } in mesh.triangles
-            {
-                let mat_name = mat_id.and_then(|id| mat_names.get(id)).map(String::as_str);
-                if let Some(name) = mat_name {
-                    if skip_mats.contains(name) {
-                        continue;
-                    }
-                }
-                tri_geoms.push(TriGeom { p0, p1, p2 });
-                let (m, tid, ha) = match mat_override {
-                    Some(ov) => (ov, NO_TEX, false),
-                    None => {
-                        if let Some(ov) = mat_name.and_then(|n| per_mat_overrides.get(n).copied()) {
-                            (ov, NO_TEX, false)
-                        } else {
-                            (
-                                material,
-                                tex_id.map_or(NO_TEX, |id| (id + tex_offset) as u32),
-                                has_alpha,
-                            )
-                        }
-                    }
-                };
-                tri_attribs.push(TriAttrib {
-                    n0,
-                    n1,
-                    n2,
-                    uv0,
-                    uv1,
-                    uv2,
-                    material: m,
-                    tex_id: tid,
-                    has_alpha: ha,
-                });
+            let mat_name = |t: &ObjTriangle| t.mat_id.and_then(|id| mat_names.get(id)).map(String::as_str);
+            let mut tris = mesh.triangles;
+            if !skip_mats.is_empty() {
+                tris.retain(|t| !mat_name(t).is_some_and(|n| skip_mats.contains(n)));
             }
+            // The first mesh (usually the only one) needs no copying together.
+            append(&mut tri_geoms, parallel::collect(tris.len(), |i| {
+                let ObjTriangle { p0, p1, p2, .. } = tris[i];
+                TriGeom { p0, p1, p2 }
+            }));
+            append(&mut tri_attribs, parallel::collect(tris.len(), |i| {
+                let t = &tris[i];
+                let replaced = mat_override.or_else(|| mat_name(t).and_then(|n| per_mat_overrides.get(n).copied()));
+                let (material, tex_id, has_alpha) = match replaced {
+                    Some(m) => (m, NO_TEX, false),
+                    None => (t.material, t.tex_id.map_or(NO_TEX, |id| (id + tex_offset) as u32), t.has_alpha),
+                };
+                TriAttrib {
+                    n0: t.n0,
+                    n1: t.n1,
+                    n2: t.n2,
+                    uv0: t.uv0,
+                    uv1: t.uv1,
+                    uv2: t.uv2,
+                    material,
+                    tex_id,
+                    has_alpha,
+                }
+            }));
         }
     }
 

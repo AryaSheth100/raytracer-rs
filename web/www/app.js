@@ -4,7 +4,7 @@ import init, {
   init_panic_hook,
   set_gpu_traversal,
 } from "./pkg/raytracer_web.js";
-import { downloadAll, getAsset, loadFileList } from "./assets.js";
+import { downloadAll, getAsset, loadFileList, unpackScene } from "./assets.js";
 import { createAutoScale } from "./autoscale.js";
 import { setupExplain } from "./explain.js";
 import { setupPlay } from "./play.js";
@@ -155,14 +155,13 @@ function showGpuLostOverlay(message) {
   els.loadingText.replaceWith(box);
 }
 
-const BUILTIN_NO_BUNDLE = new Set(["playground", "demo", "cornell", "cornell-mesh", "many-lights", "prism", "materials", "bunny"]);
+const BUILTIN_NO_BUNDLE = new Set(["playground", "demo", "cornell", "cornell-mesh", "many-lights", "prism", "materials"]);
 // A glTF model the user opened or dropped: { name, rtgl } (see packGltfFiles).
 let customModel = null;
 
 const FALLBACK_DEFAULT_ENV = {
   custom: "studio_small_09_1k.hdr",
   materials: "venice_sunset_1k.hdr",
-  bunny: "venice_sunset_1k.hdr",
   breakfast_room: "kloofendal_48d_partly_cloudy_puresky_1k.hdr",
   fireplace_room: "venice_sunset_1k.hdr",
   living_room: "kloofendal_48d_partly_cloudy_puresky_1k.hdr",
@@ -231,7 +230,6 @@ async function downloadEverything() {
 
 async function loadSceneAssets(sceneId, envChoice = "default") {
   let hdrBytes = undefined;
-  let bunnyBytes = undefined;
   let rtsceneBytes = undefined;
   let envOverride = "default";
 
@@ -242,9 +240,6 @@ async function loadSceneAssets(sceneId, envChoice = "default") {
     const meta = manifestMap.get(sceneId);
     const label = meta ? `Downloading ${meta.title}` : `Downloading ${sceneId}`;
     rtsceneBytes = await fetchAssetBytes(`./scenes/${sceneId}.rtscene`, label);
-  }
-  if (sceneId === "bunny") {
-    bunnyBytes = await fetchAssetBytes("./assets/bunny.rtmesh", "Downloading Stanford Bunny");
   }
 
   if (envChoice === "sky") {
@@ -258,7 +253,7 @@ async function loadSceneAssets(sceneId, envChoice = "default") {
       hdrBytes = await fetchAssetBytes(`./assets/${defaultHdr}`, "Downloading environment");
     }
   }
-  return { hdrBytes, bunnyBytes, rtsceneBytes, envOverride };
+  return { hdrBytes, rtsceneBytes, envOverride };
 }
 
 // --- glTF import -------------------------------------------------------------------------
@@ -604,8 +599,7 @@ async function main() {
           w,
           h,
           initialAssets.hdrBytes,
-          initialAssets.bunnyBytes,
-          initialAssets.rtsceneBytes,
+          await unpackScene(initialAssets.rtsceneBytes),
           initialAssets.envOverride
         );
         backendMode = "webgpu";
@@ -659,7 +653,6 @@ async function main() {
       w,
       h,
       initialAssets.hdrBytes,
-      initialAssets.bunnyBytes,
       initialAssets.rtsceneBytes,
       initialAssets.envOverride
     );
@@ -701,11 +694,9 @@ async function main() {
             };
             worker.addEventListener("message", onMsg);
             const hdrCopy = assets.hdrBytes ? assets.hdrBytes.slice().buffer : null;
-            const bunnyCopy = assets.bunnyBytes ? assets.bunnyBytes.slice().buffer : null;
             const rtsceneCopy = assets.rtsceneBytes ? assets.rtsceneBytes.slice().buffer : null;
             const transfers = [];
             if (hdrCopy) transfers.push(hdrCopy);
-            if (bunnyCopy) transfers.push(bunnyCopy);
             if (rtsceneCopy) transfers.push(rtsceneCopy);
             worker.postMessage(
               {
@@ -714,7 +705,6 @@ async function main() {
                 sceneId,
                 aspect,
                 hdrBytes: hdrCopy,
-                bunnyBytes: bunnyCopy,
                 rtsceneBytes: rtsceneCopy,
                 envOverride: assets.envOverride,
               },
@@ -962,7 +952,7 @@ async function main() {
   function syncAutoScale() {
     autoScale.setEnabled(backendMode === "webgpu" && els.resSelect.value === "auto");
   }
-  autoScale.setScene(activeSceneId, !manifestMap.has(activeSceneId) && activeSceneId !== "bunny");
+  autoScale.setScene(activeSceneId, !manifestMap.has(activeSceneId));
   syncAutoScale();
   window.addEventListener("resize", applyResize);
   applyResize();
@@ -1272,13 +1262,21 @@ async function main() {
     sceneSwitching = true;
     try {
       const assets = await loadSceneAssets(nextScene, nextEnv);
+      const onlyEnv = nextScene === activeSceneId && nextEnv !== activeEnvChoice;
+      if (onlyEnv && backendMode === "webgpu" && assets.hdrBytes && assets.envOverride !== "sky") {
+        if (gpuViewer.switch_env(assets.hdrBytes)) {
+          activeEnvChoice = nextEnv;
+          sceneSwitching = false;
+          setLoading(false);
+          return;
+        }
+      }
       setLoading(true, `Decoding & building ${nextScene} BVH…`, null);
       if (backendMode === "webgpu") {
         gpuViewer.switch_scene(
           nextScene,
           assets.hdrBytes,
-          assets.bunnyBytes,
-          assets.rtsceneBytes,
+          await unpackScene(assets.rtsceneBytes),
           assets.envOverride,
           keepExposure
         );
@@ -1286,7 +1284,6 @@ async function main() {
         cpuCoord.switch_scene(
           nextScene,
           assets.hdrBytes,
-          assets.bunnyBytes,
           assets.rtsceneBytes,
           assets.envOverride,
           keepExposure
@@ -1306,7 +1303,7 @@ async function main() {
       setLoading(false);
       play.sceneChanged();
       explain.sceneChanged();
-      autoScale.setScene(activeSceneId, !manifestMap.has(activeSceneId) && activeSceneId !== "bunny");
+      autoScale.setScene(activeSceneId, !manifestMap.has(activeSceneId));
       applyResize();
       if (backendMode === "cpu" && pendingWorkers === 0) {
         main._cpuHooks.dispatchCpuPass();

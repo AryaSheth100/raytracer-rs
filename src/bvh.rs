@@ -8,6 +8,7 @@
 //! all 4 child boxes to be tested simultaneously with SSE on `x86_64` (or a
 //! portable scalar fallback).
 
+use crate::parallel;
 use crate::image::Texture;
 use crate::scene::{Hit, Ray, Sphere, TriAttrib, TriGeom, WoopRay, NO_TEX};
 use crate::vec3::Vec3;
@@ -25,6 +26,17 @@ pub const NO_PRIM: u32 = u32::MAX;
 pub struct Aabb {
     pub min: Vec3,
     pub max: Vec3,
+}
+
+/// `f64::min`/`max` without NaN handling: a single instruction.
+#[inline(always)]
+fn lesser(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+#[inline(always)]
+fn greater(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
 }
 
 impl Aabb {
@@ -61,8 +73,8 @@ impl Aabb {
     #[inline]
     pub fn union(self, o: Aabb) -> Aabb {
         Aabb {
-            min: Vec3::new(self.min.x.min(o.min.x), self.min.y.min(o.min.y), self.min.z.min(o.min.z)),
-            max: Vec3::new(self.max.x.max(o.max.x), self.max.y.max(o.max.y), self.max.z.max(o.max.z)),
+            min: Vec3::new(lesser(self.min.x, o.min.x), lesser(self.min.y, o.min.y), lesser(self.min.z, o.min.z)),
+            max: Vec3::new(greater(self.max.x, o.max.x), greater(self.max.y, o.max.y), greater(self.max.z, o.max.z)),
         }
     }
 
@@ -145,116 +157,123 @@ pub struct Bvh {
 const BINS: usize = 12;
 const MAX_LEAF: usize = 4;
 const MAX_DEPTH: usize = 64;
-#[cfg(not(target_arch = "wasm32"))]
-const PAR_SUBTREE_MIN: usize = 16_384;
+/// Subtrees with at least this many primitives are built on their own thread.
+const PAR_SUBTREE_MIN: usize = 8_192;
+const PAR_MAX_DEPTH: usize = 8;
 #[cfg(not(target_arch = "wasm32"))]
 const PAR_BIN_MIN: usize = 65_536;
-#[cfg(not(target_arch = "wasm32"))]
-const PAR_MAX_DEPTH: usize = 5;
-#[cfg(not(target_arch = "wasm32"))]
-type PartialBins = ([[Aabb; BINS]; 3], [[usize; BINS]; 3]);
+/// Up to this many primitives, sorting them is cheaper than filling bins.
+const SMALL_NODE: usize = 8;
 
-#[inline]
-fn prim_slot(prim_ref: u32, n_spheres: usize) -> usize {
-    if (prim_ref & PRIM_TRI_BIT) == 0 {
-        prim_ref as usize
-    } else {
-        n_spheres + (prim_ref & PRIM_INDEX_MASK) as usize
+/// Everything the builder needs about a primitive. Partitioning moves these, so each node's
+/// primitives are contiguous in memory.
+#[derive(Clone, Copy)]
+struct BuildPrim {
+    bounds: Aabb,
+    center: Vec3,
+    prim_ref: u32,
+}
+
+/// Box of the primitives, and box of their centers.
+#[derive(Clone, Copy)]
+struct Extents {
+    bounds: Aabb,
+    centers: Aabb,
+}
+
+impl Extents {
+    const EMPTY: Extents = Extents { bounds: Aabb::EMPTY, centers: Aabb::EMPTY };
+
+    #[inline(always)]
+    fn add(&mut self, p: &BuildPrim) {
+        self.bounds = self.bounds.union(p.bounds);
+        self.centers = self.centers.grow(p.center);
     }
 }
 
-fn find_best_sah_split(
-    idx: &[u32],
-    boxes: &[Aabb],
-    centers: &[Vec3],
-    n_spheres: usize,
-    bounds: Aabb,
-    cbounds: Aabb,
-) -> (f64, usize, usize) {
+/// Maps centers to bins along each axis (`None`: no extent along that axis).
+struct Binning {
+    axes: [Option<(f64, f64)>; 3],
+}
+
+impl Binning {
+    fn new(centers: Aabb) -> Self {
+        Self {
+            axes: [0, 1, 2].map(|a| {
+                let lo = axis(centers.min, a);
+                let extent = axis(centers.max, a) - lo;
+                (extent > 1e-12).then_some((lo, extent))
+            }),
+        }
+    }
+
+    #[inline(always)]
+    fn bin((lo, extent): (f64, f64), center: f64) -> usize {
+        ((((center - lo) / extent) * BINS as f64) as usize).min(BINS - 1)
+    }
+}
+
+type Bins = [([Aabb; BINS], [usize; BINS]); 3];
+
+fn fill_bins(prims: &[BuildPrim], binning: &Binning) -> Bins {
+    let mut bins = [([Aabb::EMPTY; BINS], [0usize; BINS]); 3];
+    for p in prims {
+        for (a, (boxes, counts)) in bins.iter_mut().enumerate() {
+            if let Some(range) = binning.axes[a] {
+                let b = Binning::bin(range, axis(p.center, a));
+                boxes[b] = boxes[b].union(p.bounds);
+                counts[b] += 1;
+            }
+        }
+    }
+    bins
+}
+
+/// Best split as `(cost, axis, first bin of the right side)`.
+type Split = (f64, usize, usize);
+
+fn find_best_sah_split(prims: &[BuildPrim], binning: &Binning, bounds: Aabb) -> Split {
+    let inv_area = 1.0 / bounds.surface_area().max(1e-300);
     let mut best = (f64::INFINITY, 0usize, 0usize);
-
-    #[cfg(not(target_arch = "wasm32"))]
-    if idx.len() >= PAR_BIN_MIN {
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(16);
-        let chunk_len = idx.len().div_ceil(threads);
-        let partials: Vec<PartialBins> = std::thread::scope(|s| {
-            let mut handles = Vec::new();
-            for chunk in idx.chunks(chunk_len) {
-                handles.push(s.spawn(move || {
-                    let mut b_box = [[Aabb::EMPTY; BINS]; 3];
-                    let mut b_cnt = [[0usize; BINS]; 3];
-                    for &p in chunk {
-                        let slot = prim_slot(p, n_spheres);
-                        let pbox = boxes[slot];
-                        let pc = centers[slot];
-                        for a in 0..3 {
-                            let lo = axis(cbounds.min, a);
-                            let extent = axis(cbounds.max, a) - lo;
-                            if extent <= 1e-12 {
-                                continue;
-                            }
-                            let b = ((((axis(pc, a) - lo) / extent) * BINS as f64) as usize)
-                                .min(BINS - 1);
-                            b_box[a][b] = b_box[a][b].union(pbox);
-                            b_cnt[a][b] += 1;
-                        }
-                    }
-                    (b_box, b_cnt)
-                }));
+    if prims.len() <= SMALL_NODE {
+        for (a, range) in binning.axes.iter().enumerate() {
+            if let Some(range) = *range {
+                split_small(prims, a, range, inv_area, &mut best);
             }
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-
-        for a in 0..3 {
-            let lo = axis(cbounds.min, a);
-            let extent = axis(cbounds.max, a) - lo;
-            if extent <= 1e-12 {
-                continue;
-            }
-            let mut bin_box = [Aabb::EMPTY; BINS];
-            let mut bin_cnt = [0usize; BINS];
-            for (pb, pc) in &partials {
-                for b in 0..BINS {
-                    bin_box[b] = bin_box[b].union(pb[a][b]);
-                    bin_cnt[b] += pc[a][b];
-                }
-            }
-            eval_bins(a, &bin_box, &bin_cnt, bounds, &mut best);
         }
         return best;
     }
 
-    for a in 0..3 {
-        let lo = axis(cbounds.min, a);
-        let extent = axis(cbounds.max, a) - lo;
-        if extent <= 1e-12 {
-            continue;
+    #[cfg(not(target_arch = "wasm32"))]
+    let bins = if prims.len() >= PAR_BIN_MIN {
+        let chunks: Vec<&[BuildPrim]> = prims.chunks(PAR_BIN_MIN / 4).collect();
+        let mut parts = crate::parallel::map(&chunks, |c| fill_bins(c, binning)).into_iter();
+        let mut sum = parts.next().expect("at least one chunk");
+        for part in parts {
+            for ((boxes, counts), (b2, c2)) in sum.iter_mut().zip(&part) {
+                for k in 0..BINS {
+                    boxes[k] = boxes[k].union(b2[k]);
+                    counts[k] += c2[k];
+                }
+            }
         }
-        let mut bin_box = [Aabb::EMPTY; BINS];
-        let mut bin_cnt = [0usize; BINS];
-        for &p in idx {
-            let slot = prim_slot(p, n_spheres);
-            let b = ((((axis(centers[slot], a) - lo) / extent) * BINS as f64) as usize)
-                .min(BINS - 1);
-            bin_box[b] = bin_box[b].union(boxes[slot]);
-            bin_cnt[b] += 1;
+        sum
+    } else {
+        fill_bins(prims, binning)
+    };
+    #[cfg(target_arch = "wasm32")]
+    let bins = fill_bins(prims, binning);
+
+    for (a, (boxes, counts)) in bins.iter().enumerate() {
+        if binning.axes[a].is_some() {
+            eval_bins(a, boxes, counts, inv_area, &mut best);
         }
-        eval_bins(a, &bin_box, &bin_cnt, bounds, &mut best);
     }
     best
 }
 
 #[inline]
-fn eval_bins(
-    a: usize,
-    bin_box: &[Aabb; BINS],
-    bin_cnt: &[usize; BINS],
-    bounds: Aabb,
-    best: &mut (f64, usize, usize),
-) {
+fn eval_bins(a: usize, bin_box: &[Aabb; BINS], bin_cnt: &[usize; BINS], inv_area: f64, best: &mut Split) {
     let mut left_area = [0.0; BINS - 1];
     let mut left_cnt = [0usize; BINS - 1];
     let (mut acc, mut n) = (Aabb::EMPTY, 0);
@@ -265,7 +284,6 @@ fn eval_bins(
         left_cnt[k] = n;
     }
     let (mut acc, mut n) = (Aabb::EMPTY, 0);
-    let inv_area = 1.0 / bounds.surface_area().max(1e-300);
     for k in (1..BINS).rev() {
         acc = acc.union(bin_box[k]);
         n += bin_cnt[k];
@@ -280,129 +298,204 @@ fn eval_bins(
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn shift_subtree(nodes: &mut [Node], offset: usize) {
-    for n in nodes.iter_mut() {
-        if let Node::Inner { left, right, .. } = n {
-            *left += offset;
-            *right += offset;
+/// Same result as `eval_bins` for a handful of primitives: sort them by bin and only look at
+/// the places where the bin changes.
+fn split_small(prims: &[BuildPrim], a: usize, range: (f64, f64), inv_area: f64, best: &mut Split) {
+    let n = prims.len();
+    let mut sorted = [(0usize, 0usize); SMALL_NODE];
+    for (i, p) in prims.iter().enumerate() {
+        let entry = (Binning::bin(range, axis(p.center, a)), i);
+        let mut j = i;
+        while j > 0 && sorted[j - 1].0 > entry.0 {
+            sorted[j] = sorted[j - 1];
+            j -= 1;
+        }
+        sorted[j] = entry;
+    }
+    let mut left_area = [0.0; SMALL_NODE];
+    let mut acc = Aabb::EMPTY;
+    for i in 0..n - 1 {
+        acc = acc.union(prims[sorted[i].1].bounds);
+        if sorted[i].0 != sorted[i + 1].0 {
+            left_area[i] = acc.surface_area();
+        }
+    }
+    let mut acc = Aabb::EMPTY;
+    for i in (1..n).rev() {
+        acc = acc.union(prims[sorted[i].1].bounds);
+        if sorted[i - 1].0 == sorted[i].0 {
+            continue;
+        }
+        let cost = 0.5 + (left_area[i - 1] * i as f64 + acc.surface_area() * (n - i) as f64) * inv_area;
+        if cost < best.0 {
+            *best = (cost, a, sorted[i].0);
         }
     }
 }
 
-fn build_subtree(
-    boxes: &[Aabb],
-    centers: &[Vec3],
-    n_spheres: usize,
-    order_slice: &mut [u32],
-    global_start: usize,
-    depth: usize,
-    out: &mut Vec<Node>,
-) -> usize {
-    let count = order_slice.len();
-    let (bounds, cbounds) = order_slice.iter().fold((Aabb::EMPTY, Aabb::EMPTY), |(b, cb), &p| {
-        let slot = prim_slot(p, n_spheres);
-        (b.union(boxes[slot]), cb.grow(centers[slot]))
-    });
-
-    let me = out.len();
-    out.push(Node::Leaf {
-        bounds,
-        start: global_start,
-        count,
-    });
+/// Split `prims` in place. Returns `(axis, size of the left side, left and right extents)`,
+/// or `None` if they should stay one leaf.
+fn split_node(prims: &mut [BuildPrim], ext: &Extents, depth: usize) -> Option<(usize, usize, Extents, Extents)> {
+    let count = prims.len();
     if count <= 1 || depth >= MAX_DEPTH {
-        return me;
+        return None;
     }
-
-    let leaf_cost = count as f64;
-    let (cost, a, split) = find_best_sah_split(order_slice, boxes, centers, n_spheres, bounds, cbounds);
-    if !cost.is_finite() || (cost >= leaf_cost && count <= MAX_LEAF) {
-        return me;
+    let binning = Binning::new(ext.centers);
+    let (cost, a, split) = find_best_sah_split(prims, &binning, ext.bounds);
+    if !cost.is_finite() || (cost >= count as f64 && count <= MAX_LEAF) {
+        return None;
     }
-
-    let lo = axis(cbounds.min, a);
-    let extent = axis(cbounds.max, a) - lo;
-    let mut i = 0;
-    let mut j = count;
+    let range = binning.axes[a]?;
+    let (mut left, mut right) = (Extents::EMPTY, Extents::EMPTY);
+    let (mut i, mut j) = (0, count);
     while i < j {
-        let slot = prim_slot(order_slice[i], n_spheres);
-        let b = ((((axis(centers[slot], a) - lo) / extent) * BINS as f64) as usize).min(BINS - 1);
-        if b < split {
+        let p = prims[i];
+        if Binning::bin(range, axis(p.center, a)) < split {
+            left.add(&p);
             i += 1;
         } else {
+            right.add(&p);
             j -= 1;
-            order_slice.swap(i, j);
+            prims.swap(i, j);
         }
     }
-    let mid = i;
-    if mid == 0 || mid == count {
-        return me;
+    (i != 0 && i != count).then_some((a, i, left, right))
+}
+
+fn build_subtree(prims: &mut [BuildPrim], ext: Extents, start: usize, depth: usize, out: &mut Vec<Node>) -> usize {
+    let me = out.len();
+    out.push(Node::Leaf { bounds: ext.bounds, start, count: prims.len() });
+    if let Some((axis, mid, l_ext, r_ext)) = split_node(prims, &ext, depth) {
+        let (l, r) = prims.split_at_mut(mid);
+        let left = build_subtree(l, l_ext, start, depth + 1, out);
+        let right = build_subtree(r, r_ext, start + mid, depth + 1, out);
+        out[me] = Node::Inner { bounds: ext.bounds, left, right, axis };
+    }
+    me
+}
+
+/// The top of the tree, with finished subtrees (indices relative to themselves) below.
+enum TopTree {
+    Inner { bounds: Aabb, axis: usize, left: Box<TopTree>, right: Box<TopTree> },
+    Subtree(Vec<Node>),
+}
+
+impl TopTree {
+    fn build(prims: &mut [BuildPrim], ext: Extents, start: usize, depth: usize) -> TopTree {
+        if cfg!(not(target_arch = "wasm32")) && prims.len() >= PAR_SUBTREE_MIN && depth < PAR_MAX_DEPTH {
+            if let Some((axis, mid, l_ext, r_ext)) = split_node(prims, &ext, depth) {
+                let (l, r) = prims.split_at_mut(mid);
+                let (left, right) = std::thread::scope(|s| {
+                    let h = s.spawn(|| TopTree::build(l, l_ext, start, depth + 1));
+                    let right = TopTree::build(r, r_ext, start + mid, depth + 1);
+                    (h.join().expect("BVH worker panicked"), right)
+                });
+                return TopTree::Inner { bounds: ext.bounds, axis, left: Box::new(left), right: Box::new(right) };
+            }
+        }
+        let mut nodes = Vec::with_capacity(2 * prims.len());
+        build_subtree(prims, ext, start, depth, &mut nodes);
+        TopTree::Subtree(nodes)
     }
 
-    let (l_ord, r_ord) = order_slice.split_at_mut(mid);
-    #[cfg(not(target_arch = "wasm32"))]
-    let (left, right) = if count >= PAR_SUBTREE_MIN && depth < PAR_MAX_DEPTH {
-        let (mut l_nodes, mut r_nodes) = std::thread::scope(|s| {
-            let h = s.spawn(|| {
-                let mut ln = Vec::with_capacity(2 * l_ord.len());
-                build_subtree(boxes, centers, n_spheres, l_ord, global_start, depth + 1, &mut ln);
-                ln
-            });
-            let mut rn = Vec::with_capacity(2 * r_ord.len());
-            build_subtree(
-                boxes,
-                centers,
-                n_spheres,
-                r_ord,
-                global_start + mid,
-                depth + 1,
-                &mut rn,
-            );
-            (h.join().unwrap(), rn)
-        });
-        let l_base = out.len();
-        shift_subtree(&mut l_nodes, l_base);
-        out.extend(l_nodes);
-        let r_base = out.len();
-        shift_subtree(&mut r_nodes, r_base);
-        out.extend(r_nodes);
-        (l_base, r_base)
-    } else {
-        let l = build_subtree(boxes, centers, n_spheres, l_ord, global_start, depth + 1, out);
-        let r = build_subtree(
-            boxes,
-            centers,
-            n_spheres,
-            r_ord,
-            global_start + mid,
-            depth + 1,
-            out,
-        );
-        (l, r)
-    };
-    #[cfg(target_arch = "wasm32")]
-    let (left, right) = {
-        let l = build_subtree(boxes, centers, n_spheres, l_ord, global_start, depth + 1, out);
-        let r = build_subtree(
-            boxes,
-            centers,
-            n_spheres,
-            r_ord,
-            global_start + mid,
-            depth + 1,
-            out,
-        );
-        (l, r)
-    };
+    fn len(&self) -> usize {
+        match self {
+            TopTree::Inner { left, right, .. } => 1 + left.len() + right.len(),
+            TopTree::Subtree(nodes) => nodes.len(),
+        }
+    }
 
-    out[me] = Node::Inner {
-        bounds,
-        left,
-        right,
-        axis: a,
-    };
-    me
+    /// The nodes in depth-first order, as if built by `build_subtree` alone.
+    fn flatten(self) -> Vec<Node> {
+        if let TopTree::Subtree(nodes) = self {
+            return nodes;
+        }
+        // Single top nodes and whole subtrees, in order; top nodes get their final links here.
+        let mut top_nodes = Vec::new();
+        let mut order = Vec::new();
+        self.collect_parts(0, &mut top_nodes, &mut order);
+        let parts: Vec<&[Node]> = order
+            .iter()
+            .map(|p| match p {
+                Part::Top(i) => std::slice::from_ref(&top_nodes[*i]),
+                Part::Subtree(nodes) => nodes,
+            })
+            .collect();
+        // Subtree links are relative to the subtree, links of single nodes to the whole tree.
+        parallel::concat(&parts, |offset, n| match n {
+            Node::Inner { bounds, left, right, axis } if left <= TOP_LINK => {
+                Node::Inner { bounds, left: left + offset, right: right + offset, axis }
+            }
+            Node::Inner { bounds, left, right, axis } => {
+                Node::Inner { bounds, left: left - TOP_LINK - 1, right: right - TOP_LINK - 1, axis }
+            }
+            leaf => leaf,
+        })
+    }
+
+    fn collect_parts<'a>(&'a self, at: usize, top_nodes: &mut Vec<Node>, order: &mut Vec<Part<'a>>) {
+        match self {
+            TopTree::Inner { bounds, axis, left, right } => {
+                let (l, r) = (at + 1, at + 1 + left.len());
+                order.push(Part::Top(top_nodes.len()));
+                let (l_link, r_link) = (l + TOP_LINK + 1, r + TOP_LINK + 1);
+                top_nodes.push(Node::Inner { bounds: *bounds, left: l_link, right: r_link, axis: *axis });
+                left.collect_parts(l, top_nodes, order);
+                right.collect_parts(r, top_nodes, order);
+            }
+            TopTree::Subtree(nodes) => order.push(Part::Subtree(nodes)),
+        }
+    }
+}
+
+/// Marks links that already count from the root.
+const TOP_LINK: usize = usize::MAX / 2;
+
+enum Part<'a> {
+    Top(usize),
+    Subtree(&'a [Node]),
+}
+
+/// Marks inner nodes in `Bvh::topology`.
+const INNER: u8 = 0x80;
+
+fn tri_ref(i: usize, attribs: &[TriAttrib]) -> u32 {
+    let alpha = attribs.get(i).is_some_and(|a| a.has_alpha && a.tex_id != NO_TEX);
+    i as u32 | PRIM_TRI_BIT | if alpha { PRIM_ALPHA_BIT } else { 0 }
+}
+
+struct TopologyReader<'a> {
+    topology: &'a [u8],
+    tris: &'a [TriGeom],
+    /// Position of the first triangle in the primitive order.
+    first_tri: usize,
+    next_node: usize,
+    next_tri: usize,
+}
+
+impl TopologyReader<'_> {
+    fn read(&mut self, nodes: &mut Vec<Node>, depth: usize) -> Option<usize> {
+        let code = *self.topology.get(self.next_node)?;
+        self.next_node += 1;
+        let me = nodes.len();
+        if code & INNER == 0 {
+            let count = code as usize;
+            let tris = self.tris.get(self.next_tri..self.next_tri + count).filter(|t| !t.is_empty())?;
+            let bounds = tris.iter().fold(Aabb::EMPTY, |b, t| b.union(Aabb::of_triangle(t)));
+            nodes.push(Node::Leaf { bounds, start: self.first_tri + self.next_tri, count });
+            self.next_tri += count;
+            return Some(me);
+        }
+        if depth >= MAX_DEPTH {
+            return None;
+        }
+        nodes.push(Node::Leaf { bounds: Aabb::EMPTY, start: 0, count: 0 });
+        let left = self.read(nodes, depth + 1)?;
+        let right = self.read(nodes, depth + 1)?;
+        let bounds = nodes[left].bounds().union(*nodes[right].bounds());
+        nodes[me] = Node::Inner { bounds, left, right, axis: (code & !INNER).min(2) as usize };
+        Some(me)
+    }
 }
 
 impl Bvh {
@@ -423,82 +516,71 @@ impl Bvh {
             };
         }
 
-        let mut boxes = vec![Aabb::EMPTY; total];
-        let mut centers = vec![Vec3::default(); total];
-        #[cfg(not(target_arch = "wasm32"))]
-        let use_par_boxes = total >= 32_768;
-        #[cfg(target_arch = "wasm32")]
-        let use_par_boxes = false;
+        let sphere_prim = |(i, s): (usize, &Sphere)| BuildPrim {
+            bounds: Aabb::of_sphere(s),
+            center: s.center,
+            prim_ref: i as u32,
+        };
+        let tri_prim = |i: usize| {
+            let bounds = Aabb::of_triangle(&tris[i]);
+            BuildPrim { bounds, center: (bounds.min + bounds.max) * 0.5, prim_ref: tri_ref(i, attribs) }
+        };
+        let mut prims: Vec<BuildPrim> = parallel::collect(total, |i| {
+            if i < n_spheres { sphere_prim((i, &spheres[i])) } else { tri_prim(i - n_spheres) }
+        });
+        let mut ext = Extents::EMPTY;
+        prims.iter().for_each(|p| ext.add(p));
+        let has_alpha = prims.iter().any(|p| p.prim_ref & PRIM_TRI_BIT != 0 && p.prim_ref & PRIM_ALPHA_BIT != 0);
 
-        if use_par_boxes {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                let (s_boxes, t_boxes) = boxes.split_at_mut(n_spheres);
-                let (s_centers, t_centers) = centers.split_at_mut(n_spheres);
-                for ((b, c), s) in s_boxes.iter_mut().zip(s_centers.iter_mut()).zip(spheres) {
-                    *b = Aabb::of_sphere(s);
-                    *c = s.center;
-                }
-                let threads = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
-                    .min(16);
-                let chunk = n_tris.div_ceil(threads).max(1);
-                std::thread::scope(|sc| {
-                    for (ci, ((tb, tc), tt)) in t_boxes
-                        .chunks_mut(chunk)
-                        .zip(t_centers.chunks_mut(chunk))
-                        .zip(tris.chunks(chunk))
-                        .enumerate()
-                    {
-                        let _ = ci;
-                        sc.spawn(move || {
-                            for ((b, c), t) in tb.iter_mut().zip(tc.iter_mut()).zip(tt) {
-                                let bb = Aabb::of_triangle(t);
-                                *b = bb;
-                                *c = (bb.min + bb.max) * 0.5;
-                            }
-                        });
-                    }
-                });
-            }
-        } else {
-            for (i, s) in spheres.iter().enumerate() {
-                boxes[i] = Aabb::of_sphere(s);
-                centers[i] = s.center;
-            }
-            for (i, t) in tris.iter().enumerate() {
-                let bb = Aabb::of_triangle(t);
-                boxes[n_spheres + i] = bb;
-                centers[n_spheres + i] = (bb.min + bb.max) * 0.5;
-            }
-        }
-
-        let mut has_alpha = false;
-        let mut order = Vec::with_capacity(total);
-        for i in 0..n_spheres {
-            order.push(i as u32);
-        }
-        for i in 0..n_tris {
-            let alpha_flag = if attribs
-                .get(i)
-                .is_some_and(|a| a.has_alpha && a.tex_id != NO_TEX)
-            {
-                has_alpha = true;
-                PRIM_ALPHA_BIT
-            } else {
-                0
-            };
-            order.push((i as u32) | PRIM_TRI_BIT | alpha_flag);
-        }
-
-        let mut nodes = Vec::with_capacity(2 * total);
-        build_subtree(&boxes, &centers, n_spheres, &mut order, 0, 0, &mut nodes);
+        let top = TopTree::build(&mut prims, ext, 0, 0);
+        let nodes = top.flatten();
         Bvh {
             nodes,
-            order,
+            order: prims.iter().map(|p| p.prim_ref).collect(),
             has_alpha,
         }
+    }
+
+    /// The tree without its boxes, one byte per node in depth-first order: the number of
+    /// primitives of a leaf, or `INNER | split axis`. Together with the primitives in leaf
+    /// order this is enough to restore it with `from_topology`. `None` if a leaf is too big.
+    pub fn topology(&self) -> Option<Vec<u8>> {
+        self.nodes
+            .iter()
+            .map(|n| match *n {
+                Node::Leaf { count, .. } => u8::try_from(count).ok().filter(|c| *c < INNER),
+                Node::Inner { axis, .. } => Some(INNER | axis as u8),
+            })
+            .collect()
+    }
+
+    /// Restore a tree over `tris` (which must be in leaf order) from its `topology`: one pass
+    /// to compute the boxes, instead of a search for the best split at every node. Spheres
+    /// get a small tree of their own, joined at the root. `None` if the data doesn't fit.
+    pub fn from_topology(spheres: &[Sphere], tris: &[TriGeom], attribs: &[TriAttrib], topology: &[u8]) -> Option<Bvh> {
+        let sphere_bvh = Bvh::build(spheres, &[]);
+        let joined = !spheres.is_empty();
+        let mut nodes = Vec::with_capacity(topology.len() + sphere_bvh.nodes.len() + 1);
+        if joined {
+            nodes.push(Node::Leaf { bounds: Aabb::EMPTY, start: 0, count: 0 });
+            nodes.extend(sphere_bvh.nodes.iter().map(|n| match *n {
+                Node::Inner { bounds, left, right, axis } => Node::Inner { bounds, left: left + 1, right: right + 1, axis },
+                leaf => leaf,
+            }));
+        }
+        let mut reader = TopologyReader { topology, tris, first_tri: spheres.len(), next_node: 0, next_tri: 0 };
+        let mesh = reader.read(&mut nodes, 0)?;
+        if reader.next_node != topology.len() || reader.next_tri != tris.len() {
+            return None;
+        }
+        if joined {
+            let bounds = nodes[1].bounds().union(*nodes[mesh].bounds());
+            nodes[0] = Node::Inner { bounds, left: 1, right: mesh, axis: 0 };
+        }
+        let mut order = sphere_bvh.order;
+        order.extend((0..tris.len()).map(|i| tri_ref(i, attribs)));
+        let has_alpha = attribs.iter().any(|a| a.has_alpha && a.tex_id != NO_TEX);
+        Some(Bvh { nodes, order, has_alpha })
     }
 
     pub fn node_count(&self) -> usize {
@@ -1571,6 +1653,34 @@ mod tests {
         idx.sort_unstable();
         assert_eq!(idx, (0..5000u32).collect::<Vec<_>>());
         assert!(bvh4.depth() < 25, "BVH4 tree too deep: {}", bvh4.depth());
+    }
+
+    #[test]
+    fn topology_restores_the_same_tree() {
+        let (tris, _) = random_triangles(3000, 11);
+        let built = Bvh::build(&[], &tris);
+        let sorted: Vec<TriGeom> = built.order().iter().map(|r| tris[(r & PRIM_INDEX_MASK) as usize]).collect();
+        let topology = built.topology().unwrap();
+        let restored = Bvh::from_topology(&[], &sorted, &[], &topology).unwrap();
+        assert_eq!(format!("{:?}", built.nodes()), format!("{:?}", restored.nodes()));
+
+        // With spheres: same hits as a tree built from scratch.
+        let spheres = random_spheres(40, 5);
+        let joined = Bvh::from_topology(&spheres, &sorted, &[], &topology).unwrap();
+        let full = Bvh::build(&spheres, &sorted);
+        let attribs = vec![TriAttrib::flat(Material::Lambertian { albedo: Vec3::new(0.5, 0.5, 0.5) }); sorted.len()];
+        let mut rng = Rng::new(3);
+        for _ in 0..2000 {
+            let origin = Vec3::new(rng.range(-12.0, 12.0), rng.range(-12.0, 12.0), rng.range(-12.0, 12.0));
+            let ray = Ray { origin, dir: rng.unit_vector() };
+            let t = |b: &Bvh| b.hit(&spheres, &sorted, &attribs, &[], &ray, 1e-4, f64::INFINITY, NO_PRIM).map(|h| h.t);
+            assert_eq!(t(&joined), t(&full));
+        }
+
+        // Data that doesn't belong to the mesh is refused, not misread.
+        assert!(Bvh::from_topology(&[], &sorted[1..], &[], &topology).is_none());
+        assert!(Bvh::from_topology(&[], &sorted, &[], &topology[1..]).is_none());
+        assert!(Bvh::from_topology(&[], &sorted, &[], &[INNER; 500]).is_none());
     }
 
     #[test]

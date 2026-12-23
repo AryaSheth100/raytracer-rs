@@ -66,18 +66,6 @@ cp "${ROOT_DIR}/web/www/diag.js" "${DIST_DIR}/"
 mkdir -p "${DIST_DIR}/repro"
 cp "${ROOT_DIR}/web/www/repro/index.html" "${DIST_DIR}/repro/"
 
-BUNNY_OBJ="${ROOT_DIR}/assets/bunny/bunny.obj"
-if [ ! -f "${BUNNY_OBJ}" ]; then
-  echo "[fetch] downloading Stanford Bunny for web bundle"
-  mkdir -p "${ROOT_DIR}/assets/bunny"
-  TMP_ZIP="${ROOT_DIR}/assets/bunny.zip"
-  curl -fSL "https://casual-effects.com/g3d/data10/research/model/bunny/bunny.zip" -o "${TMP_ZIP}"
-  unzip -oq "${TMP_ZIP}" -d "${ROOT_DIR}/assets/bunny"
-  rm -f "${TMP_ZIP}"
-fi
-
-echo "[assets] converting bunny.obj -> bunny.rtmesh"
-python3 "${ROOT_DIR}/scripts/obj_to_rtmesh.py" "${BUNNY_OBJ}" "${ASSETS_OUT}/bunny.rtmesh"
 cp "${ROOT_DIR}/assets/venice_sunset_1k.hdr" "${ASSETS_OUT}/venice_sunset_1k.hdr"
 
 echo "[scenes] building .rtscene web bundles"

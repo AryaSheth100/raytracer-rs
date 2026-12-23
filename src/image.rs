@@ -193,24 +193,29 @@ impl Texture {
 
     /// Replace this texture's alpha channel with the scalar opacity from `mask`.
     pub fn apply_opacity_mask(&mut self, mask: &Texture) {
-        for y in 0..self.height {
-            let my = (y * mask.height) / self.height;
-            for x in 0..self.width {
-                let mx = (x * mask.width) / self.width;
-                let mi = (my * mask.width + mx) * 4;
-                let mr = mask.rgba_srgb[mi];
-                let mg = mask.rgba_srgb[mi + 1];
-                let mb = mask.rgba_srgb[mi + 2];
-                let alpha = if mr == mg && mg == mb {
-                    mr
+        let (w, h) = (self.width, self.height);
+        parallel_rows(&mut self.rgba_srgb, w * 4, |y, row| {
+            let my = (y * mask.height) / h;
+            let mask_row = &mask.rgba_srgb[my * mask.width * 4..][..mask.width * 4];
+            let opacity = |m: &[u8]| {
+                if m[0] == m[1] && m[1] == m[2] {
+                    m[0]
                 } else {
-                    (0.2126 * mr as f64 + 0.7152 * mg as f64 + 0.0722 * mb as f64)
+                    (0.2126 * m[0] as f64 + 0.7152 * m[1] as f64 + 0.0722 * m[2] as f64)
                         .round()
                         .clamp(0.0, 255.0) as u8
-                };
-                self.rgba_srgb[(y * self.width + x) * 4 + 3] = alpha;
+                }
+            };
+            if mask.width == w {
+                for (px, m) in row.as_chunks_mut::<4>().0.iter_mut().zip(mask_row.as_chunks::<4>().0) {
+                    px[3] = opacity(m);
+                }
+            } else {
+                for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    px[3] = opacity(&mask_row[(x * mask.width) / w * 4..]);
+                }
             }
-        }
+        });
     }
 
     /// Construct a white RGB texture with alpha taken from a scalar opacity mask.
@@ -231,7 +236,6 @@ impl Texture {
 
 const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const MAX_CODE_LEN: usize = 15;
-const TABLE_SIZE: usize = 1 << MAX_CODE_LEN;
 
 struct BitReader<'a> {
     data: &'a [u8],
@@ -252,6 +256,18 @@ impl<'a> BitReader<'a> {
 
     #[inline]
     fn fill(&mut self, needed: u32) {
+        if self.bit_cnt >= needed {
+            return;
+        }
+        if let Some(next) = self.data.get(self.byte_pos..self.byte_pos + 8) {
+            // Top up to at least 56 bits at once.
+            let word = u64::from_le_bytes(next.try_into().unwrap());
+            let bytes = (63 - self.bit_cnt) / 8;
+            self.bit_buf |= (word & (u64::MAX >> (64 - 8 * bytes))) << self.bit_cnt;
+            self.byte_pos += bytes as usize;
+            self.bit_cnt += 8 * bytes;
+            return;
+        }
         while self.bit_cnt < needed && self.byte_pos < self.data.len() {
             self.bit_buf |= (self.data[self.byte_pos] as u64) << self.bit_cnt;
             self.byte_pos += 1;
@@ -321,66 +337,86 @@ impl<'a> BitReader<'a> {
     }
 }
 
+/// Codes up to `FAST_BITS` long are looked up directly. The rare longer ones are decoded
+/// canonically (by length), so building the tables of a block stays cheap.
 struct HuffTable {
-    /// Entry format: `(symbol << 5) | bit_len` (0 means invalid).
-    table: Vec<u32>,
+    /// Entry format: `(symbol << 5) | bit_len` (0 = longer code or invalid).
+    fast: [u16; 1 << FAST_BITS],
+    /// Symbols ordered by code length, then value; and number of codes per length.
+    symbols: [u16; 288],
+    counts: [u16; MAX_CODE_LEN + 1],
 }
+
+const FAST_BITS: u32 = 10;
 
 impl HuffTable {
     fn from_lengths(lengths: &[u8]) -> Result<Self, String> {
-        let mut bl_count = [0u32; MAX_CODE_LEN + 1];
+        let mut counts = [0u16; MAX_CODE_LEN + 1];
         for &l in lengths {
-            let len = l as usize;
-            if len > MAX_CODE_LEN {
+            if l as usize > MAX_CODE_LEN {
                 return Err("Huffman code length exceeds 15".into());
             }
-            if len > 0 {
-                bl_count[len] += 1;
+            counts[l as usize] += 1;
+        }
+        counts[0] = 0;
+        let mut next_code = [0u32; MAX_CODE_LEN + 1];
+        let mut offsets = [0usize; MAX_CODE_LEN + 1];
+        for len in 1..=MAX_CODE_LEN {
+            next_code[len] = (next_code[len - 1] + counts[len - 1] as u32) << 1;
+            offsets[len] = offsets[len - 1] + counts[len - 1] as usize;
+            if next_code[len] + counts[len] as u32 > 1 << len {
+                return Err("over-subscribed Huffman code".into());
             }
         }
-        let mut next_code = [0u32; MAX_CODE_LEN + 1];
-        let mut code = 0u32;
-        for bits in 1..=MAX_CODE_LEN {
-            code = (code + bl_count[bits - 1]) << 1;
-            next_code[bits] = code;
-        }
 
-        let mut table = vec![0u32; TABLE_SIZE];
+        let mut fast = [0u16; 1 << FAST_BITS];
+        let mut symbols = [0u16; 288];
         for (sym, &l) in lengths.iter().enumerate() {
-            let len = l as usize;
+            let len = l as u32;
             if len == 0 {
                 continue;
             }
-            let c = next_code[len];
-            next_code[len] += 1;
-            // Reverse `len` bits for LSB-first DEFLATE stream lookup.
-            let mut rev = 0usize;
-            for b in 0..len {
-                if ((c >> (len - 1 - b)) & 1) != 0 {
-                    rev |= 1 << b;
+            symbols[offsets[l as usize]] = sym as u16;
+            offsets[l as usize] += 1;
+            let code = next_code[l as usize];
+            next_code[l as usize] += 1;
+            if len <= FAST_BITS {
+                // DEFLATE sends codes with the first bit lowest.
+                let rev = (code.reverse_bits() >> (32 - len)) as usize;
+                for slot in fast[rev..].iter_mut().step_by(1 << len) {
+                    *slot = ((sym as u16) << 5) | len as u16;
                 }
             }
-            let entry = ((sym as u32) << 5) | (len as u32);
-            let step = 1usize << len;
-            let mut idx = rev;
-            while idx < TABLE_SIZE {
-                table[idx] = entry;
-                idx += step;
-            }
         }
-        Ok(Self { table })
+        Ok(Self { fast, symbols, counts })
     }
 
     #[inline]
     fn decode(&self, br: &mut BitReader<'_>) -> Result<u32, String> {
-        let bits = br.peek_bits(MAX_CODE_LEN as u32) as usize;
-        let entry = self.table[bits];
-        let len = entry & 31;
-        if len == 0 {
-            return Err("invalid Huffman code in DEFLATE stream".into());
+        let bits = br.peek_bits(MAX_CODE_LEN as u32);
+        let entry = self.fast[(bits & ((1 << FAST_BITS) - 1)) as usize] as u32;
+        if entry != 0 {
+            br.consume(entry & 31)?;
+            return Ok(entry >> 5);
         }
-        br.consume(len)?;
-        Ok(entry >> 5)
+        self.decode_long(bits, br)
+    }
+
+    #[cold]
+    fn decode_long(&self, bits: u32, br: &mut BitReader<'_>) -> Result<u32, String> {
+        let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
+        for len in 1..=MAX_CODE_LEN {
+            code |= ((bits >> (len - 1)) & 1) as i32;
+            let count = self.counts[len] as i32;
+            if code - count < first {
+                br.consume(len as u32)?;
+                return Ok(self.symbols[(index + code - first) as usize] as u32);
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        Err("invalid Huffman code in DEFLATE stream".into())
     }
 }
 
@@ -487,7 +523,7 @@ pub fn inflate_zlib(zlib: &[u8]) -> Result<Vec<u8>, String> {
     ];
 
     let mut br = BitReader::new(&zlib[start..]);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(zlib.len() * 3);
     let mut owned_tables;
 
     loop {
@@ -529,9 +565,13 @@ pub fn inflate_zlib(zlib: &[u8]) -> Result<Vec<u8>, String> {
                     if dist == 0 || dist > out.len() {
                         return Err("invalid DEFLATE back-reference distance".into());
                     }
-                    for _ in 0..length {
-                        let b = out[out.len() - dist];
-                        out.push(b);
+                    let from = out.len() - dist;
+                    // An overlapping copy repeats the last `dist` bytes; each round doubles them.
+                    let mut left = length;
+                    while left > 0 {
+                        let n = left.min(out.len() - from);
+                        out.extend_from_within(from..from + n);
+                        left -= n;
                     }
                 }
             }
@@ -565,6 +605,46 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
+/// Call `f(y, row)` for every row, on all cores if the image is large.
+fn parallel_rows(data: &mut [u8], row_len: usize, f: impl Fn(usize, &mut [u8]) + Sync) {
+    if row_len == 0 {
+        return;
+    }
+    let run = |y0: usize, rows: &mut [u8]| rows.chunks_mut(row_len).enumerate().for_each(|(i, r)| f(y0 + i, r));
+    #[cfg(not(target_arch = "wasm32"))]
+    if data.len() >= 4 << 20 {
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let per = (data.len() / row_len).div_ceil(threads).max(1);
+        std::thread::scope(|s| {
+            for (i, rows) in data.chunks_mut(per * row_len).enumerate() {
+                let run = &run;
+                s.spawn(move || run(i * per, rows));
+            }
+        });
+        return;
+    }
+    run(0, data);
+}
+
+/// Undo a filter that depends on the pixel to the left, with the pixel size known at compile
+/// time so that it stays in registers. `up` is the row above.
+fn unfilter_row<const BPP: usize>(filter: u8, cur: &mut [u8], src: &[u8], up: &[u8]) {
+    let (mut a, mut c) = ([0u8; BPP], [0u8; BPP]);
+    let rows = cur.as_chunks_mut::<BPP>().0.iter_mut().zip(src.as_chunks::<BPP>().0).zip(up.as_chunks::<BPP>().0);
+    for ((cur, src), b) in rows {
+        for i in 0..BPP {
+            let predicted = match filter {
+                1 => a[i],
+                3 => ((a[i] as u16 + b[i] as u16) >> 1) as u8,
+                _ => paeth_predictor(a[i], b[i], c[i]),
+            };
+            a[i] = src[i].wrapping_add(predicted);
+            c[i] = b[i];
+        }
+        cur.copy_from_slice(&a);
+    }
+}
+
 fn unfilter_scanlines(
     raw: &[u8],
     width: usize,
@@ -586,50 +666,29 @@ fn unfilter_scanlines(
     }
 
     let mut out = vec![0u8; height * row_bytes];
+    let above_first = vec![0u8; row_bytes];
     for y in 0..height {
         let src_row = &raw[y * (1 + row_bytes)..(y + 1) * (1 + row_bytes)];
-        let filter = src_row[0];
-        let src = &src_row[1..];
-        let (prev_rows, cur_rows) = out.split_at_mut(y * row_bytes);
-        let cur = &mut cur_rows[..row_bytes];
-        let prev: Option<&[u8]> = if y > 0 {
-            Some(&prev_rows[(y - 1) * row_bytes..y * row_bytes])
-        } else {
-            None
-        };
-
+        let (filter, src) = (src_row[0], &src_row[1..]);
+        let (done, rest) = out.split_at_mut(y * row_bytes);
+        let cur = &mut rest[..row_bytes];
+        let up = if y > 0 { &done[(y - 1) * row_bytes..] } else { &above_first[..] };
         match filter {
             0 => cur.copy_from_slice(src),
-            1 => {
-                for i in 0..row_bytes {
-                    let a = if i >= bpp { cur[i - bpp] } else { 0 };
-                    cur[i] = src[i].wrapping_add(a);
-                }
-            }
             2 => {
-                if let Some(p) = prev {
-                    for i in 0..row_bytes {
-                        cur[i] = src[i].wrapping_add(p[i]);
-                    }
-                } else {
-                    cur.copy_from_slice(src);
+                for ((c, s), u) in cur.iter_mut().zip(src).zip(up) {
+                    *c = s.wrapping_add(*u);
                 }
             }
-            3 => {
-                for i in 0..row_bytes {
-                    let a = if i >= bpp { cur[i - bpp] as u16 } else { 0 };
-                    let b = prev.map_or(0, |p| p[i] as u16);
-                    cur[i] = src[i].wrapping_add(((a + b) >> 1) as u8);
-                }
-            }
-            4 => {
-                for i in 0..row_bytes {
-                    let a = if i >= bpp { cur[i - bpp] } else { 0 };
-                    let b = prev.map_or(0, |p| p[i]);
-                    let c = if i >= bpp { prev.map_or(0, |p| p[i - bpp]) } else { 0 };
-                    cur[i] = src[i].wrapping_add(paeth_predictor(a, b, c));
-                }
-            }
+            1 | 3 | 4 => match bpp {
+                1 => unfilter_row::<1>(filter, cur, src, up),
+                2 => unfilter_row::<2>(filter, cur, src, up),
+                3 => unfilter_row::<3>(filter, cur, src, up),
+                4 => unfilter_row::<4>(filter, cur, src, up),
+                6 => unfilter_row::<6>(filter, cur, src, up),
+                8 => unfilter_row::<8>(filter, cur, src, up),
+                other => return Err(format!("unsupported PNG pixel size {other}")),
+            },
             other => return Err(format!("unsupported PNG scanline filter {other}")),
         }
     }
@@ -689,6 +748,28 @@ fn write_pass_rgba(
     rgba_out: &mut [u8],
 ) -> Result<(), String> {
     let row_bytes = (pw * n_channels * bit_depth as usize).div_ceil(8);
+    // The usual case, a whole 8-bit image, without per-pixel branches.
+    if bit_depth == 8 && x_step == 1 && y_step == 1 && matches!(color_type, 2 | 3 | 6) {
+        let mut colors = [[0u8, 0, 0, 255]; 256];
+        for (i, (c, rgb)) in colors.iter_mut().zip(palette).enumerate() {
+            *c = [rgb[0], rgb[1], rgb[2], trns.get(i).copied().unwrap_or(255)];
+        }
+        if color_type == 3 && palette.len() < 256 {
+            if let Some(bad) = pass_bytes.iter().find(|&&i| i as usize >= palette.len()) {
+                return Err(format!("PNG palette index {bad} out of bounds ({})", palette.len()));
+            }
+        }
+        parallel_rows(rgba_out, full_w * 4, |y, out| {
+            let row = &pass_bytes[y * row_bytes..(y + 1) * row_bytes];
+            let out = out.as_chunks_mut::<4>().0;
+            match color_type {
+                2 => out.iter_mut().zip(row.as_chunks::<3>().0).for_each(|(o, p)| *o = [p[0], p[1], p[2], 255]),
+                3 => out.iter_mut().zip(row).for_each(|(o, &i)| *o = colors[i as usize]),
+                _ => out.as_flattened_mut().copy_from_slice(row),
+            }
+        });
+        return Ok(());
+    }
     for py in 0..ph {
         let row = &pass_bytes[py * row_bytes..(py + 1) * row_bytes];
         let y = y0 + py * y_step;

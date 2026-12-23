@@ -91,7 +91,7 @@ async function assetsFor(scene) {
   const needHdr = scene === "materials" || scene === "bunny";
   return {
     hdr: needHdr ? await fetchBytes("./assets/venice_sunset_1k.hdr") : undefined,
-    bunny: scene === "bunny" ? await fetchBytes("./assets/bunny.rtmesh") : undefined,
+    bundle: scene === "bunny" ? await fetchBytes("./scenes/bunny.rtscene") : undefined,
   };
 }
 
@@ -103,11 +103,11 @@ async function runStep(step) {
   els.canvas.replaceWith(canvas);
   els.canvas = canvas;
 
-  const { hdr, bunny } = await assetsFor(step.scene);
+  const { hdr, bundle } = await assetsFor(step.scene);
   // Kernel variant is baked in when the viewer compiles its shader.
   set_gpu_kernel_variant(step.rayCount ?? 1, step.traceInKernel ?? true, step.debugStage ?? 0);
   set_gpu_traversal({ stack: 0, flat: 1, threaded: 2 }[step.traversal ?? "threaded"]);
-  const viewer = await WebGpuViewer.create(canvas, step.scene, step.w, step.h, hdr, bunny);
+  const viewer = await WebGpuViewer.create(canvas, step.scene, step.w, step.h, hdr, bundle);
   try {
     viewer.set_max_spp_per_frame(1);
     viewer.set_trace_enabled(step.trace !== false);

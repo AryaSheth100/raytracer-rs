@@ -58,7 +58,6 @@ impl CpuCoordinator {
         width: u32,
         height: u32,
         hdr_bytes: Option<Vec<u8>>,
-        bunny_bytes: Option<Vec<u8>>,
         rtscene_bytes: Option<Vec<u8>>,
         env_override: Option<String>,
     ) -> Result<CpuCoordinator, JsValue> {
@@ -70,7 +69,6 @@ impl CpuCoordinator {
             aspect,
             AccelMode::Bvh4,
             hdr_bytes.as_deref(),
-            bunny_bytes.as_deref(),
             rtscene_bytes.as_deref(),
             env_override.as_deref(),
         )
@@ -114,7 +112,6 @@ impl CpuCoordinator {
         &mut self,
         scene_id: &str,
         hdr_bytes: Option<Vec<u8>>,
-        bunny_bytes: Option<Vec<u8>>,
         rtscene_bytes: Option<Vec<u8>>,
         env_override: Option<String>,
         keep_exposure: Option<bool>,
@@ -125,7 +122,6 @@ impl CpuCoordinator {
             aspect,
             AccelMode::Bvh4,
             hdr_bytes.as_deref(),
-            bunny_bytes.as_deref(),
             rtscene_bytes.as_deref(),
             env_override.as_deref(),
         )
@@ -616,7 +612,6 @@ impl CpuWorker {
         scene_id: &str,
         aspect: f64,
         hdr_bytes: Option<Vec<u8>>,
-        bunny_bytes: Option<Vec<u8>>,
         rtscene_bytes: Option<Vec<u8>>,
         env_override: Option<String>,
     ) -> Result<(), JsValue> {
@@ -625,7 +620,6 @@ impl CpuWorker {
             aspect,
             AccelMode::Bvh4,
             hdr_bytes.as_deref(),
-            bunny_bytes.as_deref(),
             rtscene_bytes.as_deref(),
             env_override.as_deref(),
         )

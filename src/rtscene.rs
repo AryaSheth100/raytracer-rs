@@ -10,8 +10,11 @@
 //!   - `num_verts: u32`, `num_tris: u32`
 //!   - SoA `f32` vertex arrays: `px, py, pz, nx, ny, nz, u, v` (length `num_verts` each)
 //!   - SoA triangle arrays: `i0, i1, i2: [u32; num_tris]` and `mat_id: [u16; num_tris]`
+//!   - optionally `"BVH1"`, `num_nodes: u32` and the BVH over the triangles without its boxes
+//!     ([`crate::bvh::Bvh::topology`]); the triangles are then in its leaf order. Added by [`bake_bvh`].
 
 use crate::bsdf::Material;
+use crate::bvh::Bvh;
 use crate::hdr::EnvMap;
 use crate::image::{decode_png, inflate_zlib};
 use crate::json::{parse_json, JsonValue};
@@ -134,19 +137,15 @@ fn parse_bundle_material(v: &JsonValue, num_textures: usize) -> Result<BundleMat
 ///
 /// If `env_bytes` is `Some`, it is parsed as a Radiance `.hdr` environment map and
 /// attached to the scene with `env_intensity` from the bundle.
-pub fn load_rtscene_from_bytes(
-    bytes: &[u8],
-    aspect: f64,
-    accel: AccelMode,
-    env_bytes: Option<&[u8]>,
-) -> Result<LoadedRtScene, String> {
+/// Check the header and decompress if needed.
+fn read_payload(bytes: &[u8]) -> Result<Cow<'_, [u8]>, String> {
     if bytes.len() < HEADER_LEN || &bytes[0..4] != RTS1_MAGIC {
         return Err("invalid RTS1 header".into());
     }
     let flags = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
     let uncompressed_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
 
-    let payload: Cow<'_, [u8]> = match flags {
+    Ok(match flags {
         0 => {
             let inflated = inflate_zlib(&bytes[HEADER_LEN..])?;
             if inflated.len() != uncompressed_len {
@@ -168,8 +167,96 @@ pub fn load_rtscene_from_bytes(
             Cow::Borrowed(raw)
         }
         other => return Err(format!("unsupported RTS1 flags {other}")),
-    };
+    })
+}
 
+fn is_degenerate(p0: Point, p1: Point, p2: Point) -> bool {
+    let cross = (p1 - p0).cross(p2 - p0);
+    cross.dot(cross) <= 1e-30
+}
+
+const BVH_TAG: &[u8; 4] = b"BVH1";
+
+/// Build the BVH now, so that loading doesn't have to: sorts the triangles into its leaf
+/// order and appends its topology. Returns an uncompressed bundle.
+pub fn bake_bvh(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let payload = read_payload(bytes)?;
+    let mut cur = Cursor::new(&payload);
+    let json_len = cur.read_u32()? as usize;
+    cur.read_bytes(json_len)?;
+    for _ in 0..cur.read_u32()? {
+        let png_len = cur.read_u32()? as usize;
+        cur.read_bytes(png_len)?;
+    }
+    let mesh_start = cur.pos;
+    let (num_verts, num_tris) = (cur.read_u32()? as usize, cur.read_u32()? as usize);
+    let columns = (0..8).map(|_| cur.read_f32_vec(num_verts)).collect::<Result<Vec<_>, _>>()?;
+    let corners = (0..3).map(|_| cur.read_u32_vec(num_tris)).collect::<Result<Vec<_>, _>>()?;
+    let mat_ids = cur.read_u16_vec(num_tris)?;
+    let position = |i: u32| -> Result<Point, String> {
+        let i = i as usize;
+        if i >= num_verts {
+            return Err(format!("RTS1 vertex index {i} out of range"));
+        }
+        Ok(Point::new(columns[0][i] as f64, columns[1][i] as f64, columns[2][i] as f64))
+    };
+    let mut geoms = Vec::with_capacity(num_tris);
+    let mut kept = Vec::with_capacity(num_tris);
+    for t in 0..num_tris {
+        let (p0, p1, p2) = (position(corners[0][t])?, position(corners[1][t])?, position(corners[2][t])?);
+        if !is_degenerate(p0, p1, p2) {
+            geoms.push(TriGeom { p0, p1, p2 });
+            kept.push(t);
+        }
+    }
+    let bvh = Bvh::build(&[], &geoms);
+    let topology = bvh.topology().ok_or("BVH has an oversized leaf")?;
+    let order: Vec<usize> = bvh.order().iter().map(|r| kept[(r & crate::bvh::PRIM_INDEX_MASK) as usize]).collect();
+
+    // Number the vertices in the order they are now used, which also compresses better.
+    let mut new_index = vec![u32::MAX; num_verts];
+    let mut old_index = Vec::with_capacity(num_verts);
+    let mut new_corners = [const { Vec::new() }; 3];
+    for &t in &order {
+        for (k, out) in new_corners.iter_mut().enumerate() {
+            let old = corners[k][t] as usize;
+            if new_index[old] == u32::MAX {
+                new_index[old] = old_index.len() as u32;
+                old_index.push(old);
+            }
+            out.push(new_index[old]);
+        }
+    }
+
+    let mut out = Vec::with_capacity(HEADER_LEN + payload.len() + topology.len());
+    out.extend_from_slice(&[0; HEADER_LEN]);
+    out.extend_from_slice(&payload[..mesh_start]);
+    out.extend_from_slice(&(old_index.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(order.len() as u32).to_le_bytes());
+    for column in &columns {
+        out.extend(old_index.iter().flat_map(|&i| column[i].to_le_bytes()));
+    }
+    for corner in &new_corners {
+        out.extend(corner.iter().flat_map(|i| i.to_le_bytes()));
+    }
+    out.extend(order.iter().flat_map(|&t| mat_ids[t].to_le_bytes()));
+    out.extend_from_slice(BVH_TAG);
+    out.extend_from_slice(&(topology.len() as u32).to_le_bytes());
+    out.extend_from_slice(&topology);
+    let len = (out.len() - HEADER_LEN) as u32;
+    out[..4].copy_from_slice(RTS1_MAGIC);
+    out[4..8].copy_from_slice(&1u32.to_le_bytes());
+    out[8..12].copy_from_slice(&len.to_le_bytes());
+    Ok(out)
+}
+
+pub fn load_rtscene_from_bytes(
+    bytes: &[u8],
+    aspect: f64,
+    accel: AccelMode,
+    env_bytes: Option<&[u8]>,
+) -> Result<LoadedRtScene, String> {
+    let payload = read_payload(bytes)?;
     let mut cur = Cursor::new(&payload);
     let json_len = cur.read_u32()? as usize;
     let json_bytes = cur.read_bytes(json_len)?;
@@ -304,8 +391,7 @@ pub fn load_rtscene_from_bytes(
         let p0 = positions[i0];
         let p1 = positions[i1];
         let p2 = positions[i2];
-        let cross = (p1 - p0).cross(p2 - p0);
-        if cross.dot(cross) <= 1e-30 {
+        if is_degenerate(p0, p1, p2) {
             continue;
         }
         tri_geoms.push(TriGeom { p0, p1, p2 });
@@ -322,7 +408,12 @@ pub fn load_rtscene_from_bytes(
         });
     }
 
-    let mut scene = Scene::with_prims(
+    let mut topology = None;
+    if tri_geoms.len() == num_tris && cur.read_bytes(4).is_ok_and(|tag| tag == BVH_TAG) {
+        let num_nodes = cur.read_u32()? as usize;
+        topology = Some(cur.read_bytes(num_nodes)?.to_vec());
+    }
+    let mut scene = Scene::with_sorted_prims(
         spheres,
         tri_geoms,
         tri_attribs,
@@ -330,6 +421,7 @@ pub fn load_rtscene_from_bytes(
         texture_paths,
         sky,
         accel,
+        topology,
     );
     if let Some(hdr) = env_bytes {
         let env = Arc::new(EnvMap::parse_hdr(hdr)?);
@@ -582,6 +674,17 @@ illum 3\n";
             }
             other => panic!("unexpected material mismatch: {other:?}"),
         }
+
+        // Baking the BVH keeps the content (the triangle order may differ).
+        let baked = load_rtscene_from_bytes(&bake_bvh(&bundle).unwrap(), 16.0 / 9.0, AccelMode::Bvh2, None).unwrap();
+        let content = |s: &Scene| {
+            let mut tris: Vec<String> =
+                s.tri_geoms.iter().zip(&s.tri_attribs).map(|(g, a)| format!("{g:?} {a:?}")).collect();
+            tris.sort();
+            tris
+        };
+        assert_eq!(content(&baked.scene), content(&rt.scene));
+        assert_eq!(baked.scene.textures[0].rgba_srgb, rt.scene.textures[0].rgba_srgb);
 
         // Corrupt bytes rejected cleanly
         assert!(load_rtscene_from_bytes(&bundle[..bundle.len() - 2], 1.77, AccelMode::Bvh2, None).is_err());

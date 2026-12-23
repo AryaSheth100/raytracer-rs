@@ -102,7 +102,6 @@ impl WebGpuViewer {
         width: u32,
         height: u32,
         hdr_bytes: Option<Vec<u8>>,
-        bunny_bytes: Option<Vec<u8>>,
         rtscene_bytes: Option<Vec<u8>>,
         env_override: Option<String>,
     ) -> Result<WebGpuViewer, JsValue> {
@@ -230,7 +229,6 @@ impl WebGpuViewer {
             aspect,
             AccelMode::None,
             hdr_bytes.as_deref(),
-            bunny_bytes.as_deref(),
             rtscene_bytes.as_deref(),
             env_override.as_deref(),
         )
@@ -401,7 +399,6 @@ impl WebGpuViewer {
         &mut self,
         scene_id: &str,
         hdr_bytes: Option<Vec<u8>>,
-        bunny_bytes: Option<Vec<u8>>,
         rtscene_bytes: Option<Vec<u8>>,
         env_override: Option<String>,
         keep_exposure: Option<bool>,
@@ -412,7 +409,6 @@ impl WebGpuViewer {
             aspect,
             AccelMode::None,
             hdr_bytes.as_deref(),
-            bunny_bytes.as_deref(),
             rtscene_bytes.as_deref(),
             env_override.as_deref(),
         )
@@ -459,6 +455,14 @@ impl WebGpuViewer {
             self.app.set_fog(self.fog.0, self.fog.1, FOG_ALBEDO);
         }
         Ok(())
+    }
+
+    /// Light the scene with another HDR environment, keeping everything else as it is. False
+    /// if that takes a `switch_scene` (the scene has no environment map, or of another size).
+    pub fn switch_env(&mut self, hdr_bytes: &[u8]) -> Result<bool, JsValue> {
+        let env = raytracer_rs::hdr::EnvMap::parse_hdr(hdr_bytes).map_err(|e| JsValue::from_str(&e))?;
+        let intensity = self.interaction.scene().env_intensity;
+        Ok(self.interaction.set_env(&mut self.app, env, intensity))
     }
 
     /// True when balls can be grabbed and materials edited.
@@ -569,7 +573,7 @@ impl WebGpuViewer {
     /// ones only upload the new sky.
     pub fn set_time_of_day(&mut self, hour: f64) -> Result<(), JsValue> {
         let env = raytracer_rs::sky::sun_sky(hour.clamp(4.0, 20.0));
-        if self.interaction.set_env(&mut self.app, env.clone()) {
+        if self.interaction.set_env(&mut self.app, env.clone(), 1.0) {
             return Ok(());
         }
         self.interaction.remove_distant_suns();

@@ -296,11 +296,11 @@ impl Interaction {
     }
 
     /// Swap the sky. False if the viewer has no environment map of this size.
-    pub fn set_env(&mut self, app: &mut ViewerApp, env: EnvMap) -> bool {
-        let ok = app.update_env(&env, 1.0);
+    pub fn set_env(&mut self, app: &mut ViewerApp, env: EnvMap, intensity: f64) -> bool {
+        let ok = app.update_env(&env, intensity);
         if ok {
             self.scene.env = Some(std::sync::Arc::new(env));
-            self.scene.env_intensity = 1.0;
+            self.scene.env_intensity = intensity;
         }
         ok
     }

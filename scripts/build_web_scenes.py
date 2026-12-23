@@ -24,6 +24,8 @@ SCENES_DIR = os.path.join(ROOT_DIR, "scenes")
 DEFAULT_OUT_DIR = os.path.join(ROOT_DIR, "web", "dist", "scenes")
 DEFAULT_ASSETS_OUT = os.path.join(ROOT_DIR, "web", "dist", "assets")
 
+BAKE = ["cargo", "run", "--release", "--quiet", "--example", "bake_rtscene", "--"]
+
 # Exact URLs verified from casual-effects.com/g3d/data10/<path>/info.js
 MODEL_ZIPS: dict[str, str] = {
     "bunny": "https://casual-effects.com/g3d/data10/research/model/bunny/bunny.zip",
@@ -44,6 +46,18 @@ POLYHAVEN_HDRIS: dict[str, str] = {
 
 # Scenes compiled into .rtscene bundles for web lazy-loading.
 WEB_SCENES: list[dict[str, Any]] = [
+    {
+        "id": "bunny",
+        "title": "Stanford Bunny",
+        "subtitle": "Frosted Glass + HDRI",
+        "scene_json": "bunny.json",
+        "max_tex_dim": 1024,
+        "nearest_tex": False,
+        "decimate_grid": None,
+        "author": "Stanford University Computer Graphics Laboratory",
+        "license": "Stanford Scan (non-commercial research / educational)",
+        "source": "https://casual-effects.com/data/",
+    },
     {
         "id": "breakfast_room",
         "title": "Breakfast Room",
@@ -398,7 +412,28 @@ def encode_texture_png(
 
     buf = io.BytesIO()
     im.save(buf, format="PNG", optimize=True)
-    return buf.getvalue(), has_alpha
+    return store_png(buf.getvalue()), has_alpha
+
+
+def store_png(png: bytes) -> bytes:
+    """The same PNG without compression: the bundle around it is compressed as a whole, so the
+    browser unpacks everything in one go."""
+    out, pos, idat = bytearray(png[:8]), 8, b""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    while pos < len(png):
+        size = struct.unpack(">I", png[pos : pos + 4])[0]
+        kind, data = png[pos + 4 : pos + 8], png[pos + 8 : pos + 8 + size]
+        pos += 12 + size
+        if kind == b"IDAT":
+            idat += data
+        elif kind == b"IEND":
+            out += chunk(b"IDAT", zlib.compress(zlib.decompress(idat), level=0)) + chunk(kind, data)
+        else:
+            out += chunk(kind, data)
+    return bytes(out)
 
 
 def transform_mesh_data(
@@ -738,13 +773,16 @@ def build_rtscene(spec: dict[str, Any], out_dir: str) -> dict[str, Any]:
         buf.extend(struct.pack(f"<{nt}I", *(t[col] for t in tris)))
     buf.extend(struct.pack(f"<{nt}H", *(t[3] for t in tris)))
 
-    compressed = zlib.compress(bytes(buf), level=9)
     os.makedirs(out_dir, exist_ok=True)
     out_path = os.path.join(out_dir, f"{spec['id']}.rtscene")
     with open(out_path, "wb") as f:
-        f.write(b"RTS1")
-        f.write(struct.pack("<III", 0, len(buf), 0))
-        f.write(compressed)
+        f.write(b"RTS1" + struct.pack("<III", 1, len(buf), 0) + buf)
+    # Build the BVH here instead of in every visitor's browser, then compress.
+    subprocess.run([*BAKE, out_path], check=True, cwd=ROOT_DIR)
+    with open(out_path, "rb") as f:
+        buf = f.read()[16:]
+    with open(out_path, "wb") as f:
+        f.write(b"RTS1" + struct.pack("<III", 0, len(buf), 0) + zlib.compress(buf, level=9))
 
     bundle_size = os.path.getsize(out_path)
     return {

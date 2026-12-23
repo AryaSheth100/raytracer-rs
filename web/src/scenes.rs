@@ -2,36 +2,10 @@ use raytracer_rs::hdr::EnvMap;
 use raytracer_rs::rtscene::load_rtscene_from_bytes;
 use raytracer_rs::scene::{
     cornell_camera, cornell_mesh_camera, cornell_mesh_scene, cornell_scene, demo_camera,
-    demo_scene, load_scene_from_bytes, many_lights_camera, many_lights_scene, materials_camera,
+    demo_scene, many_lights_camera, many_lights_scene, materials_camera,
     materials_scene, playground_camera, playground_scene, prism_camera, prism_scene, AccelMode, Camera, Integrator, Scene,
 };
-use std::path::Path;
 use std::sync::Arc;
-
-const BUNNY_SCENE_JSON: &str = r#"{
-  "sky": false,
-  "env": "assets/venice_sunset_1k.hdr",
-  "env_intensity": 1.1,
-  "camera": {
-    "from": [-0.35, 1.35, 3.1],
-    "at": [-0.15, 0.78, 0.05],
-    "vfov": 36.0,
-    "aperture": 0.0
-  },
-  "spheres": [
-    {
-      "center": [0.0, -999.979, 0.0],
-      "radius": 1000.0,
-      "material": { "type": "lambertian", "albedo": [0.35, 0.35, 0.38] }
-    }
-  ],
-  "meshes": [
-    {
-      "obj": "assets/bunny.rtmesh",
-      "material": { "type": "dielectric", "ior": 1.5, "roughness": 0.02 }
-    }
-  ]
-}"#;
 
 pub struct BuiltWebScene {
     pub scene: Scene,
@@ -87,7 +61,6 @@ pub fn build_scene(
     aspect: f64,
     accel: AccelMode,
     hdr_bytes: Option<&[u8]>,
-    bunny_bytes: Option<&[u8]>,
     rtscene_bytes: Option<&[u8]>,
     env_override: Option<&str>,
 ) -> Result<BuiltWebScene, String> {
@@ -160,44 +133,6 @@ pub fn build_scene(
                 materials_scene(accel).with_env(Some(env), 1.0)
             };
             (sc, materials_camera(aspect), "materials".into(), 0.0)
-        }
-        "bunny" => {
-            let bunny = bunny_bytes.ok_or("bunny scene requires bunny.rtmesh bytes")?;
-            let dummy_hdr = hdr_bytes;
-            if matches!(env_override, Some("sky")) {
-                let json_sky = BUNNY_SCENE_JSON
-                    .replace(r#""sky": false,"#, r#""sky": true,"#)
-                    .replace(r#""env": "assets/venice_sunset_1k.hdr","#, r#""env": null,"#);
-                let loaded =
-                    load_scene_from_bytes(&json_sky, Path::new("."), aspect, accel, |path| {
-                        let s = path.to_string_lossy();
-                        if s.ends_with("bunny.rtmesh") {
-                            Ok(Some(bunny.to_vec()))
-                        } else {
-                            Ok(None)
-                        }
-                    })?;
-                (loaded.scene, loaded.camera, "bunny".into(), 0.0)
-            } else {
-                let hdr = dummy_hdr.ok_or("bunny scene requires HDR bytes")?;
-                let loaded = load_scene_from_bytes(
-                    BUNNY_SCENE_JSON,
-                    Path::new("."),
-                    aspect,
-                    accel,
-                    |path| {
-                        let s = path.to_string_lossy();
-                        if s.ends_with("venice_sunset_1k.hdr") {
-                            Ok(Some(hdr.to_vec()))
-                        } else if s.ends_with("bunny.rtmesh") {
-                            Ok(Some(bunny.to_vec()))
-                        } else {
-                            Ok(None)
-                        }
-                    },
-                )?;
-                (loaded.scene, loaded.camera, "bunny".into(), 0.0)
-            }
         }
         other => return Err(format!("unknown web scene (missing .rtscene bundle): {other}")),
     };

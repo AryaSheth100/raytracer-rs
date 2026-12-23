@@ -81,6 +81,28 @@ export function getAsset(url, onProgress) {
   return job.promise;
 }
 
+/// Decompress a scene bundle with the browser's own zlib, off the main thread. The result is
+/// the same bundle marked as uncompressed; the WASM side can also read the packed one.
+export async function unpackScene(bytes) {
+  const header = bytes && new DataView(bytes.buffer, bytes.byteOffset, 16);
+  const packed = header?.getUint32(0, false) === 0x52545331 /* RTS1 */ && header.getUint32(4, true) === 0;
+  if (!packed || typeof DecompressionStream === "undefined") return bytes;
+  const size = header.getUint32(8, true);
+  const out = new Uint8Array(16 + size);
+  out.set(bytes.subarray(0, 16));
+  new DataView(out.buffer).setUint32(4, 1, true);
+  const reader = new Blob([bytes.subarray(16)]).stream().pipeThrough(new DecompressionStream("deflate")).getReader();
+  let offset = 16;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    out.set(value, offset);
+    offset += value.byteLength;
+  }
+  if (offset !== out.length) throw new Error("Scene file is incomplete");
+  return out;
+}
+
 /// Download everything in the background, `first` before the rest. Calls
 /// `onChange({ done, count, bytes, total })`.
 export async function downloadAll(first, onChange) {

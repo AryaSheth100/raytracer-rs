@@ -2,11 +2,12 @@
 
 use crate::bsdf::Material;
 use crate::image::{BumpKind, BumpMap, Texture};
+use crate::parallel;
 use crate::vec3::{Color, Point, Vec3};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ObjTriangle {
     pub p0: Point,
     pub p1: Point,
@@ -282,62 +283,134 @@ fn parse_mtl_str(
     Ok(())
 }
 
-#[inline]
-fn resolve_obj_index(idx: i64, len: usize) -> Result<usize, String> {
-    let i = if idx > 0 {
-        idx - 1
-    } else if idx < 0 {
-        len as i64 + idx
-    } else {
+/// One corner of a face. Positive OBJ indices are stored zero-based; negative ones count back
+/// from the vertices seen so far, which a chunk only knows relative to its own start: those
+/// are stored as `RELATIVE + local index` and resolved once all chunks are parsed.
+#[derive(Clone, Copy)]
+struct Corner {
+    v: i32,
+    vt: i32,
+    vn: i32,
+}
+
+const RELATIVE: i32 = 1 << 30;
+const NO_INDEX: i32 = i32::MIN;
+
+fn parse_index(s: &str, local_len: usize) -> Result<i32, String> {
+    let raw: i64 = s.parse().map_err(|e| format!("invalid OBJ index {s:?}: {e}"))?;
+    if raw == 0 {
         return Err("OBJ indices are 1-based; 0 is invalid".into());
-    };
-    if i < 0 || (i as usize) >= len {
-        return Err(format!("OBJ index {idx} out of bounds (len={len})"));
+    }
+    let limit = (RELATIVE / 2) as i64;
+    if raw.abs() >= limit {
+        return Err(format!("OBJ index {raw} too large"));
+    }
+    Ok(if raw > 0 { raw as i32 - 1 } else { RELATIVE + local_len as i32 + raw as i32 })
+}
+
+/// Index into the whole file's array of length `len`; `base` is where the chunk starts in it.
+#[inline]
+fn resolve_index(idx: i32, base: usize, len: usize) -> Result<usize, String> {
+    let i = if idx > RELATIVE / 2 { (idx - RELATIVE) as i64 + base as i64 } else { idx as i64 };
+    if i < 0 || i as usize >= len {
+        return Err(format!("OBJ index {} out of bounds (len={len})", i + 1));
     }
     Ok(i as usize)
 }
 
-#[derive(Clone, Copy)]
-struct FaceVert {
-    v: usize,
-    vt: Option<usize>,
-    vn: Option<usize>,
+/// A material statement and the number of triangles of its chunk that come before it.
+enum Statement {
+    MtlLib(String),
+    UseMtl(String),
 }
 
-fn parse_face_vert(
-    tok: &str,
-    nv: usize,
-    nvt: usize,
-    nvn: usize,
-) -> Result<FaceVert, String> {
-    let mut parts = tok.split('/');
-    let v_str = parts.next().ok_or("empty face vertex")?;
-    let v_raw: i64 = v_str
+/// What one piece of an OBJ file contains.
+#[derive(Default)]
+struct ObjChunk {
+    positions: Vec<Point>,
+    texcoords: Vec<[f64; 2]>,
+    normals: Vec<Vec3>,
+    tris: Vec<[Corner; 3]>,
+    statements: Vec<(usize, Statement)>,
+}
+
+fn next_f64<'a>(it: &mut impl Iterator<Item = &'a str>, what: &str) -> Result<f64, String> {
+    it.next()
+        .ok_or_else(|| format!("missing {what}"))?
         .parse()
-        .map_err(|e| format!("invalid vertex index {v_str:?}: {e}"))?;
-    let v = resolve_obj_index(v_raw, nv)?;
+        .map_err(|e| format!("invalid {what}: {e}"))
+}
 
-    let vt = match parts.next() {
-        Some(s) if !s.is_empty() => {
-            let raw: i64 = s
-                .parse()
-                .map_err(|e| format!("invalid vt index {s:?}: {e}"))?;
-            Some(resolve_obj_index(raw, nvt)?)
+fn parse_obj_chunk(bytes: &[u8]) -> Result<ObjChunk, String> {
+    let mut c = ObjChunk::default();
+    let mut face: Vec<Corner> = Vec::with_capacity(8);
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let Ok(line) = std::str::from_utf8(raw_line) else { continue };
+        let line = line.split('#').next().unwrap_or("").trim();
+        let mut parts = line.split_ascii_whitespace();
+        let Some(cmd) = parts.next() else { continue };
+        match cmd {
+            "v" => {
+                let (x, y) = (next_f64(&mut parts, "v x")?, next_f64(&mut parts, "v y")?);
+                c.positions.push(Point::new(x, y, next_f64(&mut parts, "v z")?));
+            }
+            "vt" => {
+                let u = next_f64(&mut parts, "vt u")?;
+                let v = match parts.next() {
+                    Some(s) => s.parse().map_err(|e| format!("invalid vt v: {e}"))?,
+                    None => 0.0,
+                };
+                c.texcoords.push([u, v]);
+            }
+            "vn" => {
+                let (x, y) = (next_f64(&mut parts, "vn x")?, next_f64(&mut parts, "vn y")?);
+                let n = Vec3::new(x, y, next_f64(&mut parts, "vn z")?);
+                let len_sq = n.dot(n);
+                c.normals.push(if len_sq > 1e-24 { n / len_sq.sqrt() } else { Vec3::default() });
+            }
+            "f" => {
+                face.clear();
+                for tok in parts {
+                    let mut idx = tok.split('/');
+                    let v = parse_index(idx.next().unwrap_or(""), c.positions.len())?;
+                    let mut optional = |len: usize| match idx.next() {
+                        Some(s) if !s.is_empty() => parse_index(s, len),
+                        _ => Ok(NO_INDEX),
+                    };
+                    let vt = optional(c.texcoords.len())?;
+                    let vn = optional(c.normals.len())?;
+                    face.push(Corner { v, vt, vn });
+                }
+                for i in 2..face.len() {
+                    c.tris.push([face[0], face[i - 1], face[i]]);
+                }
+            }
+            "mtllib" => {
+                let rel = line["mtllib".len()..].trim().replace('\\', "/");
+                c.statements.push((c.tris.len(), Statement::MtlLib(rel)));
+            }
+            "usemtl" => {
+                let name = line["usemtl".len()..].trim().to_string();
+                c.statements.push((c.tris.len(), Statement::UseMtl(name)));
+            }
+            _ => {}
         }
-        _ => None,
-    };
+    }
+    Ok(c)
+}
 
-    let vn = match parts.next() {
-        Some(s) if !s.is_empty() => {
-            let raw: i64 = s
-                .parse()
-                .map_err(|e| format!("invalid vn index {s:?}: {e}"))?;
-            Some(resolve_obj_index(raw, nvn)?)
-        }
-        _ => None,
-    };
-
-    Ok(FaceVert { v, vt, vn })
+/// Cut into pieces of about `size` bytes that end at line ends.
+fn split_lines(bytes: &[u8], size: usize) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut rest = bytes;
+    while rest.len() > size {
+        let Some(nl) = rest[size..].iter().position(|&b| b == b'\n') else { break };
+        let (head, tail) = rest.split_at(size + nl + 1);
+        out.push(head);
+        rest = tail;
+    }
+    out.push(rest);
+    out
 }
 
 /// Load a Wavefront `.obj` file (and its referenced `.mtl` libraries / `map_Kd` textures).
@@ -490,269 +563,247 @@ fn parse_obj_bytes(
     if bytes.starts_with(b"RTM1") {
         return parse_rtmesh_bytes(bytes);
     }
-    let mut positions: Vec<Point> = Vec::new();
-    let mut texcoords: Vec<[f64; 2]> = Vec::new();
-    let mut normals: Vec<Vec3> = Vec::new();
-    let mut triangles: Vec<ObjTriangle> = Vec::new();
+    let chunks = parallel::map(&split_lines(bytes, OBJ_CHUNK_BYTES), |c| parse_obj_chunk(c));
+    let chunks = chunks.into_iter().collect::<Result<Vec<_>, _>>()?;
 
-    let mut materials: HashMap<String, ParsedMtl> = HashMap::new();
-    let mut material_names: Vec<String> = Vec::new();
-    let mut mat_name_ids: HashMap<String, usize> = HashMap::new();
-    let mut textures: Vec<Texture> = Vec::new();
-    let mut texture_paths: Vec<String> = Vec::new();
-    let mut texture_bumps: Vec<Option<BumpMap>> = Vec::new();
-    type TexKey = (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>);
-    let mut tex_cache: HashMap<TexKey, (usize, bool)> = HashMap::new();
-    let mut bump_cache: HashMap<PathBuf, usize> = HashMap::new();
-
-    let default_mat = Material::Lambertian {
-        albedo: Color::new(0.7, 0.7, 0.7),
-    };
-    let mut active_mat = default_mat;
-    let mut active_mat_id: Option<usize> = None;
-    let mut active_tex: Option<usize> = None;
-    let mut active_has_alpha = false;
-    let mut face_buf: Vec<FaceVert> = Vec::with_capacity(8);
-
-    for raw_line in bytes.split(|&b| b == b'\n') {
-        let line_str = match std::str::from_utf8(raw_line) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        let line = line_str.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let mut parts = line.split_ascii_whitespace();
-        let Some(cmd) = parts.next() else {
-            continue;
-        };
-        match cmd {
-            "v" => {
-                let x: f64 = parts
-                    .next()
-                    .ok_or("missing v x")?
-                    .parse()
-                    .map_err(|e| format!("invalid v x: {e}"))?;
-                let y: f64 = parts
-                    .next()
-                    .ok_or("missing v y")?
-                    .parse()
-                    .map_err(|e| format!("invalid v y: {e}"))?;
-                let z: f64 = parts
-                    .next()
-                    .ok_or("missing v z")?
-                    .parse()
-                    .map_err(|e| format!("invalid v z: {e}"))?;
-                positions.push(Point::new(x, y, z));
-            }
-            "vt" => {
-                let u: f64 = parts
-                    .next()
-                    .ok_or("missing vt u")?
-                    .parse()
-                    .map_err(|e| format!("invalid vt u: {e}"))?;
-                let v: f64 = match parts.next() {
-                    Some(s) => s.parse().map_err(|e| format!("invalid vt v: {e}"))?,
-                    None => 0.0,
-                };
-                texcoords.push([u, v]);
-            }
-            "vn" => {
-                let x: f64 = parts
-                    .next()
-                    .ok_or("missing vn x")?
-                    .parse()
-                    .map_err(|e| format!("invalid vn x: {e}"))?;
-                let y: f64 = parts
-                    .next()
-                    .ok_or("missing vn y")?
-                    .parse()
-                    .map_err(|e| format!("invalid vn y: {e}"))?;
-                let z: f64 = parts
-                    .next()
-                    .ok_or("missing vn z")?
-                    .parse()
-                    .map_err(|e| format!("invalid vn z: {e}"))?;
-                let n = Vec3::new(x, y, z);
-                let len_sq = n.dot(n);
-                normals.push(if len_sq > 1e-24 { n / len_sq.sqrt() } else { Vec3::default() });
-            }
-            "f" => {
-                face_buf.clear();
-                for tok in parts {
-                    face_buf.push(parse_face_vert(
-                        tok,
-                        positions.len(),
-                        texcoords.len(),
-                        normals.len(),
-                    )?);
-                }
-                if face_buf.len() < 3 {
-                    continue;
-                }
-                let v0 = face_buf[0];
-                for i in 1..(face_buf.len() - 1) {
-                    let v1 = face_buf[i];
-                    let v2 = face_buf[i + 1];
-                    let p0 = positions[v0.v];
-                    let p1 = positions[v1.v];
-                    let p2 = positions[v2.v];
-                    // Skip degenerate zero-area triangles
-                    if (p1 - p0).cross(p2 - p0).dot((p1 - p0).cross(p2 - p0)) <= 1e-30 {
-                        continue;
-                    }
-                    let n0 = v0.vn.map_or(Vec3::default(), |k| normals[k]);
-                    let n1 = v1.vn.map_or(Vec3::default(), |k| normals[k]);
-                    let n2 = v2.vn.map_or(Vec3::default(), |k| normals[k]);
-                    let uv0 = v0.vt.map_or([0.0, 0.0], |k| texcoords[k]);
-                    let uv1 = v1.vt.map_or([0.0, 0.0], |k| texcoords[k]);
-                    let uv2 = v2.vt.map_or([0.0, 0.0], |k| texcoords[k]);
-                    triangles.push(ObjTriangle {
-                        p0,
-                        p1,
-                        p2,
-                        n0,
-                        n1,
-                        n2,
-                        uv0,
-                        uv1,
-                        uv2,
-                        material: active_mat,
-                        mat_id: active_mat_id,
-                        tex_id: active_tex,
-                        has_alpha: active_has_alpha,
-                    });
-                }
-            }
-            "mtllib" => {
-                let rel = line["mtllib".len()..].trim().replace('\\', "/");
-                let mtl_path = base_dir.join(rel);
-                if let Some(mtl_bytes) = load_asset(&mtl_path)? {
-                    let mtl_text = String::from_utf8(mtl_bytes)
-                        .map_err(|e| format!("invalid UTF-8 in MTL {}: {e}", mtl_path.display()))?;
-                    let mtl_dir = mtl_path.parent().unwrap_or(base_dir);
-                    parse_mtl_str(&mtl_text, mtl_dir, &mut materials)?;
-                }
-            }
-            "usemtl" => {
-                let name = line["usemtl".len()..].trim();
-                let mid = if let Some(&id) = mat_name_ids.get(name) {
-                    id
-                } else {
-                    let id = material_names.len();
-                    material_names.push(name.to_string());
-                    mat_name_ids.insert(name.to_string(), id);
-                    id
-                };
-                active_mat_id = Some(mid);
-                if let Some(pm) = materials.get(name) {
-                    active_mat = pm.material;
-                    let kd_bytes = match pm.map_kd.as_ref() {
-                        Some(p) => load_asset(p)?.map(|b| (p.clone(), b)),
-                        None => None,
-                    };
-                    let d_bytes = match pm.map_d.as_ref() {
-                        Some(p) => load_asset(p)?.map(|b| (p.clone(), b)),
-                        None => None,
-                    };
-                    let bump = match pm.bump.as_ref() {
-                        Some((p, kind, strength)) => {
-                            load_asset(p)?.map(|b| (p.clone(), b, *kind, *strength))
-                        }
-                        None => None,
-                    };
-                    if kd_bytes.is_none() && d_bytes.is_none() && bump.is_none() {
-                        active_tex = None;
-                        active_has_alpha = false;
-                    } else {
-                        let key = (
-                            kd_bytes.as_ref().map(|(p, _)| p.clone()),
-                            d_bytes.as_ref().map(|(p, _)| p.clone()),
-                            bump.as_ref().map(|(p, ..)| p.clone()),
-                        );
-                        if let Some(&(id, ha)) = tex_cache.get(&key) {
-                            active_tex = Some(id);
-                            active_has_alpha = ha;
-                        } else {
-                            let (tex, label_path, ha) = match (kd_bytes, d_bytes) {
-                                (Some((kd_p, kd_b)), Some((d_p, d_b))) => {
-                                    let mut t = Texture::parse(&kd_b, &kd_p)?;
-                                    let mask = Texture::parse(&d_b, &d_p)?;
-                                    t.apply_opacity_mask(&mask);
-                                    (t, kd_p.to_string_lossy().into_owned(), true)
-                                }
-                                (Some((kd_p, kd_b)), None) => {
-                                    let t = Texture::parse(&kd_b, &kd_p)?;
-                                    let has_embedded_alpha =
-                                        t.rgba_srgb.as_chunks::<4>().0.iter().any(|px| px[3] < 255);
-                                    (t, kd_p.to_string_lossy().into_owned(), has_embedded_alpha)
-                                }
-                                (None, Some((d_p, d_b))) => {
-                                    let mask = Texture::parse(&d_b, &d_p)?;
-                                    (
-                                        Texture::from_opacity_mask(&mask),
-                                        d_p.to_string_lossy().into_owned(),
-                                        true,
-                                    )
-                                }
-                                // Bump map without a colour map: a 1x1 white base texture
-                                // anchors the bump (the material colour stays as is).
-                                (None, None) => (
-                                    Texture {
-                                        width: 1,
-                                        height: 1,
-                                        rgba_srgb: vec![255, 255, 255, 255],
-                                    },
-                                    "white".to_string(),
-                                    false,
-                                ),
-                            };
-                            let id = textures.len();
-                            textures.push(tex);
-                            texture_paths.push(label_path);
-                            texture_bumps.push(None);
-                            if let Some((bp, bb, kind, strength)) = bump {
-                                let bump_id = match bump_cache.get(&bp) {
-                                    Some(&b) => b,
-                                    None => {
-                                        let t = Texture::parse(&bb, &bp)?;
-                                        let b = textures.len();
-                                        textures.push(t);
-                                        texture_paths.push(bp.to_string_lossy().into_owned());
-                                        texture_bumps.push(None);
-                                        bump_cache.insert(bp, b);
-                                        b
-                                    }
-                                };
-                                texture_bumps[id] = Some(BumpMap { tex: bump_id, kind, strength });
-                            }
-                            tex_cache.insert(key, (id, ha));
-                            active_tex = Some(id);
-                            active_has_alpha = ha;
-                        }
-                    }
-                } else {
-                    active_mat = default_mat;
-                    active_tex = None;
-                    active_has_alpha = false;
-                }
-            }
-            "g" | "o" | "s" => {}
-            _ => {}
-        }
+    // Where each chunk starts in the file's vertex arrays.
+    let mut bases = Vec::with_capacity(chunks.len());
+    let (mut positions, mut texcoords, mut normals) = (Vec::new(), Vec::new(), Vec::new());
+    for c in &chunks {
+        bases.push([positions.len(), texcoords.len(), normals.len()]);
+        positions.extend_from_slice(&c.positions);
+        texcoords.extend_from_slice(&c.texcoords);
+        normals.extend_from_slice(&c.normals);
     }
 
+    // Materials in file order: every run of triangles gets one of `bindings`.
+    let mut library = MaterialLibrary::default();
+    let mut bindings = vec![Binding::unassigned()];
+    let mut by_name: HashMap<&str, usize> = HashMap::new();
+    let mut runs: Vec<(usize, std::ops::Range<usize>, usize)> = Vec::new();
+    let mut active = 0usize;
+    for (ci, c) in chunks.iter().enumerate() {
+        let mut start = 0usize;
+        let mut push_run = |start: usize, end: usize, active: usize| {
+            for a in (start..end).step_by(TRI_RUN) {
+                runs.push((ci, a..(a + TRI_RUN).min(end), active));
+            }
+        };
+        for (at, statement) in &c.statements {
+            push_run(start, *at, active);
+            start = *at;
+            match statement {
+                Statement::MtlLib(rel) => {
+                    let mtl_path = base_dir.join(rel);
+                    if let Some(mtl_bytes) = load_asset(&mtl_path)? {
+                        let mtl_text = String::from_utf8(mtl_bytes)
+                            .map_err(|e| format!("invalid UTF-8 in MTL {}: {e}", mtl_path.display()))?;
+                        let mtl_dir = mtl_path.parent().unwrap_or(base_dir);
+                        parse_mtl_str(&mtl_text, mtl_dir, &mut library.materials)?;
+                        by_name.clear();
+                    }
+                }
+                Statement::UseMtl(name) => {
+                    active = match by_name.get(name.as_str()) {
+                        Some(&b) => b,
+                        None => {
+                            bindings.push(library.bind(name, load_asset)?);
+                            by_name.insert(name, bindings.len() - 1);
+                            bindings.len() - 1
+                        }
+                    };
+                }
+            }
+        }
+        push_run(start, c.tris.len(), active);
+    }
+
+    let decoded = parallel::map(&library.sources, TextureSource::decode);
+    let mut textures = Vec::with_capacity(decoded.len());
+    let mut embedded_alpha = Vec::with_capacity(decoded.len());
+    for d in decoded {
+        let (tex, alpha) = d?;
+        textures.push(tex);
+        embedded_alpha.push(alpha);
+    }
+
+    let build_run = |(ci, range, binding): &(usize, std::ops::Range<usize>, usize)| {
+        let [bp, bt, bn] = bases[*ci];
+        let b = &bindings[*binding];
+        let has_alpha = b.tex_id.is_some_and(|t| embedded_alpha[t]);
+        let mut out = Vec::with_capacity(range.len());
+        for corners in &chunks[*ci].tris[range.clone()] {
+            let mut p = [Point::default(); 3];
+            let mut n = [Vec3::default(); 3];
+            let mut uv = [[0.0; 2]; 3];
+            for (k, c) in corners.iter().enumerate() {
+                p[k] = positions[resolve_index(c.v, bp, positions.len())?];
+                if c.vt != NO_INDEX {
+                    uv[k] = texcoords[resolve_index(c.vt, bt, texcoords.len())?];
+                }
+                if c.vn != NO_INDEX {
+                    n[k] = normals[resolve_index(c.vn, bn, normals.len())?];
+                }
+            }
+            // Skip degenerate zero-area triangles
+            let cross = (p[1] - p[0]).cross(p[2] - p[0]);
+            if cross.dot(cross) <= 1e-30 {
+                continue;
+            }
+            out.push(ObjTriangle {
+                p0: p[0],
+                p1: p[1],
+                p2: p[2],
+                n0: n[0],
+                n1: n[1],
+                n2: n[2],
+                uv0: uv[0],
+                uv1: uv[1],
+                uv2: uv[2],
+                material: b.material,
+                mat_id: b.mat_id,
+                tex_id: b.tex_id,
+                has_alpha,
+            });
+        }
+        Ok(out)
+    };
+    let parts = parallel::map(&runs, build_run).into_iter().collect::<Result<Vec<_>, String>>()?;
+    let parts: Vec<&[ObjTriangle]> = parts.iter().map(Vec::as_slice).collect();
+    let triangles = parallel::concat(&parts, |_, t| t);
+
+    let mut texture_bumps = library.bumps;
     if texture_bumps.iter().all(Option::is_none) {
         texture_bumps.clear();
     }
     Ok(ObjMesh {
         triangles,
         textures,
-        texture_paths,
-        material_names,
+        texture_paths: library.paths,
+        material_names: library.names,
         texture_bumps,
     })
+}
+
+const OBJ_CHUNK_BYTES: usize = 512 * 1024;
+/// Triangles built per work item.
+const TRI_RUN: usize = 16 * 1024;
+
+/// What a `usemtl` name stands for.
+struct Binding {
+    material: Material,
+    mat_id: Option<usize>,
+    tex_id: Option<usize>,
+}
+
+impl Binding {
+    fn unassigned() -> Self {
+        let material = Material::Lambertian { albedo: Color::new(0.7, 0.7, 0.7) };
+        Self { material, mat_id: None, tex_id: None }
+    }
+}
+
+type ImageFile = (PathBuf, Vec<u8>);
+
+/// Files a texture is made of; decoded in parallel once all materials are known.
+struct TextureSource {
+    color: Option<ImageFile>,
+    mask: Option<ImageFile>,
+}
+
+impl TextureSource {
+    /// The texture, and whether it cuts holes into surfaces.
+    fn decode(&self) -> Result<(Texture, bool), String> {
+        match (&self.color, &self.mask) {
+            (Some((cp, cb)), Some((mp, mb))) => {
+                let mut images = parallel::map(&[(mb, mp), (cb, cp)], |(bytes, path)| Texture::parse(bytes, path));
+                let mut t = images.pop().expect("two images")?;
+                t.apply_opacity_mask(&images.pop().expect("two images")?);
+                Ok((t, true))
+            }
+            (Some((cp, cb)), None) => {
+                let t = Texture::parse(cb, cp)?;
+                let alpha = t.rgba_srgb.as_chunks::<4>().0.iter().any(|px| px[3] < 255);
+                Ok((t, alpha))
+            }
+            (None, Some((mp, mb))) => Ok((Texture::from_opacity_mask(&Texture::parse(mb, mp)?), true)),
+            // Bump map without a colour map: a 1x1 white base texture anchors the bump (the
+            // material colour stays as is).
+            (None, None) => Ok((Texture { width: 1, height: 1, rgba_srgb: vec![255; 4] }, false)),
+        }
+    }
+}
+
+type TexKey = (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>);
+
+#[derive(Default)]
+struct MaterialLibrary {
+    materials: HashMap<String, ParsedMtl>,
+    names: Vec<String>,
+    /// Textures, parallel to `paths` and `bumps`.
+    sources: Vec<TextureSource>,
+    paths: Vec<String>,
+    bumps: Vec<Option<BumpMap>>,
+    textures: HashMap<TexKey, usize>,
+    bump_textures: HashMap<PathBuf, usize>,
+}
+
+impl MaterialLibrary {
+    fn add_texture(&mut self, color: Option<ImageFile>, mask: Option<ImageFile>) -> usize {
+        let label = color.as_ref().or(mask.as_ref()).map_or("white".into(), |(p, _)| p.to_string_lossy().into_owned());
+        self.sources.push(TextureSource { color, mask });
+        self.paths.push(label);
+        self.bumps.push(None);
+        self.sources.len() - 1
+    }
+
+    fn bind(&mut self, name: &str, load_asset: &mut AssetLoader<'_>) -> Result<Binding, String> {
+        let mat_id = Some(self.names.iter().position(|n| n == name).unwrap_or_else(|| {
+            self.names.push(name.to_string());
+            self.names.len() - 1
+        }));
+        let Some(pm) = self.materials.get(name).cloned() else {
+            return Ok(Binding { mat_id, ..Binding::unassigned() });
+        };
+        let mut read = |p: Option<PathBuf>| -> Result<Option<ImageFile>, String> {
+            Ok(match p {
+                Some(p) => load_asset(&p)?.map(|b| (p, b)),
+                None => None,
+            })
+        };
+        let color = read(pm.map_kd)?;
+        let mask = read(pm.map_d)?;
+        let bump = match pm.bump {
+            Some((p, kind, strength)) => read(Some(p))?.map(|file| (file, kind, strength)),
+            None => None,
+        };
+        if color.is_none() && mask.is_none() && bump.is_none() {
+            return Ok(Binding { material: pm.material, mat_id, tex_id: None });
+        }
+        let path = |f: &Option<ImageFile>| f.as_ref().map(|(p, _)| p.clone());
+        let key = (path(&color), path(&mask), bump.as_ref().map(|((p, _), ..)| p.clone()));
+        let id = match self.textures.get(&key) {
+            Some(&id) => id,
+            None => {
+                let id = self.add_texture(color, mask);
+                if let Some((file, kind, strength)) = bump {
+                    let tex = match self.bump_textures.get(&file.0) {
+                        Some(&b) => b,
+                        None => {
+                            let path = file.0.clone();
+                            let b = self.add_texture(Some(file), None);
+                            self.bump_textures.insert(path, b);
+                            b
+                        }
+                    };
+                    self.bumps[id] = Some(BumpMap { tex, kind, strength });
+                }
+                self.textures.insert(key, id);
+                id
+            }
+        };
+        Ok(Binding { material: pm.material, mat_id, tex_id: Some(id) })
+    }
 }
 
 /// Apply translation, Euler rotation (degrees, XYZ order: Rx then Ry then Rz), and scale

@@ -382,6 +382,8 @@ fn mat_dedup_key(m: Material, tex_id: u32) -> [u64; 5] {
 struct MaterialTable {
     data: Vec<[f32; 4]>,
     map: HashMap<[u64; 5], u32>,
+    /// The previous triangle's material.
+    last: Option<([u64; 5], u32)>,
     /// Packed bump word per base texture id (see `encode_bump`).
     bumps: Vec<u32>,
 }
@@ -403,6 +405,7 @@ impl MaterialTable {
         Self {
             data: Vec::new(),
             map: HashMap::new(),
+            last: None,
             bumps: texture_bumps
                 .iter()
                 .map(|b| b.as_ref().map_or(NO_BUMP, encode_bump))
@@ -419,7 +422,11 @@ impl MaterialTable {
             id
         } else {
             let key = mat_dedup_key(a.material, a.tex_id);
-            if let Some(&id) = self.map.get(&key) {
+            // Neighbouring triangles mostly share their material.
+            if let Some((_, id)) = self.last.as_ref().filter(|(k, _)| *k == key) {
+                return *id;
+            }
+            let id = if let Some(&id) = self.map.get(&key) {
                 id
             } else {
                 let id = (self.data.len() / 2) as u32;
@@ -432,7 +439,9 @@ impl MaterialTable {
                 self.data.push(enc[1]);
                 self.map.insert(key, id);
                 id
-            }
+            };
+            self.last = Some((key, id));
+            id
         }
     }
 }
@@ -987,7 +996,8 @@ pub fn traversal_mode() -> TraversalMode {
 
 /// One entry of the threaded (skip-pointer) BVH: box, leaf ref (0 = inner) and the index
 /// of the first entry after this entry's subtree.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct ThreadEntry {
     bmin: [f32; 3],
     leaf: u32,
@@ -1005,54 +1015,53 @@ const MAX_ORDERED_BYTES: usize = 256 << 20;
 /// one after the other, and the length of each. Links leaving a list go to the end of all of
 /// them, where the dynamic spheres follow.
 fn build_threaded_orders(nodes: &[GpuBvhNode], root: u32, max_bytes: usize) -> (Vec<ThreadEntry>, u32) {
-    let first = build_threaded(nodes, root, 0);
-    let len = first.len() as u32;
-    let bytes = first.len() * THREADED_ORDERS * std::mem::size_of::<ThreadEntry>();
-    if first.is_empty() || bytes > max_bytes.min(MAX_ORDERED_BYTES) {
-        return (first, 0);
+    if root == EMPTY_CHILD || (root & LEAF_BIT) != 0 || nodes.is_empty() {
+        return (Vec::new(), 0);
     }
-    let end = len * THREADED_ORDERS as u32;
-    let mut out = Vec::with_capacity(end as usize);
+    let len = 2 * nodes.len() + 1;
+    let bytes = len * THREADED_ORDERS * std::mem::size_of::<ThreadEntry>();
+    if bytes > max_bytes.min(MAX_ORDERED_BYTES) {
+        return (build_threaded(nodes, root, 0), 0);
+    }
+    let mut out = Vec::with_capacity(len * THREADED_ORDERS + 4 * DYNAMIC_SPHERE_HEADROOM);
     for order in 0..THREADED_ORDERS {
-        let list = if order == 0 { first.clone() } else { build_threaded(nodes, root, order) };
-        let base = order as u32 * len;
-        out.extend(list.into_iter().map(|e| ThreadEntry { miss: if e.miss >= len { end } else { e.miss + base }, ..e }));
+        append_threaded(nodes, root, order, (len * THREADED_ORDERS) as u32, &mut out);
     }
-    (out, len)
+    (out, len as u32)
 }
 
-/// Depth-first skip-pointer list built from the flattened BVH2 (whose nodes store their
-/// children's boxes). Entry 0 is the root's box. The child nearer to rays of direction
-/// `order` (see `THREADED_ORDERS`) comes first.
+/// One list on its own.
 fn build_threaded(nodes: &[GpuBvhNode], root: u32, order: usize) -> Vec<ThreadEntry> {
-    let (axis, backwards) = (order / 2, order % 2 == 1);
     let mut out = Vec::new();
-    if root == EMPTY_CHILD || (root & LEAF_BIT) != 0 || nodes.is_empty() {
-        return out;
+    if root != EMPTY_CHILD && (root & LEAF_BIT) == 0 && !nodes.is_empty() {
+        append_threaded(nodes, root, order, 2 * nodes.len() as u32 + 1, &mut out);
     }
+    out
+}
+
+/// Append the depth-first skip-pointer list of the flattened BVH2 (whose nodes store their
+/// children's boxes). The first entry is the root's box. The child nearer to rays of direction
+/// `order` (see `THREADED_ORDERS`) comes first. Links that leave the list go to `end`.
+fn append_threaded(nodes: &[GpuBvhNode], root: u32, order: usize, end: u32, out: &mut Vec<ThreadEntry>) {
+    let (axis, backwards) = (order / 2, order % 2 == 1);
+    let list_end = out.len() + 2 * nodes.len() + 1;
+    let link = |next: usize| if next == list_end { end } else { next as u32 };
     let r = &nodes[root as usize];
-    let root_min = [
-        r.left_min[0].min(r.right_min[0]),
-        r.left_min[1].min(r.right_min[1]),
-        r.left_min[2].min(r.right_min[2]),
-    ];
-    let root_max = [
-        r.left_max[0].max(r.right_max[0]),
-        r.left_max[1].max(r.right_max[1]),
-        r.left_max[2].max(r.right_max[2]),
-    ];
+    let root_min = [0, 1, 2].map(|a| r.left_min[a].min(r.right_min[a]));
+    let root_max = [0, 1, 2].map(|a| r.left_max[a].max(r.right_max[a]));
     // Iterative DFS; `miss` is patched when a subtree is finished.
     enum Work {
         Visit(u32, [f32; 3], [f32; 3]),
         Close(usize),
     }
-    let mut work = vec![Work::Visit(root, root_min, root_max)];
+    let mut work = Vec::with_capacity(128);
+    work.push(Work::Visit(root, root_min, root_max));
     while let Some(w) = work.pop() {
         match w {
             Work::Visit(child, bmin, bmax) => {
                 let idx = out.len();
                 if (child & LEAF_BIT) != 0 {
-                    out.push(ThreadEntry { bmin, leaf: child, bmax, miss: idx as u32 + 1 });
+                    out.push(ThreadEntry { bmin, leaf: child, bmax, miss: link(idx + 1) });
                 } else {
                     out.push(ThreadEntry { bmin, leaf: 0, bmax, miss: 0 });
                     let n = &nodes[child as usize];
@@ -1065,12 +1074,10 @@ fn build_threaded(nodes: &[GpuBvhNode], root: u32, order: usize) -> Vec<ThreadEn
                     work.extend(if left_first { [right, left] } else { [left, right] });
                 }
             }
-            Work::Close(idx) => {
-                out[idx].miss = out.len() as u32;
-            }
+            Work::Close(idx) => out[idx].miss = link(out.len()),
         }
     }
-    out
+    debug_assert_eq!(out.len(), list_end);
 }
 
 /// Extra spheres that can be added to a dynamic scene at runtime.
@@ -1171,32 +1178,6 @@ fn sphere_entries(spheres: &[Sphere], first: u32, capacity: usize) -> Vec<Thread
     // test sorts its corners.)
     out.resize(total, ThreadEntry { bmin: [1e30; 3], leaf: 0, bmax: [1e30; 3], miss: end });
     out
-}
-
-/// Pack threaded entries two per 64-byte `GpuBvhNode` (matches `threaded_entry` in WGSL).
-fn pack_threaded(entries: &[ThreadEntry]) -> Vec<GpuBvhNode> {
-    entries
-        .chunks(2)
-        .map(|c| {
-            let a = c[0];
-            let b = c.get(1).copied().unwrap_or(ThreadEntry {
-                bmin: [0.0; 3],
-                leaf: 0,
-                bmax: [0.0; 3],
-                miss: u32::MAX,
-            });
-            GpuBvhNode {
-                left_min: a.bmin,
-                left_child: a.leaf,
-                left_max: a.bmax,
-                right_child: a.miss,
-                right_min: b.bmin,
-                _pad0: b.leaf,
-                right_max: b.bmax,
-                _pad1: b.miss,
-            }
-        })
-        .collect()
 }
 
 /// Select the kernel variant used by renderers created *after* this call. Diagnostics use
@@ -1492,14 +1473,19 @@ impl GpuRenderer {
         let mut dynamic_region: Option<DynamicRegion> = None;
         // Threaded BVH: entries, and entries per ordered list.
         let threaded_size: (u32, u32);
-        let create_ro_storage = |label: &str, data: &[u8], extra: wgpu::BufferUsages| {
+        // A buffer with the given pieces of data one after the other.
+        let create_ro_storage = |label: &str, data: &[&[u8]], extra: wgpu::BufferUsages| {
             let buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
-                size: data.len() as u64,
+                size: data.iter().map(|d| d.len() as u64).sum(),
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | extra,
                 mapped_at_creation: false,
             });
-            queue.write_buffer(&buf, 0, data);
+            let mut offset = 0;
+            for piece in data.iter().filter(|d| !d.is_empty()) {
+                queue.write_buffer(&buf, offset, piece);
+                offset += piece.len() as u64;
+            }
             buf
         };
 
@@ -1618,28 +1604,31 @@ impl GpuRenderer {
                 include_str!("traversal_sw.wgsl"),
                 ray_count_wgsl(current_ray_count_mode())
             );
-            let mut nodes_upload = if flat.nodes.is_empty() || threaded_mode {
+            let nodes_upload = if flat.nodes.is_empty() || threaded_mode {
                 vec![GpuBvhNode::zeroed()]
             } else {
                 flat.nodes
             };
             debug_assert_eq!(nodes_upload.len() as u32, threaded_base);
-            nodes_upload.extend(pack_threaded(&threaded));
+            // Two entries take the space of one `GpuBvhNode` (see `threaded_entry` in WGSL).
+            if threaded.len() % 2 == 1 {
+                threaded.push(ThreadEntry { bmin: [0.0; 3], leaf: 0, bmax: [0.0; 3], miss: u32::MAX });
+            }
             let bvh_indices_upload = if flat.bvh_indices.is_empty() {
                 vec![0u32; 2]
             } else {
                 flat.bvh_indices
             };
-            let sw_mem = (nodes_upload.len() * std::mem::size_of::<GpuBvhNode>()
+            let sw_mem = (std::mem::size_of_val(&nodes_upload[..]) + std::mem::size_of_val(&threaded[..])
                 + bvh_indices_upload.len() * std::mem::size_of::<u32>()) as u64;
             let nodes_buf = create_ro_storage(
                 "bvh-nodes",
-                bytemuck::cast_slice(&nodes_upload),
+                &[bytemuck::cast_slice(&nodes_upload), bytemuck::cast_slice(&threaded)],
                 wgpu::BufferUsages::empty(),
             );
             let bvh_indices_buf = create_ro_storage(
                 "bvh-indices",
-                bytemuck::cast_slice(&bvh_indices_upload),
+                &[bytemuck::cast_slice(&bvh_indices_upload)],
                 wgpu::BufferUsages::empty(),
             );
             let sw_secs = scene.bvh_build_secs + t_sw.elapsed().as_secs_f64();
@@ -1733,27 +1722,30 @@ impl GpuRenderer {
                 include_str!("traversal_sw.wgsl"),
                 ray_count_wgsl(current_ray_count_mode())
             );
-            let mut nodes_upload = if flat.nodes.is_empty() || threaded_mode {
+            let nodes_upload = if flat.nodes.is_empty() || threaded_mode {
                 vec![GpuBvhNode::zeroed()]
             } else {
                 flat.nodes
             };
-            nodes_upload.extend(pack_threaded(&threaded));
+            // Two entries take the space of one `GpuBvhNode` (see `threaded_entry` in WGSL).
+            if threaded.len() % 2 == 1 {
+                threaded.push(ThreadEntry { bmin: [0.0; 3], leaf: 0, bmax: [0.0; 3], miss: u32::MAX });
+            }
             let bvh_indices_upload = if flat.bvh_indices.is_empty() {
                 vec![0u32; 2]
             } else {
                 flat.bvh_indices
             };
-            let sw_mem = (nodes_upload.len() * std::mem::size_of::<GpuBvhNode>()
+            let sw_mem = (std::mem::size_of_val(&nodes_upload[..]) + std::mem::size_of_val(&threaded[..])
                 + bvh_indices_upload.len() * std::mem::size_of::<u32>()) as u64;
             let nodes_buf = create_ro_storage(
                 "bvh-nodes",
-                bytemuck::cast_slice(&nodes_upload),
+                &[bytemuck::cast_slice(&nodes_upload), bytemuck::cast_slice(&threaded)],
                 wgpu::BufferUsages::empty(),
             );
             let bvh_indices_buf = create_ro_storage(
                 "bvh-indices",
-                bytemuck::cast_slice(&bvh_indices_upload),
+                &[bytemuck::cast_slice(&bvh_indices_upload)],
                 wgpu::BufferUsages::empty(),
             );
             (
@@ -1946,22 +1938,22 @@ impl GpuRenderer {
         };
         let spheres_buf = create_ro_storage(
             "spheres",
-            bytemuck::cast_slice(&spheres_upload),
+            &[bytemuck::cast_slice(&spheres_upload)],
             wgpu::BufferUsages::empty(),
         );
         let tri_geoms_buf = create_ro_storage(
             "tri-geoms",
-            bytemuck::cast_slice(&tri_geoms_upload),
+            &[bytemuck::cast_slice(&tri_geoms_upload)],
             tri_extra,
         );
         let tri_attribs_buf = create_ro_storage(
             "tri-attribs",
-            bytemuck::cast_slice(&tri_attribs_upload),
+            &[bytemuck::cast_slice(&tri_attribs_upload)],
             wgpu::BufferUsages::empty(),
         );
         let scene_data_buf = create_ro_storage(
             "scene-data",
-            bytemuck::cast_slice(&scene_data),
+            &[bytemuck::cast_slice(&scene_data)],
             wgpu::BufferUsages::empty(),
         );
 
@@ -2013,7 +2005,7 @@ impl GpuRenderer {
                 let (sphere_blas, aabb_buf, sphere_size_desc) = if !sphere_aabbs.is_empty() {
                     let buf = create_ro_storage(
                         "sphere-aabbs",
-                        bytemuck::cast_slice(&sphere_aabbs),
+                        &[bytemuck::cast_slice(&sphere_aabbs)],
                         wgpu::BufferUsages::BLAS_INPUT,
                     );
                     let desc = wgpu::BlasAABBGeometrySizeDescriptor {
@@ -3940,14 +3932,6 @@ mod tests {
             want.sort_unstable();
             assert_eq!(got, want);
         }
-
-        // Packing round-trips (odd count gets a padding entry).
-        let packed = pack_threaded(&th);
-        assert_eq!(packed.len(), th.len().div_ceil(2));
-        let e = th[th.len() - 1];
-        let p = packed[(th.len() - 1) / 2];
-        let (leaf, miss) = if (th.len() - 1).is_multiple_of(2) { (p.left_child, p.right_child) } else { (p._pad0, p._pad1) };
-        assert_eq!((leaf, miss), (e.leaf, e.miss));
         }
     }
 
@@ -5204,7 +5188,7 @@ mod tests {
             let flat = flatten_scene_bvh(&loaded.scene, false);
             let threaded = build_threaded(&flat.nodes, flat.root, 0);
             let nodes_bytes =
-                (flat.nodes.len() + pack_threaded(&threaded).len()) as u64 * 64;
+                flat.nodes.len() as u64 * 64 + threaded.len() as u64 * 32;
             let bvh_idx_bytes = flat.bvh_indices.len() as u64 * 4;
             let spheres_bytes = flat.spheres.len() as u64 * 48;
             let tri_geoms_bytes = flat.tri_geoms.len() as u64 * 36;
