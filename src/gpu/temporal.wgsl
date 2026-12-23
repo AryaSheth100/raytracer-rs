@@ -51,6 +51,13 @@ fn safe_normalize(v: vec3<f32>) -> vec3<f32> {
     return select(vec3<f32>(0.0), v * inverseSqrt(l2), l2 > 1e-12);
 }
 
+// Width (GGX alpha) of a glossy surface's reflections, from the fraction of its mesh id:
+// 0.2 = nearly a mirror, 0 = matte. 1 for matte surfaces.
+fn lobe_width(mesh_id: f32) -> f32 {
+    let roughness = 1.0 - 4.0 * clamp(mesh_id - round(mesh_id), 0.0, 0.2);
+    return roughness * roughness;
+}
+
 fn pixel_ray_dir_curr(px: u32, py: u32) -> vec3<f32> {
     let s = (f32(px) + 0.5) / f32(params.width);
     let t = (f32(params.height - 1u - py) + 0.5) / f32(params.height);
@@ -144,6 +151,9 @@ fn reproject_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let is_geom = curr_depth > 0.0;
     var proj_vec = ray_dir;
     var expected_prev_depth: f32 = 0.0;
+    // Reflections slide over a surface as the view turns. Only average as many frames as keep
+    // the reflected direction within half the lobe.
+    var slide: f32 = 0.0;
     if (is_geom) {
         var world_pos = params.curr_origin.xyz + ray_dir * curr_depth;
         if (curr_mesh_id > 0.75 && u32(curr_mesh_id + 0.5) <= params.motion_count) {
@@ -152,6 +162,10 @@ fn reproject_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         proj_vec = world_pos - params.prev_origin.xyz;
         expected_prev_depth = length(proj_vec);
+        let lobe = lobe_width(curr_mesh_id);
+        if (lobe < 0.99) {
+            slide = 2.0 * length(proj_vec / max(expected_prev_depth, 1e-6) - ray_dir) / lobe;
+        }
     }
 
     let proj = project_to_prev(proj_vec);
@@ -284,8 +298,8 @@ fn reproject_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
             hist_color = clamp(hist_color, max(vec3<f32>(0.0), mean_c - std_c), mean_c + std_c);
         }
 
-        out_len = min(hist_len + 1.0, params.max_history_len);
-        let alpha = max(1.0 / out_len, params.alpha_min);
+        out_len = min(hist_len + 1.0, min(params.max_history_len, max(1.0, 1.0 / max(slide, 1e-4))));
+        let alpha = min(1.0, max(max(1.0 / out_len, params.alpha_min), slide));
         out_color = mix(hist_color, curr_color, alpha);
         out_m1 = mix(hist_m1, curr_luma, alpha);
         out_m2 = mix(hist_m2, curr_luma * curr_luma, alpha);
@@ -352,4 +366,117 @@ fn transition_still(@builtin(global_invocation_id) gid: vec3<u32>) {
     temporal_accum[p_base] = vec4<f32>(out_color, out_var);
     temporal_accum[p_base + 1u] = vec4<f32>(curr_albedo, curr_depth);
     temporal_accum[p_base + 2u] = vec4<f32>(curr_normal_raw, 0.0);
+}
+
+// ---- Temporal anti-aliasing of the denoised image ----
+// Runs with other buffers at the same bindings: history_prev / history_curr hold one vec4 per
+// pixel (the resolved image), temporal_accum is the denoiser's output (only read here).
+//
+// The pass above averages lighting per surface, so pixels on outlines, whose single ray hits
+// another surface every frame, never build up history. Here the finished image is averaged
+// instead, whatever the ray hit, and history is only limited to colours seen nearby.
+
+const TAA_ALPHA: f32 = 0.2;
+const TAA_SIGMA: f32 = 0.7;
+
+// Compressing bright values keeps single highlights from flickering.
+fn taa_compress(c: vec3<f32>) -> vec3<f32> {
+    let m = max(c, vec3<f32>(0.0));
+    return m / (1.0 + luma(m));
+}
+
+fn taa_expand(c: vec3<f32>) -> vec3<f32> {
+    return c / max(1.0 - luma(c), 1e-4);
+}
+
+fn to_ycocg(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(0.25 * c.x + 0.5 * c.y + 0.25 * c.z, 0.5 * (c.x - c.z), 0.5 * c.y - 0.25 * (c.x + c.z));
+}
+
+fn from_ycocg(c: vec3<f32>) -> vec3<f32> {
+    let t = c.x - c.z;
+    return vec3<f32>(t + c.y, c.x + c.z, t - c.y);
+}
+
+fn cubic_weights(f: f32) -> vec4<f32> {
+    // Catmull-Rom: resampling the history every frame must not blur it.
+    let f2 = f * f;
+    let f3 = f2 * f;
+    return vec4<f32>(
+        -0.5 * f3 + f2 - 0.5 * f,
+        1.5 * f3 - 2.5 * f2 + 1.0,
+        -1.5 * f3 + 2.0 * f2 + 0.5 * f,
+        0.5 * f3 - 0.5 * f2,
+    );
+}
+
+@compute @workgroup_size(8, 4, 1)
+fn resolve_taa(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let x = gid.x;
+    let y = gid.y + params.row_offset;
+    if (x >= params.width || y >= params.height) {
+        return;
+    }
+    let p = y * params.width + x;
+    let size = vec2<i32>(i32(params.width), i32(params.height));
+    let current = to_ycocg(taa_compress(temporal_accum[p].xyz));
+
+    // Colours nearby, and the nearest surface nearby: outlines move with what is in front.
+    var mean = vec3<f32>(0.0);
+    var square = vec3<f32>(0.0);
+    var front = vec2<i32>(i32(x), i32(y));
+    var front_depth = 1e30;
+    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+            let q = clamp(vec2<i32>(i32(x) + dx, i32(y) + dy), vec2<i32>(0), size - 1);
+            let qi = u32(q.y) * params.width + u32(q.x);
+            let c = to_ycocg(taa_compress(temporal_accum[qi].xyz));
+            mean = mean + c;
+            square = square + c * c;
+            let depth = raw_accum[qi * 3u + 1u].w;
+            if (depth > 0.0 && depth < front_depth) {
+                front_depth = depth;
+                front = q;
+            }
+        }
+    }
+    mean = mean / 9.0;
+    let spread = sqrt(max(square / 9.0 - mean * mean, vec3<f32>(0.0))) * TAA_SIGMA;
+
+    let front_dir = pixel_ray_dir_curr(u32(front.x), u32(front.y));
+    var to_point = front_dir;
+    if (front_depth < 1e30) {
+        var world = params.curr_origin.xyz + front_dir * front_depth / f32(max(params.sample_count, 1u));
+        let id = raw_accum[(u32(front.y) * params.width + u32(front.x)) * 3u + 2u].w;
+        if (id > 0.75 && u32(id + 0.5) <= params.motion_count) {
+            world = world + sphere_motion[u32(id + 0.5) - 1u].xyz;
+        }
+        to_point = world - params.prev_origin.xyz;
+    }
+    let proj = project_to_prev(to_point);
+    let prev = vec2<f32>(f32(x), f32(y)) + proj.xy - vec2<f32>(front);
+
+    var result = current;
+    let inside = all(prev >= vec2<f32>(-0.5)) && all(prev <= vec2<f32>(size) - 0.5);
+    if (proj.z > 0.5 && inside) {
+        let base = floor(prev);
+        let wx = cubic_weights(prev.x - base.x);
+        let wy = cubic_weights(prev.y - base.y);
+        var sum = vec3<f32>(0.0);
+        var weight = 0.0;
+        for (var j: i32 = 0; j < 4; j = j + 1) {
+            for (var i: i32 = 0; i < 4; i = i + 1) {
+                let q = clamp(vec2<i32>(base) + vec2<i32>(i - 1, j - 1), vec2<i32>(0), size - 1);
+                let h = history_prev[u32(q.y) * params.width + u32(q.x)];
+                let w = wx[i] * wy[j] * h.w;
+                sum = sum + to_ycocg(taa_compress(h.xyz)) * w;
+                weight = weight + w;
+            }
+        }
+        if (weight > 0.5) {
+            let history = clamp(sum / weight, mean - spread, mean + spread);
+            result = mix(history, current, max(TAA_ALPHA, params.blend_to_accum));
+        }
+    }
+    history_curr[p] = vec4<f32>(taa_expand(clamp(from_ycocg(result), vec3<f32>(0.0), vec3<f32>(0.9999))), 1.0);
 }

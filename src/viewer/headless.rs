@@ -21,6 +21,9 @@ pub struct HeadlessOptions {
     pub out_dir: Option<PathBuf>,
     pub pfm_out: Option<PathBuf>,
     pub pfm_dir: Option<PathBuf>,
+    /// Keep rendering every frame until it has this many samples per pixel (0 = off): what
+    /// the frames of a moving camera should look like.
+    pub reference_spp: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -552,7 +555,10 @@ pub fn run_headless(
         app.step_inputs(1.0 / 60.0);
 
         let t0 = Instant::now();
-        let report = app.render_frame(&offscreen_view, prev_ms, true);
+        let mut report = app.render_frame(&offscreen_view, prev_ms, true);
+        while report.spp_accumulated < opts.reference_spp && report.spp_this_frame > 0 {
+            report = app.render_frame(&offscreen_view, prev_ms, true);
+        }
         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
         prev_ms = wall_ms;
 
@@ -773,6 +779,7 @@ pub fn run_headless(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vec3::Color;
     use crate::scene::{cornell_camera, cornell_scene, AccelMode};
 
     #[test]
@@ -816,6 +823,7 @@ mod tests {
             out_dir: Some(frames_dir.clone()),
             pfm_out: None,
             pfm_dir: None,
+            reference_spp: 0,
         };
         let summary = run_headless(&scene, &cam, 160, 90, cfg, &opts).unwrap();
         assert_eq!(summary.reports.len(), 10);
@@ -855,6 +863,7 @@ mod tests {
             out_dir: None,
             pfm_out: None,
             pfm_dir: None,
+            reference_spp: 0,
         };
         let pacer_cfg = ViewerConfig {
             scene_name: "cornell".into(),
@@ -913,6 +922,7 @@ mod tests {
             out_dir: None,
             pfm_out: None,
             pfm_dir: None,
+            reference_spp: 0,
         };
         let summary = run_headless(&scene, &cam, 160, 90, cfg, &opts).unwrap();
         assert_eq!(summary.reports.len(), 30);
@@ -929,6 +939,57 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reflections must slide over glossy metal as the camera moves, not stick to it.
+    #[test]
+    fn reflections_do_not_stick_to_glossy_surfaces() {
+        use crate::scene::{AccelMode, Material, Sphere};
+        // One glossy ball filling the view, reflecting one bright panel in dim surroundings.
+        let ball = Sphere {
+            center: Point::new(0.0, 0.0, 0.0),
+            radius: 1.0,
+            material: Material::Metal { albedo: Color::new(0.9, 0.9, 0.9), roughness: 0.25 },
+        };
+        let panel = |i: usize| (28..34).contains(&(i % 64)) && (8..22).contains(&(i / 64));
+        let pixels = (0..64 * 32).map(|i| if panel(i) { Color::new(6.0, 6.0, 6.0) } else { Color::new(0.05, 0.05, 0.05) });
+        let env = crate::hdr::EnvMap::from_pixels(64, 32, pixels.collect());
+        let scene = Scene::with_accel(vec![ball], false, AccelMode::Bvh2).with_env(Some(std::sync::Arc::new(env)), 1.0);
+        let camera = Camera::new(Point::new(-2.0, 0.3, 0.4), Point::new(0.0, 0.0, 0.0), 40.0, 1.6, 0.0);
+        if crate::gpu::GpuRenderer::new(&scene, &camera, 8, 8).is_err() {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        }
+        let (w, h) = (240u32, 150u32);
+        let dir = std::env::temp_dir().join(format!("rt_gloss_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let render = |name: &str, temporal: bool, reference_spp: u32| {
+            let out = dir.join(name);
+            let config = ViewerConfig { denoiser: true, temporal, fixed_spp: Some(if temporal { 1 } else { 16 }), ..Default::default() };
+            let opts = HeadlessOptions {
+                frames: 13,
+                script_path: None,
+                flythrough: true,
+                out_dir: None,
+                pfm_out: Some(out.clone()),
+                pfm_dir: None,
+                reference_spp,
+            };
+            run_headless(&scene, &camera, w, h, config, &opts).unwrap();
+            crate::image::parse_pfm(&std::fs::read(out).unwrap()).unwrap().pixels
+        };
+        let moving = render("moving.pfm", true, 0);
+        let truth = render("truth.pfm", false, 1024);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let shown = |c: [f32; 3]| crate::image::tonemap_aces_srgb(Color::new(c[0] as f64, c[1] as f64, c[2] as f64), 0.0).map(|v| v as f64 / 255.0);
+        let err: f64 = moving
+            .iter()
+            .zip(&truth)
+            .map(|(a, b)| shown(*a).iter().zip(shown(*b)).map(|(x, y)| (x - y) * (x - y)).sum::<f64>() / 3.0)
+            .sum::<f64>()
+            / moving.len() as f64;
+        eprintln!("glossy motion rmse {:.4}", err.sqrt());
+        assert!(err.sqrt() < 0.09, "rmse {}", err.sqrt());
     }
 
     #[test]
@@ -975,6 +1036,7 @@ mod tests {
             out_dir: None,
             pfm_out: Some(pfm_path.clone()),
             pfm_dir: None,
+            reference_spp: 0,
         };
         let summary = run_headless(&scene, &cam, 128, 72, cfg, &opts).unwrap();
         assert_eq!(summary.reports.len(), 12);

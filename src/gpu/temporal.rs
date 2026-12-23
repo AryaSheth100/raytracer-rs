@@ -268,6 +268,12 @@ pub struct GpuTemporal {
     seed_pipeline: wgpu::ComputePipeline,
     reproject_pipeline: wgpu::ComputePipeline,
     transition_pipeline: wgpu::ComputePipeline,
+    taa_pipeline: wgpu::ComputePipeline,
+    /// The resolved image of the last two frames, and which one is written next.
+    taa_bufs: [wgpu::Buffer; 2],
+    taa_idx: usize,
+    /// Set by `attach_image`: the denoised image to smooth, in place.
+    taa_image: Option<(wgpu::Buffer, [wgpu::BindGroup; 2])>,
     uniform_buf: wgpu::Buffer,
     band_offsets_buf: wgpu::Buffer,
     history_bufs: [wgpu::Buffer; 2],
@@ -312,7 +318,7 @@ impl GpuTemporal {
         let make_buf = |label: &str| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
-                size: buf_size,
+                size: if label.starts_with("taa") { n_px * 16 } else { buf_size },
                 usage: wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::COPY_SRC
                     | wgpu::BufferUsages::COPY_DST,
@@ -322,6 +328,7 @@ impl GpuTemporal {
 
         let history_bufs = [make_buf("temporal-history-0"), make_buf("temporal-history-1")];
         let temporal_accum_buf = make_buf("temporal-accum");
+        let taa_bufs = [make_buf("taa-0"), make_buf("taa-1")];
 
         let ro_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
@@ -387,13 +394,13 @@ impl GpuTemporal {
             })
         };
 
-            let pipelines = ["seed_history", "reproject_temporal", "transition_still"].map(make_pipeline);
+            let pipelines = ["seed_history", "reproject_temporal", "transition_still", "resolve_taa"].map(make_pipeline);
             (bind_group_layout, pipelines)
         };
-        let (bind_group_layout, [seed_pipeline, reproject_pipeline, transition_pipeline]) = match reuse {
+        let (bind_group_layout, [seed_pipeline, reproject_pipeline, transition_pipeline, taa_pipeline]) = match reuse {
             Some(t) => (
                 t.bind_group_layout.clone(),
-                [&t.seed_pipeline, &t.reproject_pipeline, &t.transition_pipeline].map(Clone::clone),
+                [&t.seed_pipeline, &t.reproject_pipeline, &t.transition_pipeline, &t.taa_pipeline].map(Clone::clone),
             ),
             None => compile(),
         };
@@ -435,6 +442,10 @@ impl GpuTemporal {
             seed_pipeline,
             reproject_pipeline,
             transition_pipeline,
+            taa_pipeline,
+            taa_bufs,
+            taa_idx: 0,
+            taa_image: None,
             uniform_buf,
             band_offsets_buf,
             history_bufs,
@@ -507,6 +518,7 @@ impl GpuTemporal {
     pub fn encode_clear(&self, encoder: &mut wgpu::CommandEncoder) {
         encoder.clear_buffer(&self.history_bufs[0], 0, None);
         encoder.clear_buffer(&self.history_bufs[1], 0, None);
+        self.taa_bufs.iter().for_each(|b| encoder.clear_buffer(b, 0, None));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -563,7 +575,7 @@ impl GpuTemporal {
         encoder: &mut wgpu::CommandEncoder,
         queue: &wgpu::Queue,
         pipeline: &wgpu::ComputePipeline,
-        bg_idx: usize,
+        bind_group: &wgpu::BindGroup,
         label: &str,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
@@ -599,7 +611,7 @@ impl GpuTemporal {
                 timestamp_writes: ts,
             });
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &self.bind_groups[bg_idx], &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.dispatch_workgroups(wg_x, band_h.div_ceil(4), 1);
         }
     }
@@ -618,7 +630,7 @@ impl GpuTemporal {
             encoder,
             queue,
             &self.seed_pipeline,
-            self.curr_idx,
+            &self.bind_groups[self.curr_idx],
             "temporal-seed",
             None,
         );
@@ -642,7 +654,7 @@ impl GpuTemporal {
             encoder,
             queue,
             &self.reproject_pipeline,
-            self.curr_idx,
+            &self.bind_groups[self.curr_idx],
             "temporal-reproject",
             timestamp_writes,
         );
@@ -666,10 +678,43 @@ impl GpuTemporal {
             encoder,
             queue,
             &self.transition_pipeline,
-            self.curr_idx,
+            &self.bind_groups[self.curr_idx],
             "temporal-transition",
             timestamp_writes,
         );
+    }
+
+    /// The image `encode_taa` works on, one `vec4<f32>` per pixel (the denoiser's output).
+    pub fn attach_image(&mut self, device: &wgpu::Device, raw_accum_buf: &wgpu::Buffer, image: &wgpu::Buffer) {
+        let bind = |prev: usize, curr: usize| {
+            Self::make_bind_group(
+                device,
+                &self.bind_group_layout,
+                &self.uniform_buf,
+                raw_accum_buf,
+                &self.taa_bufs[prev],
+                &self.taa_bufs[curr],
+                image,
+                &self.motion_buf,
+            )
+        };
+        self.taa_image = Some((image.clone(), [bind(1, 0), bind(0, 1)]));
+    }
+
+    /// Start `encode_taa`'s history from the image as it is now, i.e. the previous frame's.
+    pub fn encode_taa_seed(&self, encoder: &mut wgpu::CommandEncoder) {
+        if let Some((image, _)) = &self.taa_image {
+            encoder.copy_buffer_to_buffer(image, 0, &self.taa_bufs[1 - self.taa_idx], 0, image.size());
+        }
+    }
+
+    /// Temporal anti-aliasing of the attached image, in place. Uses the cameras of the
+    /// `encode_reproject` or `encode_transition` call in the same command encoder.
+    pub fn encode_taa(&mut self, encoder: &mut wgpu::CommandEncoder, queue: &wgpu::Queue) {
+        let Some((image, bind_groups)) = &self.taa_image else { return };
+        self.dispatch_banded(encoder, queue, &self.taa_pipeline, &bind_groups[self.taa_idx], "taa", None);
+        encoder.copy_buffer_to_buffer(&self.taa_bufs[self.taa_idx], 0, image, 0, image.size());
+        self.taa_idx = 1 - self.taa_idx;
     }
 
     #[cfg(test)]

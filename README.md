@@ -432,6 +432,22 @@ When the denoiser is enabled (`F` or `--denoise atrous`) and temporal accumulati
 4. **EMA accumulation & variance guidance.** Valid history blends with current-frame samples using `alpha = max(1 / len, alpha_min)` (`alpha_min = 0.12`, `max_history_len = 32`), tracking temporal luminance moments `(m1, m2)`. Disoccluded pixels (`len == 1`) fall back to the 3×3 bilateral spatial variance; short histories (`len < 4`) blend spatial and temporal variance; longer histories pass `temp_var / min(eff_n, 4.0)` into `GpuDenoiser` (`variance_is_ready = true`). An optional 3×3 bilateral neighborhood color clamp (`clamp_sigma` in `TemporalConfig`, `0.0` by default) is also available: clamping reduces ghosting on moving specular/shadow boundaries at the trade-off of reintroducing higher 1-spp spatial variance into diffuse/indirect illumination.
 5. **Seamless stop transition.** Before the first camera move after stationary frames, `seed_history` snapshots the accumulated `accum_buf` into `history_prev`. When the camera stops moving, `accum_buf` accumulates unbiased samples in place (`1, 2, ... spp`) while `transition_still` smoothly cross-fades from the end-of-motion history into `accum_buf` over `1..15` spp, handing off completely to direct unbiased `GpuDenoiser(accum_buf)` at `16 spp`. Both `GpuTemporal` passes support horizontal banded dispatch (`row_offset`) for large frames (up to 4K) within WebGPU limits.
 
+6. **Reflections slide.** A glossy reflection is not painted on: as the view turns by an angle θ, it moves over the surface. History on glossy metal and glass is therefore limited to as many frames as keep the reflected direction within half the reflection lobe (`slide` in `temporal.wgsl`; the first hit's roughness travels in the fraction of its mesh id).
+7. **Temporal anti-aliasing.** A pixel on an outline hits another surface every frame, so per-surface history never builds up there. A last pass (`resolve_taa`) averages the finished image instead: Catmull-Rom history lookup along the motion of the frontmost surface nearby, clamped to nearby colours.
+
+Steps 6 and 7 together, as RMSE of the displayed image against 2048-spp frames of the same camera path (874×492, 1 spp/frame, fast orbit of about 2° per frame):
+
+| Scene | Before | After | On edges, before | after |
+|---|---:|---:|---:|---:|
+| Sports Car | 0.121 | **0.046** | 0.200 | **0.139** |
+| Dragon | 0.043 | **0.032** | 0.086 | **0.067** |
+| Playground | 0.040 | **0.031** | 0.121 | **0.097** |
+| Breakfast Room | 0.059 | **0.051** | 0.109 | **0.087** |
+| Lost Empire | 0.073 | **0.064** | 0.100 | **0.087** |
+| Materials | 0.034 | **0.030** | 0.106 | **0.073** |
+
+Reference frames come from `view --headless --flythrough --reference-spp N`.
+
 #### Measured motion RMSE & pass cost (`1280×720`, `1 spp/frame`)
 
 Measured via `view --headless --width 1280 --height 720 --denoise atrous --fixed-spp 1` on **AMD Radeon RX 9070 XT (Vulkan RADV)** across a 30-frame scripted camera move, comparing every moving frame (`frames 1..29` on `cornell`/`cornell-mesh`/`demo` vs. 1024-spp unbiased references; 15 evenly spaced moving frames on `breakfast_room` vs. 512-spp unbiased references) in linear HDR space:

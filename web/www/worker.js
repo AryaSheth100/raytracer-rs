@@ -6,7 +6,7 @@ self.onmessage = async (event) => {
   const msg = event.data;
   try {
     if (msg.type === "init") {
-      await init(msg.wasmUrl);
+      await init({ module_or_path: msg.wasmUrl });
       init_panic_hook();
       worker = new CpuWorker();
       self.postMessage({ type: "ready", workerId: msg.workerId });

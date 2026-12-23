@@ -191,7 +191,7 @@ async function runOne(step) {
 }
 
 async function main() {
-  await init("./pkg/raytracer_web_bg.wasm");
+  await init({ module_or_path: "./pkg/raytracer_web_bg.wasm" });
   init_panic_hook();
 
   state = load();

@@ -638,6 +638,7 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
     let mut out_dir_opt: Option<String> = None;
     let mut pfm_out: Option<PathBuf> = None;
     let mut pfm_dir: Option<PathBuf> = None;
+    let mut reference_spp = 0u32;
 
     let mut i = 0;
     while i < argv.len() {
@@ -726,6 +727,7 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
             "--script" => script = Some(PathBuf::from(val)),
             "--out-dir" => out_dir_opt = Some(val.clone()),
             "--pfm-out" => pfm_out = Some(PathBuf::from(val)),
+            "--reference-spp" => reference_spp = val.parse().expect("reference-spp must be a number"),
             "--pfm-dir" => pfm_dir = Some(PathBuf::from(val)),
             other => panic!("unknown view flag {other}"),
         }
@@ -749,7 +751,7 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
         let _ = (
             depth, scene_name, scene_file, spheres, integrator, env, env_intensity, no_dof,
             denoise, temporal, restir, exposure_ev, fixed_spp, max_spp, frames, script, flythrough,
-            out_dir_opt, pfm_out, pfm_dir, aspect_ratio,
+            out_dir_opt, pfm_out, pfm_dir, reference_spp, aspect_ratio,
         );
         eprintln!(
             "error: GPU backend is required for `view`. Rebuild with `--features viewer` (or `--features gpu` for `--headless`)."
@@ -798,6 +800,7 @@ fn run_view_subcommand(argv: &[String]) -> std::io::Result<()> {
                 out_dir,
                 pfm_out,
                 pfm_dir,
+                reference_spp,
             };
             run_headless(&scene, &cam, w as u32, h as u32, config, &opts)
                 .unwrap_or_else(|e| {

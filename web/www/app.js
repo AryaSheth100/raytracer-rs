@@ -529,7 +529,7 @@ async function main() {
     : "default";
   els.envSelect.value = initialEnv;
 
-  await Promise.all([init(WASM_URL), loadManifest(), loadFileList()]);
+  await Promise.all([init({ module_or_path: WASM_URL }), loadManifest(), loadFileList()]);
   init_panic_hook();
   const traversalName = params.get("traversal") in TRAVERSAL_MODES ? params.get("traversal") : "threaded";
   set_gpu_traversal(TRAVERSAL_MODES[traversalName]);

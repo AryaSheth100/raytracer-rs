@@ -166,6 +166,8 @@ pub struct ViewerApp {
     prev_camera: Camera,
     history_valid: bool,
     in_temporal_motion: bool,
+    /// The denoiser's output holds the previous frame.
+    denoised_last_frame: bool,
     timestamps: Option<TimestampProfiler>,
     stats_slots: [ReadbackSlot; 2],
     frame_index: usize,
@@ -283,7 +285,8 @@ impl ViewerApp {
 
         let denoiser = GpuDenoiser::new(renderer.device(), width, height);
         let denoise_target = denoiser.create_target(renderer.device(), renderer.accum_buffer());
-        let temporal = GpuTemporal::new(renderer.device(), width, height, renderer.accum_buffer());
+        let mut temporal = GpuTemporal::new(renderer.device(), width, height, renderer.accum_buffer());
+        temporal.attach_image(renderer.device(), renderer.accum_buffer(), denoiser.output_buffer());
         let temporal_denoise_target =
             denoiser.create_target(renderer.device(), temporal.temporal_accum_buffer());
         let display = DisplayPipeline::new(
@@ -329,6 +332,7 @@ impl ViewerApp {
             prev_camera: *initial_camera,
             history_valid: false,
             in_temporal_motion: false,
+            denoised_last_frame: false,
             timestamps,
             stats_slots,
             frame_index: 0,
@@ -680,6 +684,11 @@ impl ViewerApp {
             height,
             self.renderer.accum_buffer(),
         );
+        self.temporal.attach_image(
+            self.renderer.device(),
+            self.renderer.accum_buffer(),
+            self.denoiser.output_buffer(),
+        );
         self.temporal_denoise_target = self
             .denoiser
             .create_target(self.renderer.device(), self.temporal.temporal_accum_buffer());
@@ -886,6 +895,9 @@ impl ViewerApp {
             self.last_total_rays = 0;
         } else if just_reset {
             if temporal_active && (self.history_valid || prev_samples > 0) {
+                if !self.in_temporal_motion && self.denoised_last_frame {
+                    self.temporal.encode_taa_seed(&mut encoder);
+                }
                 if !self.history_valid || (!self.in_temporal_motion && prev_samples >= 8) {
                     self.temporal.encode_seed(
                         &mut encoder,
@@ -914,10 +926,9 @@ impl ViewerApp {
             self.last_total_rays = 0;
         }
         if hard_reset || just_reset {
-            // The camera (or nothing) moved: the normal sequence. The scene moved while the
-            // camera may be still: repeating the same random numbers every frame would leave
-            // the same noise in place no matter how many frames the history averages.
-            let seed = if scene_moved { (self.generation as u32).wrapping_mul(4096) } else { 0 };
+            // In motion, repeating the same random numbers every frame would leave the same
+            // noise in place no matter how many frames the history averages.
+            let seed = if scene_moved || self.in_temporal_motion { (self.generation as u32).wrapping_mul(4096) } else { 0 };
             self.renderer.set_frame_seed(seed);
             self.renderer.set_indirect_clamp(denoiser_on.then_some(INDIRECT_CLAMP));
         }
@@ -1091,7 +1102,11 @@ impl ViewerApp {
                     ts_denoise_writes,
                 );
             }
+            if temporal_ran {
+                self.temporal.encode_taa(&mut encoder, self.renderer.queue());
+            }
         }
+        self.denoised_last_frame = denoiser_on;
 
         self.display.encode(
             &mut encoder,

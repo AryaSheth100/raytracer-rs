@@ -895,6 +895,10 @@ struct SurfaceMat {
     dispersion: f32,
 };
 
+fn rough_param(sp: SurfaceMat) -> f32 {
+    return select(sp.albedo_param.w, sp.param2, sp.mat_type == MAT_DIELECTRIC);
+}
+
 fn bsdf_is_delta(sp: SurfaceMat) -> bool {
     if (sp.mat_type == MAT_METAL) {
         return sp.albedo_param.w < DELTA_ROUGHNESS;
@@ -1882,7 +1886,9 @@ fn trace_path(
             aov_albedo = aov_throughput * rgb_albedo;
             aov_normal = normal;
             aov_depth = aov_dist;
-            aov_mesh_id = select(hit_mesh_id, 0.5, aov_hit_delta);
+            // The fraction says how glossy the surface is (see `lobe_width` in temporal.wgsl).
+            let gloss = select(0.0, clamp(0.25 - 0.25 * rough_param(sp), 0.0, 0.2), sp.mat_type != MAT_LAMBERTIAN);
+            aov_mesh_id = select(hit_mesh_id + gloss, 0.5, aov_hit_delta);
             aov_recorded = true;
         }
 
