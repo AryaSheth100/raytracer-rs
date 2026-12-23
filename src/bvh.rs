@@ -541,6 +541,28 @@ impl Bvh {
         }
     }
 
+    /// Call `f` with the primitive positions (see `order`) of every leaf whose box the ray meets
+    /// before the distance `f` returned last.
+    pub fn visit_leaves(&self, ray: &Ray, t_min: f64, mut t_max: f64, mut f: impl FnMut(std::ops::Range<usize>) -> f64) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let inv = Vec3::new(1.0 / ray.dir.x, 1.0 / ray.dir.y, 1.0 / ray.dir.z);
+        let mut stack = vec![0usize];
+        while let Some(i) = stack.pop() {
+            if !self.nodes[i].bounds().hit(ray.origin, inv, t_min, t_max) {
+                continue;
+            }
+            match self.nodes[i] {
+                Node::Leaf { start, count, .. } => t_max = f(start..start + count),
+                Node::Inner { left, right, axis: a, .. } => {
+                    // The nearer child is visited first.
+                    stack.extend(if axis(ray.dir, a) > 0.0 { [right, left] } else { [left, right] });
+                }
+            }
+        }
+    }
+
     /// The tree without its boxes, one byte per node in depth-first order: the number of
     /// primitives of a leaf, or `INNER | split axis`. Together with the primitives in leaf
     /// order this is enough to restore it with `from_topology`. `None` if a leaf is too big.

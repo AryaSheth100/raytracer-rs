@@ -584,6 +584,8 @@ pub struct Scene {
     /// Spheres may move and change at runtime: they are kept out of the BVH (see
     /// `into_dynamic`).
     pub dynamic: bool,
+    /// Movable meshes; their triangles come last.
+    pub props: Vec<crate::props::Prop>,
     pub sky: bool,
     pub env: Option<Arc<EnvMap>>,
     pub env_intensity: f64,
@@ -706,6 +708,7 @@ impl Scene {
             fog: None,
             spectral: false,
             dynamic: false,
+            props: Vec::new(),
             sky,
             env: None,
             env_intensity: 1.0,
@@ -718,11 +721,42 @@ impl Scene {
         }
     }
 
+    /// The same scene with a BVH over everything, props included. They can't move any more then.
+    pub fn rebuilt(self, accel: AccelMode) -> Scene {
+        if matches!(accel, AccelMode::None) {
+            return self;
+        }
+        let base = Scene::with_prims(
+            self.spheres,
+            self.tri_geoms,
+            self.tri_attribs,
+            self.textures,
+            self.texture_paths,
+            self.sky,
+            accel,
+        );
+        Scene {
+            texture_bumps: self.texture_bumps,
+            fog: self.fog,
+            spectral: self.spectral,
+            env: self.env,
+            env_intensity: self.env_intensity,
+            integrator: self.integrator,
+            ..base
+        }
+    }
+
     /// Make the spheres movable: the BVH2 is built over the triangles only and the spheres
     /// are handled separately, so moving them never touches the (possibly huge) mesh BVH.
-    pub fn into_dynamic(self) -> Scene {
+    pub fn into_dynamic(mut self) -> Scene {
+        // Building a BVH has reordered the triangles: props are then part of the static mesh.
+        if !matches!(self.accel, Accel::None) {
+            self.props.clear();
+        }
+        let n = self.static_tris();
+        let (prop_geoms, prop_attribs) = (self.tri_geoms.split_off(n), self.tri_attribs.split_off(n));
         let mode = if self.tri_geoms.is_empty() { AccelMode::None } else { AccelMode::Bvh2 };
-        let base = Scene::with_sorted_prims(
+        let mut base = Scene::with_sorted_prims(
             Vec::new(),
             self.tri_geoms,
             self.tri_attribs,
@@ -732,7 +766,10 @@ impl Scene {
             mode,
             self.mesh_topology,
         );
+        base.tri_geoms.extend(prop_geoms);
+        base.tri_attribs.extend(prop_attribs);
         let mut scene = Scene {
+            props: self.props,
             spheres: self.spheres,
             texture_bumps: self.texture_bumps,
             fog: self.fog,
@@ -902,7 +939,10 @@ impl Scene {
 
     /// Dynamic scenes: triangles through the BVH, spheres (a few hundred at most) directly.
     fn hit_dynamic(&self, ray: &Ray, t_min: f64, t_max: f64, ignore_prim: u32) -> Option<Hit> {
-        let mut best = if self.tri_geoms.is_empty() { None } else { self.hit_accel(ray, t_min, t_max, ignore_prim) };
+        let mut best = if self.static_tris() == 0 { None } else { self.hit_accel(ray, t_min, t_max, ignore_prim) };
+        if !self.props.is_empty() {
+            best = self.hit_props(ray, t_min, best.as_ref().map_or(t_max, |h| h.t), ignore_prim).or(best);
+        }
         let mut closest = best.as_ref().map_or(t_max, |h| h.t);
         let mut sphere = None;
         for (i, s) in self.spheres.iter().enumerate() {
@@ -963,8 +1003,13 @@ impl Scene {
         {
             return true;
         }
-        if self.dynamic && self.tri_geoms.is_empty() {
-            return false;
+        if self.dynamic {
+            if self.props_occlude(ray, t_min, t_max, [ignore1, ignore2]) {
+                return true;
+            }
+            if self.static_tris() == 0 {
+                return false;
+            }
         }
         match &self.accel {
             Accel::Bvh4(b) => b.occluded(
@@ -2536,7 +2581,22 @@ pub fn playground_scene(accel: AccelMode) -> Scene {
     ball(0.4, 0.22, 2.9, 0.22, matte(0.9, 0.9, 0.9));
     ball(4.2, 0.35, -1.6, 0.35, lamp(8.0, 2.2, 5.0));
     ball(-4.4, 0.4, -2.0, 0.4, matte(0.6, 0.2, 0.7));
-    Scene::with_prims(spheres, geoms, attribs, Vec::new(), Vec::new(), true, accel)
+
+    use crate::rigid::{Pose, Rotation};
+    use crate::shapes::{rounded_cube, torus, torus_knot};
+    let place = |x: f64, y: f64, z: f64, axis: Vec3, degrees: f64| Pose {
+        pos: Point::new(x, y, z),
+        rot: Rotation::about(axis, degrees.to_radians()),
+    };
+    let (up, side) = (Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+    let cube = |m: Material| rounded_cube(0.3, 0.06, m);
+    Scene::with_prims(spheres, geoms, attribs, Vec::new(), Vec::new(), true, AccelMode::None)
+        .with_prop(torus_knot(0.6, 0.12, metal(1.0, 0.71, 0.29, 0.12)), place(1.0, 0.655, 3.35, side, 80.0))
+        .with_prop(torus(0.5, 0.09, glass), place(2.1, 0.09, 2.3, up, 0.0))
+        .with_prop(cube(matte(0.1, 0.5, 0.55)), place(-3.35, 0.3, 2.6, up, 20.0))
+        .with_prop(cube(matte(0.93, 0.9, 0.84)), place(-2.6, 0.3, 3.2, up, -12.0))
+        .with_prop(cube(metal(0.95, 0.6, 0.45, 0.2)), place(-2.95, 0.9, 2.9, up, 38.0))
+        .rebuilt(accel)
 }
 
 pub fn playground_camera(aspect: f64) -> Camera {

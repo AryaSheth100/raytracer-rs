@@ -413,6 +413,12 @@ impl MaterialTable {
         }
     }
 
+    /// A new record, even if there is an equal one.
+    fn add(&mut self, a: &crate::scene::TriAttrib) -> u32 {
+        self.data.extend(encode_material(a.material, a.tex_id, 0.0));
+        (self.data.len() / 2 - 1) as u32
+    }
+
     fn intern(&mut self, a: &crate::scene::TriAttrib, light_prob: f32) -> u32 {
         if matches!(a.material, Material::Emissive { .. }) {
             let id = (self.data.len() / 2) as u32;
@@ -519,7 +525,7 @@ fn build_gpu_lights(
 /// Flatten the scene and its BVH2 for the GPU. With `dynamic`, spheres keep their scene
 /// order and stay out of the nodes: they live in the dynamic region (`DynamicRegion`).
 fn flatten_scene_bvh(scene: &Scene, dynamic: bool) -> FlattenedBvh {
-    if scene.tri_geoms.is_empty() && (scene.spheres.is_empty() || dynamic) {
+    if scene.static_tris() == 0 && scene.props.is_empty() && (scene.spheres.is_empty() || dynamic) {
         let mut spheres: Vec<GpuSphere> = scene.spheres.iter().map(GpuSphere::from).collect();
         let identity: Vec<u32> = (0..spheres.len() as u32).collect();
         let lights = build_gpu_lights(scene, &identity, &[], &mut spheres, &[]);
@@ -577,6 +583,17 @@ fn flatten_scene_bvh(scene: &Scene, dynamic: bool) -> FlattenedBvh {
     }
 
     if dynamic {
+        // Props follow the static triangles, in their own leaf order. Each has a material
+        // record of its own, by which the temporal denoiser recognises it.
+        for p in &scene.props {
+            let mat_id = mat_table.add(&scene.tri_attribs[p.tris.start]);
+            for ti in p.tris.clone() {
+                orig_to_gpu_tri[ti] = tri_geoms.len() as u32;
+                let (tg, ta) = pack_tri(&scene.tri_geoms[ti], &scene.tri_attribs[ti], mat_id);
+                tri_geoms.push(tg);
+                tri_attribs.push(ta);
+            }
+        }
         spheres = scene.spheres.iter().map(GpuSphere::from).collect();
         orig_to_gpu_sphere = (0..spheres.len() as u32).collect();
     }
@@ -1101,6 +1118,58 @@ struct DynamicRegion {
     /// Scene triangle index -> GPU triangle index, and GPU triangle -> material record.
     tri_order: Vec<u32>,
     tri_material: Vec<u32>,
+    props: Vec<PropRegion>,
+    /// Byte offset of the threaded list.
+    base_offset: u64,
+}
+
+/// A prop's part of the threaded list: its BVH as built once, with boxes that are recomputed
+/// around the triangles wherever they are now.
+struct PropRegion {
+    first_tri: u32,
+    first_entry: u32,
+    /// Leaf reference and miss link of every entry. BVH nodes are stored depth first, so node
+    /// i is entry i and a subtree ends where the next one starts.
+    links: Vec<(u32, u32)>,
+}
+
+impl PropRegion {
+    fn new(prop: &crate::props::Prop, first_tri: u32, first_entry: u32) -> Self {
+        let nodes = prop.bvh.nodes();
+        let mut links = vec![(0u32, 0u32); nodes.len()];
+        for i in (0..nodes.len()).rev() {
+            links[i] = match nodes[i] {
+                BvhNode::Leaf { start, count, .. } => {
+                    assert!(count <= 8, "prop BVH leaf too large");
+                    let leaf = LEAF_BIT | LEAF_TRI_BIT | (count as u32 - 1) << 26 | (first_tri + start as u32);
+                    (leaf, first_entry + i as u32 + 1)
+                }
+                BvhNode::Inner { right, .. } => (0, links[right].1),
+            };
+        }
+        Self { first_tri, first_entry, links }
+    }
+
+    fn entries(&self, scene: &Scene, prop: &crate::props::Prop) -> Vec<ThreadEntry> {
+        let nodes = prop.bvh.nodes();
+        let mut boxes = vec![Aabb::EMPTY; nodes.len()];
+        for i in (0..nodes.len()).rev() {
+            boxes[i] = match nodes[i] {
+                BvhNode::Leaf { start, count, .. } => scene.tri_geoms[prop.tris.start + start..][..count]
+                    .iter()
+                    .fold(Aabb::EMPTY, |b, g| b.union(Aabb::of_triangle(g))),
+                BvhNode::Inner { left, right, .. } => boxes[left].union(boxes[right]),
+            };
+        }
+        boxes
+            .iter()
+            .zip(&self.links)
+            .map(|(b, &(leaf, miss))| {
+                let (bmin, bmax) = aabb_to_f32_conservative(*b);
+                ThreadEntry { bmin, leaf, bmax, miss }
+            })
+            .collect()
+    }
 }
 
 fn tri_bounds(scene: &Scene) -> ([f32; 3], [f32; 3]) {
@@ -1575,10 +1644,18 @@ impl GpuRenderer {
                 let first_entry = threaded.len() as u32;
                 let max_spheres = flat.spheres.len() + DYNAMIC_SPHERE_HEADROOM;
                 threaded.extend(sphere_entries(&scene.spheres, first_entry, max_spheres));
+                let mut props = Vec::new();
+                for p in &scene.props {
+                    let region = PropRegion::new(p, flat.tri_order[p.tris.start], threaded.len() as u32);
+                    threaded.extend(region.entries(scene, p));
+                    props.push(region);
+                }
                 // Only tested for "empty" and "single leaf" in threaded mode; it is neither.
                 bvh_root = 0;
                 dynamic_region = Some(DynamicRegion {
                     first_entry,
+                    props,
+                    base_offset: threaded_base as u64 * 64,
                     byte_offset: threaded_base as u64 * 64 + first_entry as u64 * 32,
                     max_spheres,
                     max_lights: flat.lights.len() + DYNAMIC_SPHERE_HEADROOM + flat.spheres.len(),
@@ -1693,10 +1770,18 @@ impl GpuRenderer {
                 let first_entry = threaded.len() as u32;
                 let max_spheres = flat.spheres.len() + DYNAMIC_SPHERE_HEADROOM;
                 threaded.extend(sphere_entries(&scene.spheres, first_entry, max_spheres));
+                let mut props = Vec::new();
+                for p in &scene.props {
+                    let region = PropRegion::new(p, flat.tri_order[p.tris.start], threaded.len() as u32);
+                    threaded.extend(region.entries(scene, p));
+                    props.push(region);
+                }
                 // Only tested for "empty" and "single leaf" in threaded mode; it is neither.
                 bvh_root = 0;
                 dynamic_region = Some(DynamicRegion {
                     first_entry,
+                    props,
+                    base_offset: threaded_base as u64 * 64,
                     byte_offset: threaded_base as u64 * 64 + first_entry as u64 * 32,
                     max_spheres,
                     max_lights: flat.lights.len() + DYNAMIC_SPHERE_HEADROOM + flat.spheres.len(),
@@ -2503,6 +2588,42 @@ impl GpuRenderer {
             self.queue.write_buffer(nodes, d.byte_offset, bytemuck::cast_slice(&bytes));
         }
         self.uniforms.sphere_count = n as u32;
+    }
+
+    /// Upload the triangles and boxes of the props that moved.
+    pub fn update_props(&mut self, scene: &Scene, moved: &[usize]) {
+        let (Some(d), Some(nodes)) = (&self.dynamic, &self.nodes_buf) else { return };
+        for &i in moved {
+            let (prop, region) = (&scene.props[i], &d.props[i]);
+            let entries = region.entries(scene, prop);
+            let offset = d.base_offset + region.first_entry as u64 * 32;
+            self.queue.write_buffer(nodes, offset, bytemuck::cast_slice(&entries));
+            let (geoms, attribs): (Vec<_>, Vec<_>) = prop
+                .tris
+                .clone()
+                .map(|t| {
+                    let mat = d.tri_material[region.first_tri as usize + t - prop.tris.start];
+                    pack_tri(&scene.tri_geoms[t], &scene.tri_attribs[t], mat)
+                })
+                .unzip();
+            let first = region.first_tri as u64;
+            self.queue.write_buffer(
+                &self.tri_geoms_buf,
+                first * std::mem::size_of::<GpuTriGeom>() as u64,
+                bytemuck::cast_slice(&geoms),
+            );
+            self.queue.write_buffer(
+                &self.tri_attribs_buf,
+                first * std::mem::size_of::<GpuTriAttrib>() as u64,
+                bytemuck::cast_slice(&attribs),
+            );
+        }
+    }
+
+    /// The material record of a prop, which is also its mesh id in the denoiser.
+    pub fn prop_material(&self, i: usize) -> Option<u32> {
+        let d = self.dynamic.as_ref()?;
+        d.props.get(i).map(|p| d.tri_material[p.first_tri as usize])
     }
 
     /// Upload lights and the light-selection probabilities stored with emissive surfaces.
@@ -4546,6 +4667,42 @@ mod tests {
             / (3 * a.len()) as f64;
         println!("{label}: rmse {:.6}", mse.sqrt());
         assert!(mse.sqrt() < 0.004, "{label}: rmse {}", mse.sqrt());
+    }
+
+    /// Moving props at runtime gives the image of a scene that was built that way.
+    #[test]
+    fn moved_props_match_a_fresh_scene() {
+        use crate::rigid::{Pose, Rotation};
+        let scene = || crate::scene::playground_scene(AccelMode::None);
+        let cam = crate::scene::playground_camera(96.0 / 54.0);
+        let pose = |i: usize| Pose {
+            pos: Point::new(i as f64 - 1.0, 1.0 + 0.3 * i as f64, 3.2),
+            rot: Rotation::about(Vec3::new(0.6, 0.0, 0.8), 0.9 + i as f64),
+        };
+        let mut fresh = scene();
+        (0..fresh.props.len()).for_each(|i| fresh.move_prop(i, pose(i)));
+        let mut moved = scene().into_dynamic();
+        let all: Vec<usize> = (0..moved.props.len()).collect();
+        assert_eq!(all.len(), 5);
+
+        // CPU: the same hits through the props' own BVHs as through one over everything.
+        let start = scene().into_dynamic();
+        all.iter().for_each(|&i| moved.move_prop(i, pose(i)));
+        let fixed = fresh.rebuilt(AccelMode::Bvh2);
+        let mut rng = Rng::new(5);
+        for _ in 0..4000 {
+            let ray = cam.ray(rng.range(0.0, 1.0), rng.range(0.0, 1.0), &mut rng);
+            let t = |s: &Scene| s.hit_ignoring(&ray, 1e-4, f64::INFINITY, u32::MAX).map(|h| h.t);
+            assert_eq!(t(&fixed), t(&moved));
+            assert_eq!(
+                fixed.occluded(&ray, 1e-4, 9.0, u32::MAX, u32::MAX),
+                moved.occluded(&ray, 1e-4, 9.0, u32::MAX, u32::MAX)
+            );
+        }
+
+        let Some(a) = threaded_render(&fixed, &cam, |_| {}) else { return };
+        let b = threaded_render(&start, &cam, |r| r.update_props(&moved, &all)).unwrap();
+        assert_same_image("moved props", &a, &b);
     }
 
     /// The dynamic sphere region renders the same image as one BVH over everything: sphere
