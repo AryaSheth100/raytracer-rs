@@ -13,6 +13,7 @@ pub mod obj;
 pub mod parallel;
 pub mod paths;
 pub mod physics;
+pub mod rigid;
 pub mod restir;
 pub mod rng;
 pub mod rtscene;
