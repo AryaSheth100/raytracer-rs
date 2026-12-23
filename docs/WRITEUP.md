@@ -173,7 +173,7 @@ difference ≤ 1.5·10⁻⁴). On a hall lit by hundreds of small lights:
 ReSTIR **halves the error per sample**, but its extra passes make a frame **about 2× as
 expensive** (5.4 vs 2.7 ms), so at equal time it only **breaks even** on this GPU, and in the
 offline renderer MIS wins (RMSE 0.105 vs 0.148). It ships switched off, with those numbers in
-the README. Shaving the fixed passes (fusing them, reusing visibility) is what would make it
+[the details](DETAILS.md). Shaving the fixed passes (fusing them, reusing visibility) is what would make it
 pay off.
 
 ## 11. Fog, light shafts and tinted glass
@@ -235,7 +235,7 @@ numerically integrated spectral reference instead.
 - **A 220× speed-up that wasn't.** Measured by relative MSE, hardware RT + denoising + Sobol
   sampling reached equal quality 220× sooner on the dragon. A handful of firefly pixels
   dominated that metric; on the displayed image the gain is 13× at best, and at high quality
-  the denoiser loses. The README reports the stricter numbers (13–61× at best per scene).
+  the denoiser loses. [The details](DETAILS.md) report the stricter numbers (13–61× at best per scene).
 - **Benchmarks across sessions.** The same commit measured 3–5% apart on different days, so
   every comparison table is re-measured in one session at one commit.
 

@@ -148,7 +148,7 @@ export function setupTour({ viewer, load, preload, restore, fps }) {
       layer.classList.add("dark");
       setCaption("");
       await sleep(380);
-      if (active() && (await load("playground"))) finish("Your turn: grab a ball and throw it");
+      if (active() && (await load("playground"))) finish("Your turn: grab something and throw it");
     }
   }
 
