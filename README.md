@@ -468,7 +468,7 @@ The [`web/`](web/) workspace crate compiles the exact same `ViewerApp`, `GpuRend
 - **Measured `web/dist/` sizes** (`./scripts/build_web.sh` with `[profile.wasm-release]`):
   - `pkg/raytracer_web_bg.wasm`: **776.4 KiB** raw (**249.1 KiB** gzipped)
   - `scenes/*.rtscene` (7 bundles): **0.19 MiB** (`mori_knob`) to **13.24 MiB** (`living_room`)
-  - `assets/bunny.rtmesh` (72,027 vertices, 144,046 triangles): **3.30 MiB** raw (**1.69 MiB** gzipped)
+  - `scenes/bunny.rtscene` (144,046 triangles, BVH included): **2.15 MiB**
   - 4× 1k Poly Haven `.hdr` maps: **1.37–1.87 MiB** raw each
   - Total static bundle (`web/dist/`): **42.90 MiB** raw (**37.81 MiB** gzipped; lazy-loaded on demand)
 - **Normal and bump mapping**: glTF `normalTexture` (tangent-space, OpenGL convention, `scale`) and OBJ `map_bump`/`bump` height maps (`-bm` strength) or `norm` normal maps, on CPU and GPU. Tangents come from each triangle's position and UV derivatives (no stored tangents). The bump is attached to the material's base texture and packed into a spare word of the GPU material record. Data textures are re-encoded from the sRGB atlas *before* bilinear blending, so CPU and GPU agree (statistical parity tests for normal and height maps, plus a test that the bump visibly changes the GPU image). Sponza now uses its 10 height maps, and dropped glTF models their normal maps.
