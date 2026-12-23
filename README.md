@@ -725,7 +725,7 @@ validation/convergence.py # naive/nee/mis log-log convergence sweep & docs/conve
 validation/eval_denoise.py # 1/4/16/64 spp denoising eval, equal-quality speedup, 1280x720 timings & docs/denoise_comparison.jpg
 assets/                 # CC0 Poly Haven 1k HDRI (venice_sunset_1k.hdr); downloaded OBJ/PNG/HDR assets ignored by git
 scripts/fetch_assets.sh # downloads all showcase scenes + Poly Haven HDRIs into assets/ and converts JPG textures for native loading
-scripts/obj_to_rtmesh.py # converts Wavefront .obj to compact binary RTM1 mesh for the web bundle
+scripts/obj_to_rtmesh.py # converts Wavefront .obj to compact binary RTM1 mesh (loads faster than OBJ)
 scripts/build_web_scenes.py # downloads missing assets with retries and packs compact .rtscene (RTS1) web bundles + manifest.json
 scripts/build_web.sh    # builds raytracer-web wasm + bindings + .rtscene bundles into web/dist/ and reports sizes
 scripts/bench_scaling.sh # thread-scaling benchmark (1..32 threads, markdown table)
