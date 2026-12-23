@@ -58,7 +58,7 @@ fi
 cp "${ROOT_DIR}/web/www/index.html" "${DIST_DIR}/"
 cp "${ROOT_DIR}/web/www/style.css" "${DIST_DIR}/"
 cp "${ROOT_DIR}/web/www/app.js" "${DIST_DIR}/"
-cp "${ROOT_DIR}/web/www/ui.js" "${ROOT_DIR}/web/www/play.js" "${DIST_DIR}/"
+cp "${ROOT_DIR}/web/www/ui.js" "${ROOT_DIR}/web/www/play.js" "${ROOT_DIR}/web/www/explain.js" "${ROOT_DIR}/web/www/tour.js" "${DIST_DIR}/"
 cp "${ROOT_DIR}/web/www/worker.js" "${DIST_DIR}/"
 cp "${ROOT_DIR}/web/www/diag.html" "${DIST_DIR}/"
 cp "${ROOT_DIR}/web/www/diag.js" "${DIST_DIR}/"

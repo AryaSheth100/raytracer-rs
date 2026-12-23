@@ -22,7 +22,7 @@ function formatHour(h) {
 // Scenes lit by the physical sky from the start, and their hour (PLAYGROUND_HOUR in scene.rs).
 const SCENE_HOUR = { playground: 16.4 };
 
-export function setupPlay({ viewer, canvas, clickSelects, reloadScene, sceneSky, showToast }) {
+export function setupPlay({ viewer, canvas, clickSelects, reloadScene, sceneSky, showToast, onClick }) {
   const editor = $("object-editor");
   const kinds = [...$("editor-kind").querySelectorAll("button")];
   const skyToggle = $("sky-toggle");
@@ -97,17 +97,20 @@ export function setupPlay({ viewer, canvas, clickSelects, reloadScene, sceneSky,
       if (v && skyToggle.checked) v.set_time_of_day(parseFloat(timeSlider.value));
     });
   }
+  let skyFromScene = false; // on because of the scene, not the user: ends with the scene
   /// A scene that comes with the physical sky shows its hour in the controls.
   function syncSky() {
     const hour = SCENE_HOUR[sceneSky()];
     if (hour === undefined || skyOff) return;
     skyToggle.checked = true;
+    skyFromScene = true;
     timeSlider.value = String(hour);
     $("time-value").textContent = formatHour(hour);
     $("time-group").classList.remove("disabled");
   }
   let skyOff = false; // switched off by the user for this scene
   skyToggle.addEventListener("change", () => {
+    skyFromScene = false;
     applySky();
     skyOff = !skyToggle.checked;
     if (skyOff) reloadScene();
@@ -175,6 +178,7 @@ export function setupPlay({ viewer, canvas, clickSelects, reloadScene, sceneSky,
       if (holding) {
         viewer()?.release();
       } else if (!moved && clickSelects() && interactive()) {
+        if (onClick(p)) return;
         const info = pick(p, true);
         if (info) openEditor(info);
         else closeEditor();
@@ -204,8 +208,12 @@ export function setupPlay({ viewer, canvas, clickSelects, reloadScene, sceneSky,
       press = null;
       closeEditor();
       refresh();
-      if (SCENE_HOUR[sceneSky()] !== undefined && !skyOff) syncSky();
-      else applySky();
+      if (SCENE_HOUR[sceneSky()] !== undefined && !skyOff) {
+        syncSky();
+      } else {
+        if (skyFromScene) skyToggle.checked = skyFromScene = false;
+        applySky();
+      }
     },
     timeOfDay: () => (skyToggle.checked ? parseFloat(timeSlider.value) : null),
     setTimeOfDay(h) {

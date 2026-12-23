@@ -3,11 +3,14 @@
 
 use crate::bsdf::Material;
 use crate::hdr::EnvMap;
+use crate::paths::{LightPath, PathEnd};
 use crate::physics::{Body, Held, World};
+use crate::rng::Rng;
 use crate::bvh::PRIM_TRI_BIT;
-use crate::scene::{Camera, Ray, Scene, Sphere};
+use crate::scene::{Camera, Scene, Sphere};
 use crate::vec3::{Color, Point, Vec3};
 use crate::viewer::app::ViewerApp;
+pub use crate::viewer::interact_geometry::{project_segment, view_ray};
 
 /// What the pointer is over.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -37,26 +40,8 @@ pub struct Interaction {
     next_recycled: usize,
     max_spheres: usize,
     spawned: u32,
-}
-
-/// Ray through image position `(x, y)` in `[0, 1]`, y down (pinhole, no lens blur).
-pub fn view_ray(cam: &Camera, x: f64, y: f64) -> Ray {
-    let dir = cam.lower_left + cam.horizontal * x + cam.vertical * (1.0 - y) - cam.origin;
-    Ray { origin: cam.origin, dir: dir.unit() }
-}
-
-/// Image position `(x, y)` in `[0, 1]` of a world point, or `None` behind the camera.
-pub fn project(cam: &Camera, p: Point) -> Option<(f64, f64)> {
-    let centre = cam.lower_left + cam.horizontal * 0.5 + cam.vertical * 0.5 - cam.origin;
-    let d = p - cam.origin;
-    let k = d.dot(centre) / centre.dot(centre);
-    if k <= 1e-6 {
-        return None;
-    }
-    let q = d / k - centre;
-    let x = 0.5 + q.dot(cam.horizontal) / cam.horizontal.dot(cam.horizontal);
-    let y = 0.5 + q.dot(cam.vertical) / cam.vertical.dot(cam.vertical);
-    Some((x, 1.0 - y))
+    /// Light paths on display.
+    paths: Vec<LightPath>,
 }
 
 impl Interaction {
@@ -73,6 +58,7 @@ impl Interaction {
             next_recycled: n,
             max_spheres: max_spheres.max(n),
             spawned: 0,
+            paths: Vec::new(),
         }
     }
 
@@ -248,6 +234,60 @@ impl Interaction {
         self.scene.rebuild_lights();
         app.apply_scene_edit(&self.scene, edited_tri);
         true
+    }
+
+    /// Record `count` paths through image position `(x, y)`; returns them.
+    pub fn trace_paths(&mut self, cam: &Camera, x: f64, y: f64, count: u32, depth: u32) -> &[LightPath] {
+        let ray = view_ray(cam, x, y);
+        let (lo, hi) = self.scene.default_fog_bounds();
+        let escape = (hi - lo).length() * 0.4;
+        let mut rng = Rng::new(u64::from(x.to_bits() as u32 ^ (y.to_bits() >> 20) as u32) + 1);
+        self.paths = (0..count).map(|_| self.scene.record_path(&ray, depth, escape, &mut rng)).collect();
+        &self.paths
+    }
+
+    pub fn clear_paths(&mut self) {
+        self.paths.clear();
+    }
+
+    /// The recorded paths as seen by `cam`: per visible segment
+    /// `[path, start, end, x0, y0, x1, y1, r, g, b, outcome]`, where `start`/`end` are
+    /// distances along the path as a fraction of the longest path, colours are display values
+    /// and `outcome` is 0 (found no light), 1 (sky), 2 (lamp) or 3 (a shadow ray that reached
+    /// a light).
+    pub fn project_paths(&self, cam: &Camera) -> Vec<f32> {
+        let lengths = |p: &LightPath| p.points.windows(2).map(|w| (w[1] - w[0]).length()).collect::<Vec<_>>();
+        let longest = self.paths.iter().map(|p| lengths(p).iter().sum::<f64>()).fold(1e-9, f64::max);
+        let mut out = Vec::new();
+        for (i, p) in self.paths.iter().enumerate() {
+            let outcome = match p.end {
+                PathEnd::Lost if p.found_light() => 2.0,
+                PathEnd::Lost => 0.0,
+                PathEnd::Sky => 1.0,
+                PathEnd::Light => 2.0,
+            };
+            let mut along = 0.0;
+            let mut reached = vec![0.0; p.points.len()];
+            for (k, (w, len)) in p.points.windows(2).zip(lengths(p)).enumerate() {
+                let (start, end) = (along / longest, (along + len) / longest);
+                along += len;
+                reached[k + 1] = along / longest;
+                // The first segment starts at the camera itself: nothing to see until the
+                // camera has moved away from where the path was recorded.
+                if let Some([a, b]) = project_segment(cam, w[0], w[1]) {
+                    let t = p.tint[k];
+                    let peak = t.x.max(t.y).max(t.z).max(1e-6);
+                    let c = (t / peak) * (0.35 + 0.65 * peak.min(1.0));
+                    out.extend([i as f64, start, end, a.0, a.1, b.0, b.1, c.x.sqrt(), c.y.sqrt(), c.z.sqrt(), outcome].map(|v| v as f32));
+                }
+            }
+            for &(k, q) in &p.light_samples {
+                if let Some([a, b]) = project_segment(cam, p.points[k], q) {
+                    out.extend([i as f64, reached[k], reached[k] + 0.05, a.0, a.1, b.0, b.1, 1.0, 0.86, 0.45, 3.0].map(|v| v as f32));
+                }
+            }
+        }
+        out
     }
 
     /// Take the scene back, e.g. to rebuild the viewer with a new environment.

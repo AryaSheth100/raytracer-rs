@@ -10,7 +10,8 @@ struct DisplayUniforms {
     exposure_ev: f32,
     tonemap_mode: u32, // 0 = ACES, 1 = Reinhard, 2 = Clamp
     encode_srgb: u32,  // 1 = apply sRGB OETF (linear target format), 0 = target is *Srgb
-    _pad: u32,
+    // Columns left of this show the plain image instead of the denoised one (0 = off).
+    raw_columns: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: DisplayUniforms;
@@ -59,7 +60,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let idx = py * params.width + px;
 
     var linear_rgb: vec3<f32>;
-    if (params.use_denoised != 0u) {
+    if (params.use_denoised != 0u && px >= params.raw_columns) {
         linear_rgb = denoise_buf[idx].xyz;
     } else {
         linear_rgb = accum_buf[idx * 3u].xyz / f32(params.sample_count);

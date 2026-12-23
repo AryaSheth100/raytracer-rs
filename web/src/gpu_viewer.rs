@@ -2,7 +2,7 @@ use crate::input::{map_dom_key, map_dom_mouse_button};
 use crate::scenes::{build_scene, integrator_name, parse_integrator};
 use crate::FrameStats;
 use raytracer_rs::scene::AccelMode;
-use raytracer_rs::viewer::app::{ViewerApp, ViewerConfig};
+use raytracer_rs::viewer::app::{Split, ViewerApp, ViewerConfig};
 use raytracer_rs::bsdf::Material;
 use raytracer_rs::gpu::TraversalMode;
 use raytracer_rs::scene::Scene;
@@ -68,6 +68,8 @@ pub struct WebGpuViewer {
     app: ViewerApp,
     /// CPU side of the scene: picking, physics and edits.
     interaction: Interaction,
+    /// Before/after comparison, kept across scene switches.
+    split: Option<(Split, f64)>,
     /// The last thing picked with `pick` (what `edit_selected` changes).
     selected: Option<Target>,
     width: u32,
@@ -261,6 +263,7 @@ impl WebGpuViewer {
             adapter_name,
             app,
             interaction,
+            split: None,
             selected: None,
             width: w,
             height: h,
@@ -436,6 +439,7 @@ impl WebGpuViewer {
         .map_err(|e| JsValue::from_str(&e))?;
         self.interaction = Interaction::new(scene, self.app.renderer().max_spheres());
         self.selected = None;
+        self.app.set_split(self.split);
         self.app.set_target_spp(self.target_spp);
         if self.fog.0 > 0.0 {
             self.app.set_fog(self.fog.0, self.fog.1, FOG_ALBEDO);
@@ -508,6 +512,39 @@ impl WebGpuViewer {
         }
     }
 
+    /// Record light paths through image position `(x, y)`. Returns
+    /// `[paths, paths that found light, average bounces]`.
+    pub fn show_paths(&mut self, x: f64, y: f64, count: u32) -> Vec<f64> {
+        let depth = self.max_depth;
+        let paths = self.interaction.trace_paths(&self.app.camera(), x, y, count.min(256), depth);
+        let bounces: usize = paths.iter().map(|p| p.points.len().saturating_sub(2)).sum();
+        vec![
+            paths.len() as f64,
+            paths.iter().filter(|p| p.found_light()).count() as f64,
+            bounces as f64 / paths.len().max(1) as f64,
+        ]
+    }
+
+    pub fn clear_paths(&mut self) {
+        self.interaction.clear_paths();
+    }
+
+    /// The recorded paths from the current camera (see `Interaction::project_paths`).
+    pub fn path_segments(&self) -> Vec<f32> {
+        self.interaction.project_paths(&self.app.camera())
+    }
+
+    /// Before/after comparison: `mode` is "denoiser", "bounces" or "" (off); `x` (0..1) is
+    /// the divider; `depth` is the left side's bounce limit in "bounces" mode.
+    pub fn set_split(&mut self, mode: &str, x: f64, depth: u32) {
+        self.split = match mode {
+            "denoiser" => Some((Split::Denoiser, x)),
+            "bounces" => Some((Split::Bounces(depth.max(1)), x)),
+            _ => None,
+        };
+        self.app.set_split(self.split);
+    }
+
     /// True while physics is moving something.
     pub fn is_moving(&self) -> bool {
         self.interaction.is_moving()
@@ -555,6 +592,7 @@ impl WebGpuViewer {
         )
         .map_err(|e| JsValue::from_str(&e))?;
         self.app.set_camera_state(&state);
+        self.app.set_split(self.split);
         self.app.set_target_spp(self.target_spp);
         if self.fog.0 > 0.0 {
             self.app.set_fog(self.fog.0, self.fog.1, FOG_ALBEDO);

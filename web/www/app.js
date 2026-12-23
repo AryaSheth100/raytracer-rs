@@ -4,7 +4,9 @@ import init, {
   init_panic_hook,
   set_gpu_traversal,
 } from "./pkg/raytracer_web.js";
+import { setupExplain } from "./explain.js";
 import { setupPlay } from "./play.js";
+import { setupTour } from "./tour.js";
 
 // GPU BVH traversal: threaded (stackless) by default on the web. The stack traversal hung
 // AMD RDNA4 GPUs under Chrome's D3D12 backend; threaded has no arrays and a loop that
@@ -456,11 +458,11 @@ function formatDistance(d) {
 }
 
 let toastTimer = 0;
-function showToast(text) {
+function showToast(text, ms = 1600) {
   els.toast.textContent = text;
   els.toast.classList.add("show");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => els.toast.classList.remove("show"), 1600);
+  toastTimer = setTimeout(() => els.toast.classList.remove("show"), ms);
 }
 const MAX_FIT_WIDTH = 3840;
 const CPU_MAX_PIXELS = 1920 * 1080;
@@ -549,7 +551,7 @@ async function main() {
   const forceCpu = params.get("backend") === "cpu";
   const initialScene = els.sceneSelect.querySelector(`option[value="${params.get("scene")}"]`)
     ? params.get("scene")
-    : "demo";
+    : forceCpu || !navigator.gpu || gpuLostBefore() ? "demo" : "playground";
   els.sceneSelect.value = initialScene;
   const initialEnv = els.envSelect.querySelector(`option[value="${params.get("env")}"]`)
     ? params.get("env")
@@ -914,6 +916,18 @@ async function main() {
     // Without the physical sky, the playground falls back to the plain analytic one.
     reloadScene: () => switchSceneOrEnv(activeSceneId, activeSceneId === "playground" ? "sky" : els.envSelect.value, true),
     sceneSky: () => (activeEnvChoice === "default" ? activeSceneId : ""),
+    showToast,
+    onClick: (p) => explain.click(p),
+  });
+  const explain = setupExplain({
+    viewer: () => (backendMode === "webgpu" && !sceneSwitching ? gpuViewer : null),
+    canvas: () => els.canvas,
+    bounces: () => els.bouncesSlider.value,
+    ensureDenoiser: () => {
+      if (els.denoiseToggle.checked) return;
+      els.denoiseToggle.checked = true;
+      els.denoiseToggle.dispatchEvent(new Event("change"));
+    },
     showToast,
   });
   bindInputListeners(els.canvas);
@@ -1292,7 +1306,6 @@ async function main() {
       }
       activeSceneId = nextScene;
       activeEnvChoice = nextEnv;
-      play.sceneChanged();
       syncDofFromScene();
     } catch (err) {
       console.error("Failed to switch scene:", err);
@@ -1302,6 +1315,8 @@ async function main() {
     } finally {
       sceneSwitching = false;
       setLoading(false);
+      play.sceneChanged();
+      explain.sceneChanged();
       if (backendMode === "cpu" && pendingWorkers === 0) {
         main._cpuHooks.dispatchCpuPass();
       }
@@ -1424,9 +1439,35 @@ async function main() {
     }
   }
 
+  const tour = setupTour({
+    viewer: () => (backendMode === "webgpu" && !sceneSwitching && !gpuViewer.is_device_lost() ? gpuViewer : null),
+    fps: () => parseFloat(els.statFps.textContent) || 60,
+    // Assets are cached, so fetching a stop's scene early makes its switch quick.
+    preload: (scene) => loadSceneAssets(scene, "default").catch(() => {}),
+    load: async (scene) => {
+      if (activeSceneId !== scene || activeEnvChoice !== "default") {
+        els.sceneSelect.value = scene;
+        els.envSelect.value = "default";
+        await switchSceneOrEnv(scene, "default", false);
+      }
+      return activeSceneId === scene;
+    },
+    restore: (message) => {
+      syncDofFromScene();
+      gpuViewer.set_exposure_ev(parseFloat(els.exposureSlider.value));
+      if (message) showToast(message, 5000);
+    },
+  });
+  // Autoplay only for someone who just opened the plain page: not from a shared link, not in
+  // safe mode, and not against a "reduce motion" preference.
+  const plainUrl = window.location.search === "" || window.location.search === "?tour=1";
+  const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (backendMode === "webgpu" && plainUrl && !safeMode && !calm) tour.play();
+
   let lastTs = performance.now();
   let gpuLostHandled = false;
   function frameLoop(now) {
+    explain.draw(now);
     const dtMs = Math.max(0.1, now - lastTs);
     lastTs = now;
 

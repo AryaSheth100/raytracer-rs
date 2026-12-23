@@ -197,6 +197,8 @@ pub struct ViewerApp {
     sync_timing: bool,
     /// Render-to-target: stop tracing once this many samples per pixel are accumulated.
     target_spp: Option<u32>,
+    /// Before/after comparison and the divider's position (0..1).
+    split: Option<(Split, f64)>,
     /// Spheres moved since the last frame: use the shorter, clamped temporal history.
     scene_moved: bool,
     /// The scene's default fog box (fog is set later by optical depth).
@@ -234,6 +236,19 @@ fn cameras_equal(a: &Camera, b: &Camera) -> bool {
         && (a.vfov_deg - b.vfov_deg).abs() < 1e-9
         && (a.aspect - b.aspect).abs() < 1e-9
         && (a.aperture - b.aperture).abs() < 1e-9
+}
+
+/// What the two halves of a before/after comparison show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Split {
+    /// Left: the plain image. Right: denoised.
+    Denoiser,
+    /// Left: at most this many bounces. Right: the normal limit.
+    Bounces(u32),
+}
+
+fn split_column(x: f64, width: u32) -> u32 {
+    (x.clamp(0.0, 1.0) * width as f64).round() as u32
 }
 
 impl ViewerApp {
@@ -325,6 +340,7 @@ impl ViewerApp {
             win_secs: 0.0,
             sync_timing: false,
             target_spp: None,
+            split: None,
             scene_moved: false,
             fog_bounds: scene.default_fog_bounds(),
             focus_pick: None,
@@ -438,6 +454,19 @@ impl ViewerApp {
         self.logic.pacer.max_spp_per_frame = max_spp;
         if let Some(fixed) = self.logic.pacer.fixed_spp {
             self.logic.pacer.fixed_spp = Some(fixed.min(max_spp));
+        }
+    }
+
+    /// Show a before/after comparison with the divider at `x` (0..1), or none.
+    pub fn set_split(&mut self, split: Option<(Split, f64)>) {
+        let restart = matches!(split, Some((Split::Bounces(_), _))) || matches!(self.split, Some((Split::Bounces(_), _)));
+        if restart && split != self.split {
+            self.logic.needs_reset = true;
+        }
+        self.split = split;
+        match split {
+            Some((Split::Bounces(depth), x)) => self.renderer.set_depth_split(split_column(x, self.width), depth),
+            _ => self.renderer.set_depth_split(0, 1),
         }
     }
 
@@ -624,6 +653,7 @@ impl ViewerApp {
         self.height = height;
         self.logic.camera.set_aspect(width as f64 / height as f64);
         self.renderer.resize(width, height);
+        self.set_split(self.split);
         self.denoiser = GpuDenoiser::new(self.renderer.device(), width, height);
         self.denoise_target = self
             .denoiser
@@ -1056,6 +1086,10 @@ impl ViewerApp {
             denoiser_on,
             self.logic.exposure_ev,
             self.logic.tonemap_mode,
+            match self.split {
+                Some((Split::Denoiser, x)) => split_column(x, self.width),
+                _ => 0,
+            },
         );
 
         let mut copy_ts = false;

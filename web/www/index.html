@@ -26,6 +26,10 @@
       </div>
       <div class="toolbar-trailing">
         <span id="adapter-info" class="adapter-info"></span>
+        <button id="tour-btn" class="toolbar-button" type="button" hidden>
+          <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path fill="currentColor" d="M3 1.8v12.4c0 .8.9 1.3 1.6.8l9-6.2c.6-.4.6-1.2 0-1.6l-9-6.2C3.9.5 3 1 3 1.8Z"/></svg>
+          <span>Tour</span>
+        </button>
         <a class="toolbar-button" href="https://github.com/AryaSheth100/raytracer-rs" target="_blank"
            rel="noopener noreferrer">
           <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38v-1.33c-2.23.48-2.7-1.07-2.7-1.07-.36-.93-.89-1.17-.89-1.17-.73-.5.05-.49.05-.49.8.06 1.23.83 1.23.83.72 1.22 1.87.87 2.33.66.07-.52.28-.87.5-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
@@ -46,6 +50,19 @@
           </div>
         </div>
         <div id="focus-reticle" class="focus-reticle" aria-hidden="true"></div>
+        <!-- Light paths of a clicked pixel, and the before/after divider (explain.js) -->
+        <canvas id="path-overlay" class="path-overlay hidden" aria-hidden="true"></canvas>
+        <div id="path-info" class="path-info hidden" role="status"></div>
+        <div id="split-divider" class="split-divider hidden" role="separator" aria-label="Drag to compare">
+          <span id="split-left" class="split-label split-label-left"></span>
+          <span id="split-right" class="split-label split-label-right"></span>
+        </div>
+        <!-- Guided tour (tour.js) -->
+        <div id="tour" class="tour hidden">
+          <p id="tour-caption" class="tour-caption" aria-live="polite"></p>
+          <div id="tour-dots" class="tour-dots" aria-hidden="true"></div>
+          <span class="tour-hint">Click or press any key to take over</span>
+        </div>
         <!-- Object editor: appears when an object in the image is clicked -->
         <div id="object-editor" class="object-editor hidden" role="dialog" aria-label="Edit object">
           <div class="editor-head">
@@ -151,6 +168,27 @@
             </div>
           </div>
           <p class="group-footer" id="play-hint">Drag any ball to pick it up and let go to throw it. Click an object to change its material.</p>
+        </section>
+
+        <section class="group" id="explain-group">
+          <h2 class="group-header">How It Works</h2>
+          <div class="group-card">
+            <div class="row">
+              <label for="paths-toggle">Show Light Paths</label>
+              <input type="checkbox" id="paths-toggle" class="switch" role="switch" />
+            </div>
+            <div class="row row-stacked">
+              <label for="compare-select">Compare</label>
+              <div class="popup">
+                <select id="compare-select">
+                  <option value="" selected>Off</option>
+                  <option value="denoiser">Raw Samples vs Denoised</option>
+                  <option value="bounces">Direct Light vs Many Bounces</option>
+                </select>
+              </div>
+            </div>
+          </div>
+          <p class="group-footer">Click a pixel to see the paths its light took: solid lines are bounces, dashed lines are shadow rays that reached a light. Then drag to look at them from the side.</p>
         </section>
 
         <section class="group">

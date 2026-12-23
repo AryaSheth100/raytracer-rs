@@ -74,7 +74,15 @@ struct Uniforms {
     fog_albedo: vec4<f32>,
     fog_min: vec4<f32>,
     fog_max: vec4<f32>,
+    // Columns left of `split_x` trace at most `split_depth` bounces (0 = off).
+    split_x: u32,
+    split_depth: u32,
+    _split_pad0: u32,
+    _split_pad1: u32,
 };
+
+// Bounce limit of the current pixel.
+var<private> path_depth: u32 = 0u;
 
 struct Sphere {
     center_radius: vec4<f32>,
@@ -1712,7 +1720,7 @@ fn trace_path(
         return TraceResult(background(cur_dir), vec3<f32>(0.5), vec3<f32>(0.0, 1.0, 0.0), 1.0, 0.0);
     }
 
-    for (var bounce: u32 = 0u; bounce < params.max_depth; bounce = bounce + 1u) {
+    for (var bounce: u32 = 0u; bounce < path_depth; bounce = bounce + 1u) {
         if (QMC && qmc_on) {
             *rng = QMC_PATH_BASE + bounce * QMC_DIMS_PER_BOUNCE;
         }
@@ -1749,7 +1757,7 @@ fn trace_path(
                     if (params.integrator != INT_NAIVE) {
                         radiance = radiance + throughput * medium_nee(p, cur_dir, rng, ray_count);
                     }
-                    if (bounce + 1u == params.max_depth) {
+                    if (bounce + 1u == path_depth) {
                         break;
                     }
                     let hs_dir = hg_sample(cur_dir, params.fog_params.y, rng);
@@ -1975,7 +1983,7 @@ fn trace_path(
             }
         }
 
-        if (bounce + 1u == params.max_depth) {
+        if (bounce + 1u == path_depth) {
             break;
         }
 
@@ -2053,6 +2061,7 @@ fn main(
         && params.light_count > 0u;
 
     if (px < params.width && py < params.height) {
+        path_depth = select(params.max_depth, params.split_depth, px < params.split_x);
         let pixel_idx = py * params.width + px;
         let acc_base = pixel_idx * 3u;
         let denom_w = f32(params.width);

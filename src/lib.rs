@@ -10,6 +10,7 @@ pub mod image;
 pub mod json;
 pub mod gltf;
 pub mod obj;
+pub mod paths;
 pub mod physics;
 pub mod restir;
 pub mod rng;

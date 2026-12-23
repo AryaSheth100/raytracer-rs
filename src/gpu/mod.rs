@@ -71,6 +71,9 @@ struct GpuUniforms {
     fog_albedo: [f32; 4],
     fog_min: [f32; 4],
     fog_max: [f32; 4],
+    split_x: u32,
+    split_depth: u32,
+    _split_pad: [u32; 2],
 }
 
 /// Insert `const HAS_FOG: bool` into generated WGSL, after any leading `enable` directives
@@ -1859,6 +1862,9 @@ impl GpuRenderer {
             fog_albedo: fog_uniforms(scene.fog)[1],
             fog_min: fog_uniforms(scene.fog)[2],
             fog_max: fog_uniforms(scene.fog)[3],
+            split_x: 0,
+            split_depth: 0,
+            _split_pad: [0; 2],
         };
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2426,6 +2432,12 @@ impl GpuRenderer {
         self.uniforms.cam_vertical = cam_fields[3];
         self.uniforms.cam_u = cam_fields[4];
         self.uniforms.cam_v = cam_fields[5];
+    }
+
+    /// Trace at most `depth` bounces in the image columns left of `x` (`x` = 0: off).
+    pub fn set_depth_split(&mut self, x: u32, depth: u32) {
+        self.uniforms.split_x = x;
+        self.uniforms.split_depth = depth.max(1);
     }
 
     /// Decorrelate the frames of a moving scene (0 = the normal sequence). Set with a reset.

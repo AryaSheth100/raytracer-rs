@@ -13,7 +13,7 @@ struct DisplayUniforms {
     exposure_ev: f32,
     tonemap_mode: u32,
     encode_srgb: u32,
-    _pad: u32,
+    raw_columns: u32,
 }
 
 fn is_srgb_format(f: wgpu::TextureFormat) -> bool {
@@ -185,6 +185,7 @@ impl DisplayPipeline {
         use_denoised: bool,
         exposure_ev: f32,
         tonemap_mode: TonemapMode,
+        raw_columns: u32,
     ) {
         let u = DisplayUniforms {
             width,
@@ -194,7 +195,7 @@ impl DisplayPipeline {
             exposure_ev,
             tonemap_mode: tonemap_mode.as_u32(),
             encode_srgb: u32::from(!self.target_is_srgb),
-            _pad: 0,
+            raw_columns,
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
 
