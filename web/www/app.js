@@ -4,6 +4,8 @@ import init, {
   init_panic_hook,
   set_gpu_traversal,
 } from "./pkg/raytracer_web.js";
+import { downloadAll, getAsset, loadFileList } from "./assets.js";
+import { createAutoScale } from "./autoscale.js";
 import { setupExplain } from "./explain.js";
 import { setupPlay } from "./play.js";
 import { setupTour } from "./tour.js";
@@ -14,7 +16,7 @@ import { setupTour } from "./tour.js";
 // Override with ?traversal=flat|stack|threaded.
 const TRAVERSAL_MODES = { stack: 0, flat: 1, threaded: 2 };
 
-const WASM_URL = "./pkg/raytracer_web_bg.wasm";
+const WASM_URL = "./pkg/raytracer_web_bg.wasm?v=__BUILD__";
 
 const els = {
   canvas: document.getElementById("rt-canvas"),
@@ -68,8 +70,6 @@ const els = {
   statRes: document.getElementById("stat-res"),
   statMode: document.getElementById("stat-mode"),
 };
-
-const assetCache = new Map();
 
 // Set when the WebGPU device is lost (e.g. the Windows GPU watchdog / TDR reset the
 // driver). Survives a reload of the same tab so the next load can explain what
@@ -185,7 +185,7 @@ function formatBytesMb(bytes) {
 
 async function loadManifest() {
   try {
-    const resp = await fetch("./scenes/manifest.json");
+    const resp = await fetch("./scenes/manifest.json?v=__BUILD__");
     if (!resp.ok) return;
     const list = await resp.json();
     for (const item of list) {
@@ -200,50 +200,33 @@ async function loadManifest() {
   }
 }
 
-async function fetchAssetBytes(url, label = "Downloading", expectedBytes = 0) {
-  if (assetCache.has(url)) {
-    return assetCache.get(url);
-  }
-  setLoading(true, `${label}…`, 0);
-  const resp = await fetch(url);
-  if (!resp.ok) {
-    throw new Error(`Failed to fetch ${url}: HTTP ${resp.status}`);
-  }
-  const headerLen = Number(resp.headers.get("content-length") || 0);
-  const total = headerLen > 0 ? headerLen : expectedBytes;
-
-  let buf;
-  if (resp.body && typeof resp.body.getReader === "function") {
-    const reader = resp.body.getReader();
-    const chunks = [];
-    let received = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      chunks.push(value);
-      received += value.byteLength;
-      if (total > 0) {
-        const pct = Math.min(100, Math.round((received / total) * 100));
-        setLoading(
-          true,
-          `${label}… ${formatBytesMb(received)} / ${formatBytesMb(total)} (${pct}%)`,
-          pct
-        );
-      } else {
-        setLoading(true, `${label}… ${formatBytesMb(received)}`, null);
-      }
-    }
-    buf = new Uint8Array(received);
-    let offset = 0;
-    for (const c of chunks) {
-      buf.set(c, offset);
-      offset += c.byteLength;
-    }
-  } else {
-    buf = new Uint8Array(await resp.arrayBuffer());
-  }
-  assetCache.set(url, buf);
-  return buf;
+/// A file's bytes, with the loading sheet if it has to be downloaded first.
+function fetchAssetBytes(url, label = "Downloading") {
+  return getAsset(url, (received, total) => {
+    const pct = total > 0 ? Math.min(100, Math.round((received / total) * 100)) : null;
+    const size = total > 0 ? `${formatBytesMb(received)} / ${formatBytesMb(total)}` : formatBytesMb(received);
+    setLoading(true, `${label}… ${size}`, pct);
+  });
+}
+/// Fetch every scene and environment ahead of time, showing progress in the Scene tab.
+async function downloadEverything() {
+  if (navigator.connection?.saveData) return; // the user asked for less traffic
+  const box = document.getElementById("preload");
+  const text = document.getElementById("preload-text");
+  const bar = document.getElementById("preload-bar");
+  const first = ["breakfast_room", "dragon"].flatMap((s) => {
+    const env = manifestMap.get(s)?.default_env ?? FALLBACK_DEFAULT_ENV[s];
+    return [`./scenes/${s}.rtscene`, `./assets/${env}`];
+  });
+  const ok = await downloadAll(first, ({ done, count, bytes, total }) => {
+    if (done < count) box.classList.remove("hidden");
+    text.textContent = `Downloading all scenes… ${formatBytesMb(bytes)} of ${formatBytesMb(total)}`;
+    bar.style.width = `${(100 * bytes) / total}%`;
+    box.dataset.done = String(done);
+  });
+  box.dataset.state = ok ? "ready" : "incomplete";
+  text.textContent = ok ? "All scenes and environments are ready" : "Some scenes will load when you open them";
+  setTimeout(() => box.classList.add("hidden"), 4000);
 }
 
 async function loadSceneAssets(sceneId, envChoice = "default") {
@@ -258,33 +241,21 @@ async function loadSceneAssets(sceneId, envChoice = "default") {
   } else if (!BUILTIN_NO_BUNDLE.has(sceneId)) {
     const meta = manifestMap.get(sceneId);
     const label = meta ? `Downloading ${meta.title}` : `Downloading ${sceneId}`;
-    rtsceneBytes = await fetchAssetBytes(
-      `./scenes/${sceneId}.rtscene`,
-      label,
-      meta?.bundle_bytes || 0
-    );
+    rtsceneBytes = await fetchAssetBytes(`./scenes/${sceneId}.rtscene`, label);
   }
   if (sceneId === "bunny") {
-    bunnyBytes = await fetchAssetBytes(
-      "./assets/bunny.rtmesh",
-      "Downloading Stanford Bunny mesh",
-      3_400_000
-    );
+    bunnyBytes = await fetchAssetBytes("./assets/bunny.rtmesh", "Downloading Stanford Bunny");
   }
 
   if (envChoice === "sky") {
     envOverride = "sky";
   } else if (envChoice && envChoice !== "default") {
     envOverride = "hdr";
-    hdrBytes = await fetchAssetBytes(`./assets/${envChoice}`, `Downloading ${envChoice}`, 1_600_000);
+    hdrBytes = await fetchAssetBytes(`./assets/${envChoice}`, "Downloading environment");
   } else {
     const defaultHdr = manifestMap.get(sceneId)?.default_env ?? FALLBACK_DEFAULT_ENV[sceneId] ?? null;
     if (defaultHdr) {
-      hdrBytes = await fetchAssetBytes(
-        `./assets/${defaultHdr}`,
-        `Downloading ${defaultHdr}`,
-        1_600_000
-      );
+      hdrBytes = await fetchAssetBytes(`./assets/${defaultHdr}`, "Downloading environment");
     }
   }
   return { hdrBytes, bunnyBytes, rtsceneBytes, envOverride };
@@ -481,13 +452,18 @@ function clampToLimits(w, h) {
   return { w: Math.max(160, Math.floor(w * f)), h: Math.max(90, Math.floor(h * f)) };
 }
 
+// Follows the GPU's speed when the resolution is "auto" (see autoscale.js).
+const autoScale = createAutoScale(() => main._applyResize?.());
+const fitsWindow = () => els.resSelect.value === "fit" || els.resSelect.value === "auto";
+
 function computeCanvasSize(scale) {
   const preset = parsePreset(els.resSelect.value);
   if (preset) return clampToLimits(preset.w, preset.h);
   const rect = els.viewportWrap.getBoundingClientRect();
   const dpr = Math.max(1, window.devicePixelRatio || 1);
   const cssW = Math.max(320, Math.round(rect.width || 960));
-  const baseW = Math.min(MAX_FIT_WIDTH, Math.round(cssW * dpr * scale));
+  const auto = els.resSelect.value === "auto" ? autoScale.factor : 1;
+  const baseW = Math.min(MAX_FIT_WIDTH, Math.round(cssW * dpr * scale * auto));
   return clampToLimits(Math.max(160, baseW), Math.max(90, Math.round((baseW * 9) / 16)));
 }
 
@@ -502,8 +478,8 @@ function refreshResolutionOptions(backendLabel) {
     opt.textContent = tooBig ? `${opt.dataset.label} (exceeds ${backendLabel} limit)` : opt.dataset.label;
   }
   if (els.resSelect.selectedOptions[0]?.disabled) els.resSelect.value = "fit";
-  els.scaleGroup.classList.toggle("disabled", els.resSelect.value !== "fit");
-  els.scaleSlider.disabled = els.resSelect.value !== "fit";
+  els.scaleGroup.classList.toggle("disabled", !fitsWindow());
+  els.scaleSlider.disabled = !fitsWindow();
 }
 
 function saveCanvasPng(canvas, sceneId, spp) {
@@ -558,7 +534,7 @@ async function main() {
     : "default";
   els.envSelect.value = initialEnv;
 
-  await Promise.all([init(WASM_URL), loadManifest()]);
+  await Promise.all([init(WASM_URL), loadManifest(), loadFileList()]);
   init_panic_hook();
   const traversalName = params.get("traversal") in TRAVERSAL_MODES ? params.get("traversal") : "threaded";
   set_gpu_traversal(TRAVERSAL_MODES[traversalName]);
@@ -691,7 +667,7 @@ async function main() {
     workers = await Promise.all(
       Array.from({ length: numWorkers }, (_, idx) => {
         return new Promise((resolve, reject) => {
-          const worker = new Worker("./worker.js", { type: "module" });
+          const worker = new Worker("./worker.js?v=__BUILD__", { type: "module" });
           const onMsg = (ev) => {
             if (ev.data.type === "ready") {
               worker.removeEventListener("message", onMsg);
@@ -982,8 +958,20 @@ async function main() {
     }
   }
 
+  main._applyResize = applyResize;
+  function syncAutoScale() {
+    autoScale.setEnabled(backendMode === "webgpu" && els.resSelect.value === "auto");
+  }
+  autoScale.setScene(activeSceneId, !manifestMap.has(activeSceneId) && activeSceneId !== "bunny");
+  syncAutoScale();
   window.addEventListener("resize", applyResize);
   applyResize();
+  for (const type of ["pointermove", "keydown"]) {
+    window.addEventListener(type, (e) => {
+      if (type === "keydown" ? !/^Key[WASDQEB]$/.test(e.code) : e.target !== els.canvas || e.buttons === 0) return;
+      autoScale.wake(performance.now());
+    }, { passive: true });
+  }
 
   // Rays per pixel: restore the saved choice, apply to the active backend.
   function applyRays(fromUser) {
@@ -1161,7 +1149,7 @@ async function main() {
     q.set("scene", activeSceneId);
     if (activeEnvChoice && activeEnvChoice !== "default") q.set("env", activeEnvChoice);
     q.set("res", els.resSelect.value);
-    if (els.resSelect.value === "fit") q.set("scale", els.scaleSlider.value);
+    if (fitsWindow()) q.set("scale", els.scaleSlider.value);
     q.set("rays", String(RAYS_STEPS[parseInt(els.raysSlider.value, 10)] ?? 0));
     q.set("bounces", els.bouncesSlider.value);
     q.set("int", els.integratorSelect.value);
@@ -1205,8 +1193,9 @@ async function main() {
     if (!safeMode) {
       try { localStorage.setItem(RES_KEY, els.resSelect.value); } catch (_) { /* ignore */ }
     }
-    els.scaleGroup.classList.toggle("disabled", els.resSelect.value !== "fit");
-    els.scaleSlider.disabled = els.resSelect.value !== "fit";
+    els.scaleGroup.classList.toggle("disabled", !fitsWindow());
+    els.scaleSlider.disabled = !fitsWindow();
+    syncAutoScale();
     applyResize();
   });
 
@@ -1317,6 +1306,8 @@ async function main() {
       setLoading(false);
       play.sceneChanged();
       explain.sceneChanged();
+      autoScale.setScene(activeSceneId, !manifestMap.has(activeSceneId) && activeSceneId !== "bunny");
+      applyResize();
       if (backendMode === "cpu" && pendingWorkers === 0) {
         main._cpuHooks.dispatchCpuPass();
       }
@@ -1420,7 +1411,7 @@ async function main() {
     }
     applyTarget();
     const scl = parseFloat(params0.get("scale"));
-    if (Number.isFinite(scl) && els.resSelect.value === "fit") {
+    if (Number.isFinite(scl) && fitsWindow()) {
       els.scaleSlider.value = String(Math.min(2, Math.max(0.25, scl)));
       els.scaleSlider.dispatchEvent(new Event("input"));
     }
@@ -1443,7 +1434,8 @@ async function main() {
     viewer: () => (backendMode === "webgpu" && !sceneSwitching && !gpuViewer.is_device_lost() ? gpuViewer : null),
     fps: () => parseFloat(els.statFps.textContent) || 60,
     // Assets are cached, so fetching a stop's scene early makes its switch quick.
-    preload: (scene) => loadSceneAssets(scene, "default").catch(() => {}),
+    // The background download fetches the tour's scenes first (see downloadEverything).
+    preload: () => {},
     load: async (scene) => {
       if (activeSceneId !== scene || activeEnvChoice !== "default") {
         els.sceneSelect.value = scene;
@@ -1463,13 +1455,25 @@ async function main() {
   const plainUrl = window.location.search === "" || window.location.search === "?tour=1";
   const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   if (backendMode === "webgpu" && plainUrl && !safeMode && !calm) tour.play();
+  downloadEverything();
 
   let lastTs = performance.now();
+  let lastDrawn = lastTs;
   let gpuLostHandled = false;
+  const intervals = []; // first display intervals, to learn the refresh rate
+  function learnRefreshRate(dt) {
+    if (intervals.length >= 60) return;
+    intervals.push(dt);
+    if (intervals.length < 60) return;
+    // The quick quarter: slow frames say nothing about the display.
+    const ms = [...intervals].sort((a, b) => a - b)[15];
+    if (ms > 3 && ms < 15.5) gpuViewer.set_target_frame_ms(Math.max(ms, 1000 / 144));
+  }
   function frameLoop(now) {
     explain.draw(now);
     const dtMs = Math.max(0.1, now - lastTs);
     lastTs = now;
+    if (backendMode === "webgpu") learnRefreshRate(dtMs);
 
     if (backendMode === "webgpu" && gpuViewer.is_device_lost()) {
       if (!gpuLostHandled) {
@@ -1493,6 +1497,8 @@ async function main() {
             pendingPngSave = false;
             saveCanvasPng(els.canvas, activeSceneId, stats.spp);
           }
+          autoScale.frame(stats, now - lastDrawn, now);
+          lastDrawn = now;
           stats.free();
         }
       } else {

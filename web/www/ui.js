@@ -40,6 +40,35 @@ if (select && segments.length) {
   });
 }
 
+// Settings tabs (one pane visible at a time); the open tab survives a reload.
+const TAB_KEY = "raytracer-rs:tab";
+const tabs = [...document.querySelectorAll('.tabs [role="tab"]')];
+function openTab(tab, focus) {
+  for (const t of tabs) {
+    const on = t === tab;
+    t.setAttribute("aria-selected", String(on));
+    t.tabIndex = on ? 0 : -1;
+    document.getElementById(t.getAttribute("aria-controls")).hidden = !on;
+  }
+  if (focus) tab.focus();
+  try { sessionStorage.setItem(TAB_KEY, tab.id); } catch (_) { /* ignore */ }
+}
+for (const [i, t] of tabs.entries()) {
+  t.addEventListener("click", () => openTab(t));
+  t.addEventListener("keydown", (e) => {
+    const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+    if (!step) return;
+    e.preventDefault();
+    e.stopPropagation();
+    openTab(tabs[(i + step + tabs.length) % tabs.length], true);
+  });
+}
+if (tabs.length) {
+  let saved = null;
+  try { saved = sessionStorage.getItem(TAB_KEY); } catch (_) { /* ignore */ }
+  openTab(tabs.find((t) => t.id === saved) ?? tabs[0]);
+}
+
 let lastIntegrator = null;
 const lastFrac = new Map();
 

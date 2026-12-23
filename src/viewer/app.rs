@@ -69,6 +69,8 @@ struct ReadbackSlot {
     ready: Arc<AtomicBool>,
     restir_pair: Option<usize>,
     trace_pair: Option<usize>,
+    /// Samples traced in the frame this slot timed.
+    trace_spp: u32,
     temporal_pair: Option<usize>,
     denoise_pair: Option<usize>,
     dt_secs: f64,
@@ -91,6 +93,7 @@ impl ReadbackSlot {
             ready: Arc::new(AtomicBool::new(false)),
             restir_pair: None,
             trace_pair: None,
+            trace_spp: 1,
             temporal_pair: None,
             denoise_pair: None,
             dt_secs: 0.0,
@@ -172,6 +175,7 @@ pub struct ViewerApp {
     ema_mrays: f64,
     last_gpu_restir_ms: Option<f64>,
     last_gpu_trace_ms: Option<f64>,
+    last_trace_ms_per_sample: Option<f64>,
     last_gpu_temporal_ms: Option<f64>,
     last_gpu_denoise_ms: Option<f64>,
     /// Frames submitted to the GPU whose work has not completed yet (decremented by
@@ -350,6 +354,7 @@ impl ViewerApp {
             focus_slot_pixel: (0, 0),
             last_gpu_restir_ms: None,
             last_gpu_trace_ms: None,
+            last_trace_ms_per_sample: None,
             last_gpu_temporal_ms: None,
             last_gpu_denoise_ms: None,
         })
@@ -446,6 +451,17 @@ impl ViewerApp {
     /// Current fixed samples per frame (`None` = adaptive).
     pub fn fixed_spp(&self) -> Option<u32> {
         self.logic.pacer.fixed_spp
+    }
+
+    /// GPU time of one sample per pixel. Timings arrive a frame or two late, so this divides
+    /// by the sample count of the frame that was timed.
+    pub fn trace_ms_per_sample(&self) -> Option<f64> {
+        self.last_trace_ms_per_sample
+    }
+
+    /// Frame time to aim for when choosing samples per frame (the display's refresh interval).
+    pub fn set_target_frame_ms(&mut self, ms: f64) {
+        self.logic.pacer.target_frame_ms = ms.clamp(4.0, 50.0);
     }
 
     /// Cap the adaptive samples-per-frame (e.g. lower on the web or in safe mode).
@@ -654,11 +670,11 @@ impl ViewerApp {
         self.logic.camera.set_aspect(width as f64 / height as f64);
         self.renderer.resize(width, height);
         self.set_split(self.split);
-        self.denoiser = GpuDenoiser::new(self.renderer.device(), width, height);
+        self.denoiser = self.denoiser.resized(self.renderer.device(), width, height);
         self.denoise_target = self
             .denoiser
             .create_target(self.renderer.device(), self.renderer.accum_buffer());
-        self.temporal = GpuTemporal::new(
+        self.temporal = self.temporal.resized(
             self.renderer.device(),
             width,
             height,
@@ -731,6 +747,7 @@ impl ViewerApp {
                             if words[p + 1] >= words[p] {
                                 let ns = (words[p + 1] - words[p]) as f64 * ts.period_ns;
                                 self.last_gpu_trace_ms = Some(ns * 1e-6);
+                                self.last_trace_ms_per_sample = Some(ns * 1e-6 / slot.trace_spp.max(1) as f64);
                             }
                         } else {
                             self.last_gpu_trace_ms = None;
@@ -1105,6 +1122,7 @@ impl ViewerApp {
                 );
                 ts.slots[slot_idx].restir_pair = restir_pair;
                 ts.slots[slot_idx].trace_pair = trace_pair;
+                ts.slots[slot_idx].trace_spp = spp_this_frame;
                 ts.slots[slot_idx].temporal_pair = temporal_pair;
                 ts.slots[slot_idx].denoise_pair = denoise_pair;
                 copy_ts = true;

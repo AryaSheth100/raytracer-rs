@@ -11,7 +11,17 @@ struct BvhNode {
     _pad1: u32,
 };
 
-@group(0) @binding(1) var<storage, read> bvh_nodes: array<BvhNode>;
+@group(0) @binding(1) var<storage, read> bvh_nodes: array<vec4<f32>>;
+
+// Nodes are stored as plain vec4s so that a threaded entry (half a node) loads only its own
+// 32 bytes; browsers' shader compilers do not trim unused struct members.
+fn node_at(i: u32) -> BvhNode {
+    let a = bvh_nodes[i * 4u];
+    let b = bvh_nodes[i * 4u + 1u];
+    let c = bvh_nodes[i * 4u + 2u];
+    let d = bvh_nodes[i * 4u + 3u];
+    return BvhNode(a.xyz, bitcast<u32>(a.w), b.xyz, bitcast<u32>(b.w), c.xyz, bitcast<u32>(c.w), d.xyz, bitcast<u32>(d.w));
+}
 // [0 .. prim_order_offset): BvhLeaf pairs (start, count); [prim_order_offset ..): prim_order
 @group(0) @binding(2) var<storage, read> bvh_indices: array<u32>;
 
@@ -176,7 +186,7 @@ fn hit_scene_spheres(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max: 
         if (visits > NODE_COUNT) {
             break;
         }
-        let node = bvh_nodes[cur];
+        let node = node_at(cur);
         let t_l = hit_aabb(node.left_min, node.left_max, origin, inv_dir, t_min, closest);
         let t_r = hit_aabb(node.right_min, node.right_max, origin, inv_dir, t_min, closest);
 
@@ -273,7 +283,7 @@ fn hit_scene_mixed(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max: f3
         if (visits > NODE_COUNT) {
             break;
         }
-        let node = bvh_nodes[cur];
+        let node = node_at(cur);
         let t_l = hit_aabb(node.left_min, node.left_max, origin, inv_dir, t_min, closest);
         let t_r = hit_aabb(node.right_min, node.right_max, origin, inv_dir, t_min, closest);
 
@@ -363,11 +373,23 @@ struct ThreadEntry {
 
 // Two 32-byte entries are packed per 64-byte BvhNode, appended after the regular nodes.
 fn threaded_entry(i: u32) -> ThreadEntry {
-    let n = bvh_nodes[THREADED_BASE + (i >> 1u)];
-    if ((i & 1u) == 0u) {
-        return ThreadEntry(n.left_min, n.left_child, n.left_max, n.right_child);
+    let a = bvh_nodes[THREADED_BASE * 4u + i * 2u];
+    let b = bvh_nodes[THREADED_BASE * 4u + i * 2u + 1u];
+    return ThreadEntry(a.xyz, bitcast<u32>(a.w), b.xyz, bitcast<u32>(b.w));
+}
+
+// The static tree is stored once per main ray direction (+x, -x, +y, -y, +z, -z), each list
+// visiting the nearer child first, so rays find close hits early and skip more boxes. All
+// lists lead on to the dynamic spheres (if any) at the end.
+fn threaded_start(d: vec3<f32>) -> u32 {
+    let a = abs(d);
+    var order = select(4u, 5u, d.z < 0.0);
+    if (a.x >= a.y && a.x >= a.z) {
+        order = select(0u, 1u, d.x < 0.0);
+    } else if (a.y >= a.z) {
+        order = select(2u, 3u, d.y < 0.0);
     }
-    return ThreadEntry(n.right_min, n._pad0, n.right_max, n._pad1);
+    return order * params.threaded_stride;
 }
 
 fn hit_spheres_threaded(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max: f32, ignore_idx: u32) -> Hit {
@@ -381,9 +403,9 @@ fn hit_spheres_threaded(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_ma
         return Hit(closest, best_idx, 0.0, 0.0);
     }
     let inv_dir = safe_inv_dir(unit_dir);
-    var i: u32 = 0u;
+    var i: u32 = threaded_start(unit_dir);
     loop {
-        if (i >= THREADED_COUNT) {
+        if (i >= params.threaded_count) {
             break;
         }
         let e = threaded_entry(i);
@@ -415,9 +437,9 @@ fn hit_mixed_threaded(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max:
         return Hit(closest, best_prim, best_b0, best_b1);
     }
     let inv_dir = safe_inv_dir(unit_dir);
-    var i: u32 = 0u;
+    var i: u32 = threaded_start(unit_dir);
     loop {
-        if (i >= THREADED_COUNT) {
+        if (i >= params.threaded_count) {
             break;
         }
         let e = threaded_entry(i);
@@ -449,7 +471,7 @@ fn occluded_threaded(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max: 
     let inv_dir = safe_inv_dir(unit_dir);
     var i: u32 = 0u;
     loop {
-        if (i >= THREADED_COUNT) {
+        if (i >= params.threaded_count) {
             break;
         }
         let e = threaded_entry(i);
@@ -495,7 +517,7 @@ fn hit_spheres_flat(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max: f
         if (visits > NODE_COUNT) {
             break;
         }
-        let node = bvh_nodes[cur];
+        let node = node_at(cur);
         let t_l = hit_aabb(node.left_min, node.left_max, origin, inv_dir, t_min, closest);
         let t_r = hit_aabb(node.right_min, node.right_max, origin, inv_dir, t_min, closest);
         var hit_l = t_l <= closest;
@@ -556,7 +578,7 @@ fn hit_mixed_flat(origin: vec3<f32>, unit_dir: vec3<f32>, t_min: f32, t_max: f32
         if (visits > NODE_COUNT) {
             break;
         }
-        let node = bvh_nodes[cur];
+        let node = node_at(cur);
         let t_l = hit_aabb(node.left_min, node.left_max, origin, inv_dir, t_min, closest);
         let t_r = hit_aabb(node.right_min, node.right_max, origin, inv_dir, t_min, closest);
         var hit_l = t_l <= closest;
@@ -740,7 +762,7 @@ fn occluded_spheres(
         if (visits > NODE_COUNT) {
             break;
         }
-        let node = bvh_nodes[cur];
+        let node = node_at(cur);
         let t_l = hit_aabb(node.left_min, node.left_max, origin, inv_dir, t_min, t_max);
         let t_r = hit_aabb(node.right_min, node.right_max, origin, inv_dir, t_min, t_max);
 
@@ -819,7 +841,7 @@ fn occluded_mixed(
         if (visits > NODE_COUNT) {
             break;
         }
-        let node = bvh_nodes[cur];
+        let node = node_at(cur);
         let t_l = hit_aabb(node.left_min, node.left_max, origin, inv_dir, t_min, t_max);
         let t_r = hit_aabb(node.right_min, node.right_max, origin, inv_dir, t_min, t_max);
 

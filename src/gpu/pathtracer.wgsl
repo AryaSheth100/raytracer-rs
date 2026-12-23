@@ -77,8 +77,10 @@ struct Uniforms {
     // Columns left of `split_x` trace at most `split_depth` bounces (0 = off).
     split_x: u32,
     split_depth: u32,
-    _split_pad0: u32,
-    _split_pad1: u32,
+    // Threaded BVH: number of entries, and length of each direction-ordered list. Not shader
+    // constants, so that all scenes share one compiled shader.
+    threaded_count: u32,
+    threaded_stride: u32,
 };
 
 // Bounce limit of the current pixel.
@@ -2009,7 +2011,10 @@ fn trace_path(
         }
 
         if (bounce >= 3u) {
-            let p = min(max(throughput.x, max(throughput.y, throughput.z)), 0.95);
+            // Interactive view: end very long paths sooner. Still unbiased; the few longest
+            // paths hold up a whole frame while contributing next to nothing.
+            let longest = select(0.95, 0.7, bounce >= 6u && params.indirect_clamp > 0.0);
+            let p = min(max(throughput.x, max(throughput.y, throughput.z)), longest);
             if (rand_f32(rng) >= p) {
                 break;
             }

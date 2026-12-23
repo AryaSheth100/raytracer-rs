@@ -73,7 +73,8 @@ struct GpuUniforms {
     fog_max: [f32; 4],
     split_x: u32,
     split_depth: u32,
-    _split_pad: [u32; 2],
+    threaded_count: u32,
+    threaded_stride: u32,
 }
 
 /// Insert `const HAS_FOG: bool` into generated WGSL, after any leading `enable` directives
@@ -806,7 +807,9 @@ pub struct GpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
-    restir_primary_pipeline: wgpu::ComputePipeline,
+    /// G-buffer and visibility kernels, compiled when ReSTIR is first switched on.
+    restir_pipelines: Option<[wgpu::ComputePipeline; 2]>,
+    shader: wgpu::ShaderModule,
     /// Generated WGSL (without the HAS_FOG line) and layout, to build the other fog variant.
     shader_src: String,
     pipeline_layout: wgpu::PipelineLayout,
@@ -814,7 +817,6 @@ pub struct GpuRenderer {
     pipeline_has_fog: bool,
     pipeline_alt: Option<wgpu::ComputePipeline>,
     fog_active: bool,
-    restir_shadow_vis_pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
     uniform_buf: wgpu::Buffer,
@@ -993,9 +995,37 @@ struct ThreadEntry {
     miss: u32,
 }
 
+/// Main ray directions with their own copy of the static list: +x, -x, +y, -y, +z, -z.
+const THREADED_ORDERS: usize = 6;
+
+/// Largest threaded BVH stored in all six orders; bigger scenes get a single list.
+const MAX_ORDERED_BYTES: usize = 256 << 20;
+
+/// The static list in every order (or just one if that would be too big for `max_bytes`),
+/// one after the other, and the length of each. Links leaving a list go to the end of all of
+/// them, where the dynamic spheres follow.
+fn build_threaded_orders(nodes: &[GpuBvhNode], root: u32, max_bytes: usize) -> (Vec<ThreadEntry>, u32) {
+    let first = build_threaded(nodes, root, 0);
+    let len = first.len() as u32;
+    let bytes = first.len() * THREADED_ORDERS * std::mem::size_of::<ThreadEntry>();
+    if first.is_empty() || bytes > max_bytes.min(MAX_ORDERED_BYTES) {
+        return (first, 0);
+    }
+    let end = len * THREADED_ORDERS as u32;
+    let mut out = Vec::with_capacity(end as usize);
+    for order in 0..THREADED_ORDERS {
+        let list = if order == 0 { first.clone() } else { build_threaded(nodes, root, order) };
+        let base = order as u32 * len;
+        out.extend(list.into_iter().map(|e| ThreadEntry { miss: if e.miss >= len { end } else { e.miss + base }, ..e }));
+    }
+    (out, len)
+}
+
 /// Depth-first skip-pointer list built from the flattened BVH2 (whose nodes store their
-/// children's boxes). Entry 0 is the root's box. Left subtree precedes right subtree.
-fn build_threaded(nodes: &[GpuBvhNode], root: u32) -> Vec<ThreadEntry> {
+/// children's boxes). Entry 0 is the root's box. The child nearer to rays of direction
+/// `order` (see `THREADED_ORDERS`) comes first.
+fn build_threaded(nodes: &[GpuBvhNode], root: u32, order: usize) -> Vec<ThreadEntry> {
+    let (axis, backwards) = (order / 2, order % 2 == 1);
     let mut out = Vec::new();
     if root == EMPTY_CHILD || (root & LEAF_BIT) != 0 || nodes.is_empty() {
         return out;
@@ -1026,10 +1056,13 @@ fn build_threaded(nodes: &[GpuBvhNode], root: u32) -> Vec<ThreadEntry> {
                 } else {
                     out.push(ThreadEntry { bmin, leaf: 0, bmax, miss: 0 });
                     let n = &nodes[child as usize];
-                    // Stack order: left is visited first, then right, then close.
+                    let left = Work::Visit(n.left_child, n.left_min, n.left_max);
+                    let right = Work::Visit(n.right_child, n.right_min, n.right_max);
+                    let left_first = (n.left_min[axis] + n.left_max[axis] <= n.right_min[axis] + n.right_max[axis])
+                        != backwards;
+                    // Stack order: the last one pushed is visited first; closing comes last.
                     work.push(Work::Close(idx));
-                    work.push(Work::Visit(n.right_child, n.right_min, n.right_max));
-                    work.push(Work::Visit(n.left_child, n.left_min, n.left_max));
+                    work.extend(if left_first { [right, left] } else { [left, right] });
                 }
             }
             Work::Close(idx) => {
@@ -1457,6 +1490,8 @@ impl GpuRenderer {
             .any(|a| a.has_alpha && a.tex_id != NO_TEX);
 
         let mut dynamic_region: Option<DynamicRegion> = None;
+        // Threaded BVH: entries, and entries per ordered list.
+        let threaded_size: (u32, u32);
         let create_ro_storage = |label: &str, data: &[u8], extra: wgpu::BufferUsages| {
             let buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -1488,6 +1523,7 @@ impl GpuRenderer {
             sw_accel_bytes,
             sw_accel_secs,
         ) = if is_hwrt {
+            threaded_size = (0, 0);
             let hw = prepare_hwrt_scene(scene);
             let wgsl_src = format!(
                 "enable wgpu_ray_query;\nconst HAS_TRIS: bool = {};\nconst HAS_ALPHA: bool = {};\nconst TRACE_IN_KERNEL: bool = {};\nconst DEBUG_STAGE: u32 = {}u;\nconst ALPHA_TRI_OFFSET: u32 = {}u;\nconst ALPHA_TRI_START: u32 = {}u;\nconst EMISSIVE_TRI_START: u32 = {}u;\n{}\n{}\n{}",
@@ -1534,10 +1570,13 @@ impl GpuRenderer {
                 );
             }
             let node_count = flat.nodes.len().max(1) as u32;
-            let mut threaded = if traversal == TraversalMode::Threaded {
-                build_threaded(&flat.nodes, flat.root)
+            // Threaded mode never reads the tree itself, only the lists made from it.
+            let threaded_mode = traversal == TraversalMode::Threaded;
+            let node_count = if threaded_mode { 1 } else { node_count };
+            let (mut threaded, threaded_stride) = if threaded_mode {
+                build_threaded_orders(&flat.nodes, flat.root, device.limits().max_storage_buffer_binding_size as usize / 2)
             } else {
-                Vec::new()
+                (Vec::new(), 0)
             };
             let threaded_base = node_count;
             let mut bvh_root = flat.root;
@@ -1562,9 +1601,11 @@ impl GpuRenderer {
                     tri_order: flat.tri_order.clone(),
                 });
             }
-            let threaded_count = threaded.len() as u32;
+            threaded_size = (threaded.len() as u32, threaded_stride);
+            // The stack only exists for the other traversals.
+            let stack_size = if threaded_mode { 1 } else { stack_size };
             let wgsl_src = format!(
-                "const HAS_TRIS: bool = {};\nconst HAS_ALPHA: bool = {};\nconst STACK_SIZE: u32 = {}u;\nconst NODE_COUNT: u32 = {}u;\nconst TRACE_IN_KERNEL: bool = {};\nconst DEBUG_STAGE: u32 = {}u;\nconst TRAVERSAL_MODE: u32 = {}u;\nconst THREADED_BASE: u32 = {}u;\nconst THREADED_COUNT: u32 = {}u;\n{}\n{}\n{}",
+                "const HAS_TRIS: bool = {};\nconst HAS_ALPHA: bool = {};\nconst STACK_SIZE: u32 = {}u;\nconst NODE_COUNT: u32 = {}u;\nconst TRACE_IN_KERNEL: bool = {};\nconst DEBUG_STAGE: u32 = {}u;\nconst TRAVERSAL_MODE: u32 = {}u;\nconst THREADED_BASE: u32 = {}u;\n{}\n{}\n{}",
                 !scene.tri_geoms.is_empty(),
                 has_alpha,
                 stack_size,
@@ -1573,12 +1614,11 @@ impl GpuRenderer {
                 DEBUG_STAGE.load(Ordering::Relaxed),
                 traversal as u32,
                 threaded_base,
-                threaded_count,
                 include_str!("pathtracer.wgsl"),
                 include_str!("traversal_sw.wgsl"),
                 ray_count_wgsl(current_ray_count_mode())
             );
-            let mut nodes_upload = if flat.nodes.is_empty() {
+            let mut nodes_upload = if flat.nodes.is_empty() || threaded_mode {
                 vec![GpuBvhNode::zeroed()]
             } else {
                 flat.nodes
@@ -1645,10 +1685,13 @@ impl GpuRenderer {
             let inner_depth = gpu_bvh_inner_depth(&flat.nodes, flat.root);
             let stack_size = stack_size_for_depth(inner_depth);
             let node_count = flat.nodes.len().max(1) as u32;
-            let mut threaded = if traversal == TraversalMode::Threaded {
-                build_threaded(&flat.nodes, flat.root)
+            // Threaded mode never reads the tree itself, only the lists made from it.
+            let threaded_mode = traversal == TraversalMode::Threaded;
+            let node_count = if threaded_mode { 1 } else { node_count };
+            let (mut threaded, threaded_stride) = if threaded_mode {
+                build_threaded_orders(&flat.nodes, flat.root, device.limits().max_storage_buffer_binding_size as usize / 2)
             } else {
-                Vec::new()
+                (Vec::new(), 0)
             };
             let threaded_base = node_count;
             let mut bvh_root = flat.root;
@@ -1673,9 +1716,11 @@ impl GpuRenderer {
                     tri_order: flat.tri_order.clone(),
                 });
             }
-            let threaded_count = threaded.len() as u32;
+            threaded_size = (threaded.len() as u32, threaded_stride);
+            // The stack only exists for the other traversals.
+            let stack_size = if threaded_mode { 1 } else { stack_size };
             let wgsl_src = format!(
-                "const HAS_TRIS: bool = {};\nconst HAS_ALPHA: bool = {};\nconst STACK_SIZE: u32 = {}u;\nconst NODE_COUNT: u32 = {}u;\nconst TRACE_IN_KERNEL: bool = {};\nconst DEBUG_STAGE: u32 = {}u;\nconst TRAVERSAL_MODE: u32 = {}u;\nconst THREADED_BASE: u32 = {}u;\nconst THREADED_COUNT: u32 = {}u;\n{}\n{}\n{}",
+                "const HAS_TRIS: bool = {};\nconst HAS_ALPHA: bool = {};\nconst STACK_SIZE: u32 = {}u;\nconst NODE_COUNT: u32 = {}u;\nconst TRACE_IN_KERNEL: bool = {};\nconst DEBUG_STAGE: u32 = {}u;\nconst TRAVERSAL_MODE: u32 = {}u;\nconst THREADED_BASE: u32 = {}u;\n{}\n{}\n{}",
                 !scene.tri_geoms.is_empty(),
                 has_alpha,
                 stack_size,
@@ -1684,12 +1729,11 @@ impl GpuRenderer {
                 DEBUG_STAGE.load(Ordering::Relaxed),
                 traversal as u32,
                 threaded_base,
-                threaded_count,
                 include_str!("pathtracer.wgsl"),
                 include_str!("traversal_sw.wgsl"),
                 ray_count_wgsl(current_ray_count_mode())
             );
-            let mut nodes_upload = if flat.nodes.is_empty() {
+            let mut nodes_upload = if flat.nodes.is_empty() || threaded_mode {
                 vec![GpuBvhNode::zeroed()]
             } else {
                 flat.nodes
@@ -1864,7 +1908,8 @@ impl GpuRenderer {
             fog_max: fog_uniforms(scene.fog)[3],
             split_x: 0,
             split_depth: 0,
-            _split_pad: [0; 2],
+            threaded_count: threaded_size.0,
+            threaded_stride: threaded_size.1,
         };
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2281,25 +2326,6 @@ impl GpuRenderer {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
-        let restir_primary_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("restir-primary-pipeline"),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: Some("restir_primary"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
-            });
-        let restir_shadow_vis_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("restir-shadow-vis-pipeline"),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: Some("restir_shadow_vis"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
-            });
-
         let pixels = (width as u64 * height as u64).max(1);
         let batch_size = (4_000_000 / pixels).clamp(1, 16) as u32;
 
@@ -2307,13 +2333,13 @@ impl GpuRenderer {
             device,
             queue,
             pipeline,
-            restir_primary_pipeline,
+            restir_pipelines: None,
+            shader,
             shader_src,
             pipeline_layout,
             pipeline_has_fog: has_fog,
             pipeline_alt: None,
             fog_active: has_fog,
-            restir_shadow_vis_pipeline,
             bind_group_layout,
             bind_group,
             uniform_buf,
@@ -2635,6 +2661,18 @@ impl GpuRenderer {
     }
 
     fn ensure_restir(&mut self) {
+        if self.restir_pipelines.is_none() {
+            self.restir_pipelines = Some(["restir_primary", "restir_shadow_vis"].map(|entry| {
+                self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: Some(&self.pipeline_layout),
+                    module: &self.shader,
+                    entry_point: Some(entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    cache: None,
+                })
+            }));
+        }
         if self.restir.is_none() {
             self.restir = Some(self.init_restir());
         }
@@ -3011,7 +3049,7 @@ impl GpuRenderer {
                     label: Some("restir-primary"),
                     timestamp_writes: ts,
                 });
-                pass.set_pipeline(&self.restir_primary_pipeline);
+                pass.set_pipeline(&self.restir_pipelines.as_ref().expect("ensure_restir ran")[0]);
                 pass.set_bind_group(0, &r_ref.pt_gbuffer_bgs[ping], &[]);
                 pass.dispatch_workgroups(wg_x, bh.div_ceil(4), 1);
             }
@@ -3048,7 +3086,7 @@ impl GpuRenderer {
                         label: Some("restir-shadow-init"),
                         timestamp_writes: None,
                     });
-                    pass.set_pipeline(&self.restir_shadow_vis_pipeline);
+                    pass.set_pipeline(&self.restir_pipelines.as_ref().expect("ensure_restir ran")[1]);
                     pass.set_bind_group(0, &r_ref.pt_shadow_bg, &[]);
                     pass.dispatch_workgroups(r_cnt.div_ceil(64), 1, 1);
                 }
@@ -3096,7 +3134,7 @@ impl GpuRenderer {
                             label: Some("restir-shadow-temporal"),
                             timestamp_writes: None,
                         });
-                        pass.set_pipeline(&self.restir_shadow_vis_pipeline);
+                        pass.set_pipeline(&self.restir_pipelines.as_ref().expect("ensure_restir ran")[1]);
                         pass.set_bind_group(0, &r_ref.pt_shadow_bg, &[]);
                         pass.dispatch_workgroups(r_cnt.div_ceil(64), 1, 1);
                     }
@@ -3144,7 +3182,7 @@ impl GpuRenderer {
                         label: Some("restir-shadow-spatial"),
                         timestamp_writes: None,
                     });
-                    pass.set_pipeline(&self.restir_shadow_vis_pipeline);
+                    pass.set_pipeline(&self.restir_pipelines.as_ref().expect("ensure_restir ran")[1]);
                     pass.set_bind_group(0, &r_ref.pt_shadow_bg, &[]);
                     pass.dispatch_workgroups(r_cnt.div_ceil(64), 1, 1);
                 }
@@ -3827,7 +3865,16 @@ mod tests {
         }
         scene = Scene::with_prims(scene.spheres, geoms, attribs, Vec::new(), Vec::new(), true, AccelMode::Bvh2);
         let flat = flatten_scene_bvh(&scene, false);
-        let th = build_threaded(&flat.nodes, flat.root);
+        let (lists, len) = build_threaded_orders(&flat.nodes, flat.root, usize::MAX);
+        assert_eq!(lists.len(), THREADED_ORDERS * len as usize);
+        assert_eq!(build_threaded_orders(&flat.nodes, flat.root, 1000).1, 0, "too big: one list only");
+        for (order, list) in lists.chunks(len as usize).enumerate() {
+        let th = build_threaded(&flat.nodes, flat.root, order);
+        // In the combined array, links are shifted to this list, or leave all of them.
+        for (e, c) in th.iter().zip(list) {
+            let link = if e.miss == len { lists.len() as u32 } else { e.miss + order as u32 * len };
+            assert_eq!((c.leaf, c.miss, c.bmin), (e.leaf, link, e.bmin));
+        }
 
         // Structure: one entry per inner node + one per leaf; miss pointers move forward
         // and equal the end of the subtree; root miss is the end of the list.
@@ -3843,11 +3890,17 @@ mod tests {
             }
         }
         all_leaves(&flat.nodes, flat.root, &mut leaves_tree);
-        let leaves_th: Vec<u32> = th.iter().filter(|e| e.leaf != 0).map(|e| e.leaf).collect();
-        assert_eq!(leaves_th, leaves_tree, "same leaves, same depth-first order");
+        let mut leaves_th: Vec<u32> = th.iter().filter(|e| e.leaf != 0).map(|e| e.leaf).collect();
+        leaves_th.sort_unstable();
+        leaves_tree.sort_unstable();
+        assert_eq!(leaves_th, leaves_tree, "same leaves in every order");
         for (i, e) in th.iter().enumerate() {
             assert!(e.miss as usize > i && e.miss as usize <= th.len());
             if e.leaf == 0 {
+                // The child nearer to rays of this direction comes first.
+                let (n, f) = (th[i + 1], th[th[i + 1].miss as usize]);
+                let (axis, sign) = (order / 2, if order % 2 == 0 { 1.0 } else { -1.0 });
+                assert!((n.bmin[axis] + n.bmax[axis]) * sign <= (f.bmin[axis] + f.bmax[axis]) * sign);
                 // Children of an inner entry start at i+1 and lie inside its box.
                 let c = th[i + 1];
                 for a in 0..3 {
@@ -3883,6 +3936,8 @@ mod tests {
                 }
                 i = next.max(i + 1);
             }
+            got.sort_unstable();
+            want.sort_unstable();
             assert_eq!(got, want);
         }
 
@@ -3893,6 +3948,7 @@ mod tests {
         let p = packed[(th.len() - 1) / 2];
         let (leaf, miss) = if (th.len() - 1).is_multiple_of(2) { (p.left_child, p.right_child) } else { (p._pad0, p._pad1) };
         assert_eq!((leaf, miss), (e.leaf, e.miss));
+        }
     }
 
     #[test]
@@ -4585,6 +4641,36 @@ mod tests {
         assert_same_image("updated", &fresh, &updated);
     }
 
+    /// Prints browser-style (threaded, dynamic) throughput on the web demo's heavy scenes.
+    #[test]
+    #[ignore]
+    fn threaded_scene_throughput() {
+        for name in ["breakfast_room", "living_room", "fireplace_room", "lost_empire", "sportsCar", "dragon", "bunny", "sponza"] {
+            let path = format!("scenes/{name}.json");
+            let Ok(l) = crate::scene::load_scene_file(std::path::Path::new(&path), 16.0 / 9.0, AccelMode::None) else {
+                println!("{name}: assets missing");
+                continue;
+            };
+            let env = l.env_path.as_ref().and_then(|p| crate::hdr::EnvMap::load_hdr(std::path::Path::new(p)).ok());
+            let scene = l.scene.into_dynamic().with_env(env.map(Arc::new), l.env_intensity);
+            TEST_TRAVERSAL_OVERRIDE.with(|c| c.set(Some(TraversalMode::Threaded)));
+            let r = GpuRenderer::new(&scene, &l.camera, 1280, 720);
+            TEST_TRAVERSAL_OVERRIDE.with(|c| c.set(None));
+            let Ok(mut r) = r else { return };
+            // Like the browser: one sample per GPU job.
+            r.set_batch_size(std::env::var("RT_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(1));
+            if let Some(d) = std::env::var("RT_DEPTH").ok().and_then(|v| v.parse().ok()) {
+                r.set_depth(d);
+            }
+            r.render_samples(16);
+            let rays0 = r.total_rays();
+            let t = std::time::Instant::now();
+            r.render_samples(48);
+            let secs = t.elapsed().as_secs_f64();
+            println!("{name:15} {:6.0} Mrays/s  {:5.2} ms/sample  {:4.1} rays/px", (r.total_rays() - rays0) as f64 / secs / 1e6, secs / 48.0 * 1e3, (r.total_rays() - rays0) as f64 / 48.0 / 921600.0);
+        }
+    }
+
     /// Prints threaded traversal speed: one BVH over everything vs the dynamic sphere region.
     #[test]
     #[ignore]
@@ -5116,7 +5202,7 @@ mod tests {
             )
             .unwrap_or_else(|e| panic!("failed to load {}: {e}", path.display()));
             let flat = flatten_scene_bvh(&loaded.scene, false);
-            let threaded = build_threaded(&flat.nodes, flat.root);
+            let threaded = build_threaded(&flat.nodes, flat.root, 0);
             let nodes_bytes =
                 (flat.nodes.len() + pack_threaded(&threaded).len()) as u64 * 64;
             let bvh_idx_bytes = flat.bvh_indices.len() as u64 * 4;

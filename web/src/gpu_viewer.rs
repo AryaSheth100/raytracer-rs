@@ -82,6 +82,10 @@ pub struct WebGpuViewer {
     target_spp: Option<u32>,
     /// Fog optical depth (0 = off) and anisotropy, kept across scene switches.
     fog: (f64, f64),
+    /// Draw the next frame even if the GPU is still busy (after a resize the canvas is blank).
+    must_draw: bool,
+    /// Frame time the sample pacer aims for.
+    target_frame_ms: f64,
     /// Time of frames skipped because the GPU was busy; added to the next rendered frame so
     /// FPS and Mrays/s are measured over real elapsed time.
     skipped_dt_ms: f64,
@@ -272,6 +276,8 @@ impl WebGpuViewer {
             max_depth: ViewerConfig::default().max_depth,
             target_spp: None,
             fog: (0.0, 0.3),
+            must_draw: false,
+            target_frame_ms: 1000.0 / 60.0,
             skipped_dt_ms: 0.0,
             device_lost,
             device_lost_message,
@@ -374,6 +380,13 @@ impl WebGpuViewer {
         self.fixed_spp.unwrap_or(0)
     }
 
+    /// Tell the sample pacer the display's refresh interval, so fast displays get more frames
+    /// instead of more samples per frame.
+    pub fn set_target_frame_ms(&mut self, ms: f64) {
+        self.target_frame_ms = ms;
+        self.app.set_target_frame_ms(ms);
+    }
+
     /// Cap adaptive samples per frame (1 = safe mode after a GPU reset).
     pub fn set_max_spp_per_frame(&mut self, max_spp: u32) {
         self.max_spp_per_frame = max_spp.max(1);
@@ -439,6 +452,7 @@ impl WebGpuViewer {
         .map_err(|e| JsValue::from_str(&e))?;
         self.interaction = Interaction::new(scene, self.app.renderer().max_spheres());
         self.selected = None;
+        self.app.set_target_frame_ms(self.target_frame_ms);
         self.app.set_split(self.split);
         self.app.set_target_spp(self.target_spp);
         if self.fog.0 > 0.0 {
@@ -592,6 +606,7 @@ impl WebGpuViewer {
         )
         .map_err(|e| JsValue::from_str(&e))?;
         self.app.set_camera_state(&state);
+        self.app.set_target_frame_ms(self.target_frame_ms);
         self.app.set_split(self.split);
         self.app.set_target_spp(self.target_spp);
         if self.fog.0 > 0.0 {
@@ -614,6 +629,7 @@ impl WebGpuViewer {
         self.surface_config.height = h;
         self.surface.configure(&self.device, &self.surface_config);
         self.app.resize(w, h);
+        self.must_draw = true;
     }
 
     pub fn render_frame(&mut self, dt_ms: f64) -> Option<FrameStats> {
@@ -625,7 +641,7 @@ impl WebGpuViewer {
         }
         // Backpressure: if the GPU is still working on earlier frames, don't queue more
         // path tracing. The canvas keeps showing the last presented frame.
-        if self.app.gpu_busy() {
+        if self.app.gpu_busy() && !std::mem::take(&mut self.must_draw) {
             self.skipped_dt_ms += dt_ms.max(0.0);
             return None;
         }
@@ -661,6 +677,9 @@ impl WebGpuViewer {
             fps: report.fps,
             ms_per_frame: report.ms_per_frame,
             spp: report.spp_accumulated,
+            spp_this_frame: report.spp_this_frame,
+            gpu_sample_ms: self.app.trace_ms_per_sample().unwrap_or(0.0),
+            gpu_denoise_ms: report.gpu_denoise_ms.unwrap_or(0.0) + report.gpu_temporal_ms.unwrap_or(0.0),
             mrays_per_sec: report.mrays_per_sec,
             total_rays: report.total_rays as f64,
             denoiser_enabled: report.denoiser_enabled,

@@ -264,6 +264,7 @@ fn band_rows(width: u32, height: u32, max_pixels: u32) -> u32 {
 pub struct GpuTemporal {
     width: u32,
     height: u32,
+    bind_group_layout: wgpu::BindGroupLayout,
     seed_pipeline: wgpu::ComputePipeline,
     reproject_pipeline: wgpu::ComputePipeline,
     transition_pipeline: wgpu::ComputePipeline,
@@ -280,14 +281,19 @@ pub struct GpuTemporal {
 
 impl GpuTemporal {
     pub fn new(device: &wgpu::Device, width: u32, height: u32, raw_accum_buf: &wgpu::Buffer) -> Self {
+        Self::build(device, width, height, raw_accum_buf, None)
+    }
+
+    /// The same pass for another image size, without compiling the shaders again.
+    pub fn resized(&self, device: &wgpu::Device, width: u32, height: u32, raw_accum_buf: &wgpu::Buffer) -> Self {
+        Self::build(device, width, height, raw_accum_buf, Some(self))
+    }
+
+    fn build(device: &wgpu::Device, width: u32, height: u32, raw_accum_buf: &wgpu::Buffer, reuse: Option<&Self>) -> Self {
         assert!(width > 0 && height > 0, "temporal dimensions must be non-zero");
         let n_px = (width as u64) * (height as u64);
         let buf_size = n_px * 48; // 3 x vec4<f32> per pixel
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("temporal-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("temporal.wgsl").into()),
-        });
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("temporal-uniforms"),
@@ -338,6 +344,11 @@ impl GpuTemporal {
             count: None,
         };
 
+        let compile = || {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("temporal-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("temporal.wgsl").into()),
+        });
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("temporal-bgl"),
             entries: &[
@@ -376,6 +387,17 @@ impl GpuTemporal {
             })
         };
 
+            let pipelines = ["seed_history", "reproject_temporal", "transition_still"].map(make_pipeline);
+            (bind_group_layout, pipelines)
+        };
+        let (bind_group_layout, [seed_pipeline, reproject_pipeline, transition_pipeline]) = match reuse {
+            Some(t) => (
+                t.bind_group_layout.clone(),
+                [&t.seed_pipeline, &t.reproject_pipeline, &t.transition_pipeline].map(Clone::clone),
+            ),
+            None => compile(),
+        };
+
         let motion_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("temporal-sphere-motion"),
             size: MAX_MOTION as u64 * 16,
@@ -409,9 +431,10 @@ impl GpuTemporal {
         Self {
             width,
             height,
-            seed_pipeline: make_pipeline("seed_history"),
-            reproject_pipeline: make_pipeline("reproject_temporal"),
-            transition_pipeline: make_pipeline("transition_still"),
+            bind_group_layout,
+            seed_pipeline,
+            reproject_pipeline,
+            transition_pipeline,
             uniform_buf,
             band_offsets_buf,
             history_bufs,

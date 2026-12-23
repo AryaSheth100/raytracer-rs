@@ -62,15 +62,20 @@ impl GpuDenoiser {
     /// Allocate internal ping-pong/working buffers and compile the WGSL
     /// denoiser compute pipelines for images of size `width x height`.
     pub fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        Self::build(device, width, height, None)
+    }
+
+    /// The same denoiser for another image size, without compiling the shaders again.
+    pub fn resized(&self, device: &wgpu::Device, width: u32, height: u32) -> Self {
+        Self::build(device, width, height, Some(self))
+    }
+
+    fn build(device: &wgpu::Device, width: u32, height: u32, reuse: Option<&Self>) -> Self {
         assert!(width > 0 && height > 0, "denoiser dimensions must be non-zero");
         let n_px = (width as u64) * (height as u64);
         let vec4_size = n_px * 16;
         let vec2_size = n_px * 8;
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("denoise-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("denoise.wgsl").into()),
-        });
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("denoise-uniforms"),
@@ -127,6 +132,11 @@ impl GpuDenoiser {
         };
 
         let uniform_size = NonZeroU64::new(std::mem::size_of::<GpuDenoiseUniforms>() as u64);
+        let compile = || {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("denoise-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("denoise.wgsl").into()),
+        });
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("denoise-bgl"),
             entries: &[
@@ -165,14 +175,25 @@ impl GpuDenoiser {
             })
         };
 
+            let pipelines = ["prepare_demod", "prefilter_var", "atrous_step", "remodulate"].map(make_pipeline);
+            (bind_group_layout, pipelines)
+        };
+        let (bind_group_layout, [prepare_pipeline, prefilter_pipeline, atrous_pipeline, remod_pipeline]) = match reuse {
+            Some(d) => (
+                d.bind_group_layout.clone(),
+                [&d.prepare_pipeline, &d.prefilter_pipeline, &d.atrous_pipeline, &d.remod_pipeline].map(Clone::clone),
+            ),
+            None => compile(),
+        };
+
         Self {
             width,
             height,
             bind_group_layout,
-            prepare_pipeline: make_pipeline("prepare_demod"),
-            prefilter_pipeline: make_pipeline("prefilter_var"),
-            atrous_pipeline: make_pipeline("atrous_step"),
-            remod_pipeline: make_pipeline("remodulate"),
+            prepare_pipeline,
+            prefilter_pipeline,
+            atrous_pipeline,
+            remod_pipeline,
             uniform_buf,
             ping_buf,
             pong_buf,

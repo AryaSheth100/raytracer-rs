@@ -101,6 +101,15 @@
 
       <!-- Inspector (inset grouped lists) -->
       <aside class="inspector" aria-label="Settings">
+        <div class="tabs" role="tablist" aria-label="Settings">
+          <button type="button" role="tab" id="tab-scene" aria-controls="pane-scene" aria-selected="true">Scene</button>
+          <button type="button" role="tab" id="tab-play" aria-controls="pane-play" aria-selected="false">Play</button>
+          <button type="button" role="tab" id="tab-render" aria-controls="pane-render" aria-selected="false">Render</button>
+          <button type="button" role="tab" id="tab-camera" aria-controls="pane-camera" aria-selected="false">Camera</button>
+          <button type="button" role="tab" id="tab-help" aria-controls="pane-help" aria-selected="false">Help</button>
+        </div>
+        <div class="panes">
+        <div class="pane" id="pane-scene" role="tabpanel" aria-labelledby="tab-scene">
         <section class="group">
           <h2 class="group-header">Scene</h2>
           <div class="group-card">
@@ -145,9 +154,35 @@
               </div>
             </div>
           </div>
-          <p class="group-footer">Open or drag in any glTF 2.0 model (.glb or .gltf). It is rendered locally in your browser and never uploaded.</p>
+          <p class="group-footer">Drop any glTF model onto the page to open it. It stays on your computer.</p>
+          <div id="preload" class="preload hidden" role="status">
+            <span id="preload-text"></span>
+            <div class="preload-track"><div id="preload-bar"></div></div>
+          </div>
         </section>
 
+        <section class="group">
+          <h2 class="group-header">Atmosphere</h2>
+          <div class="group-card">
+            <div class="row row-stacked">
+              <div class="slider-header">
+                <label for="fog-slider">Fog</label>
+                <span id="fog-value">Off</span>
+              </div>
+              <input type="range" id="fog-slider" min="0" max="4" step="0.1" value="0" />
+            </div>
+            <div class="row row-stacked dof-dependent" id="fog-g-group">
+              <div class="slider-header">
+                <label for="fog-g-slider">Anisotropy</label>
+                <span id="fog-g-value">0.30</span>
+              </div>
+              <input type="range" id="fog-g-slider" min="-0.5" max="0.9" step="0.05" value="0.3" />
+            </div>
+          </div>
+          <p class="group-footer">Light scatters in fog, so windows and lamps cast visible shafts. Anisotropy above 0 scatters it forward.</p>
+        </section>
+        </div>
+        <div class="pane" id="pane-play" role="tabpanel" aria-labelledby="tab-play" hidden>
         <section class="group" id="play-group">
           <h2 class="group-header">Play</h2>
           <div class="group-card">
@@ -190,7 +225,8 @@
           </div>
           <p class="group-footer">Click a pixel to see the paths its light took: solid lines are bounces, dashed lines are shadow rays that reached a light. Then drag to look at them from the side.</p>
         </section>
-
+        </div>
+        <div class="pane" id="pane-render" role="tabpanel" aria-labelledby="tab-render" hidden>
         <section class="group">
           <h2 class="group-header">Rendering</h2>
           <div class="group-card">
@@ -244,9 +280,47 @@
               <input type="checkbox" id="restir-toggle" class="switch" role="switch" />
             </div>
           </div>
-          <p class="group-footer">Rays per pixel sets how many light paths each pixel traces every frame: more rays clean up the image faster at a lower frame rate. Max bounces limits how often light reflects; glass and indirect light need more. MIS combines light and material sampling; ReSTIR DI resamples direct lights spatiotemporally for many-light scenes; the denoiser and temporal reprojection clean up low sample counts and camera motion.</p>
+          <p class="group-footer">More rays per pixel clean up the image faster but lower the frame rate. Fewer bounces are faster but darken glass and corners.</p>
         </section>
 
+        <section class="group">
+          <h2 class="group-header">Image</h2>
+          <div class="group-card">
+            <div class="row row-stacked">
+              <div class="slider-header">
+                <label for="exposure-slider">Exposure</label>
+                <span id="exposure-value">0.00 EV</span>
+              </div>
+              <input type="range" id="exposure-slider" min="-4" max="4" step="0.1" value="0" />
+            </div>
+            <div class="row row-stacked">
+              <label for="res-select">Resolution</label>
+              <div class="popup">
+                <select id="res-select">
+                  <option value="auto" selected>Automatic (smooth)</option>
+                  <option value="fit">Full Window</option>
+                  <option value="640x360">640 × 360</option>
+                  <option value="960x540">960 × 540</option>
+                  <option value="1280x720">1280 × 720 (HD)</option>
+                  <option value="1600x900">1600 × 900</option>
+                  <option value="1920x1080">1920 × 1080 (Full HD)</option>
+                  <option value="2560x1440">2560 × 1440 (QHD)</option>
+                  <option value="3840x2160">3840 × 2160 (4K UHD)</option>
+                </select>
+              </div>
+            </div>
+            <div class="row row-stacked" id="scale-group">
+              <div class="slider-header">
+                <label for="scale-slider">Render Scale</label>
+                <span id="scale-value">100%</span>
+              </div>
+              <input type="range" id="scale-slider" min="0.25" max="2.0" step="0.05" value="1.0" />
+            </div>
+          </div>
+          <p class="group-footer">Automatic lowers the resolution while things move if the GPU can't keep up, and sharpens the image when you stop.</p>
+        </section>
+        </div>
+        <div class="pane" id="pane-camera" role="tabpanel" aria-labelledby="tab-camera" hidden>
         <section class="group">
           <h2 class="group-header">Camera</h2>
           <div class="group-card">
@@ -273,63 +347,7 @@
         </section>
 
         <section class="group">
-          <h2 class="group-header">Atmosphere</h2>
-          <div class="group-card">
-            <div class="row row-stacked">
-              <div class="slider-header">
-                <label for="fog-slider">Fog</label>
-                <span id="fog-value">Off</span>
-              </div>
-              <input type="range" id="fog-slider" min="0" max="4" step="0.1" value="0" />
-            </div>
-            <div class="row row-stacked dof-dependent" id="fog-g-group">
-              <div class="slider-header">
-                <label for="fog-g-slider">Anisotropy</label>
-                <span id="fog-g-value">0.30</span>
-              </div>
-              <input type="range" id="fog-g-slider" min="-0.5" max="0.9" step="0.05" value="0.3" />
-            </div>
-          </div>
-          <p class="group-footer">Fog is a participating medium filling the scene: light scatters inside it, so windows and lamps cast visible light shafts. The value is its optical depth across the scene; anisotropy above 0 scatters light forward.</p>
-        </section>
-
-        <section class="group">
-          <h2 class="group-header">Image</h2>
-          <div class="group-card">
-            <div class="row row-stacked">
-              <div class="slider-header">
-                <label for="exposure-slider">Exposure</label>
-                <span id="exposure-value">0.00 EV</span>
-              </div>
-              <input type="range" id="exposure-slider" min="-4" max="4" step="0.1" value="0" />
-            </div>
-            <div class="row row-stacked">
-              <label for="res-select">Resolution</label>
-              <div class="popup">
-                <select id="res-select">
-                  <option value="fit">Fit Window (sharp on HiDPI)</option>
-                  <option value="640x360">640 × 360</option>
-                  <option value="960x540">960 × 540</option>
-                  <option value="1280x720">1280 × 720 (HD)</option>
-                  <option value="1600x900">1600 × 900</option>
-                  <option value="1920x1080">1920 × 1080 (Full HD)</option>
-                  <option value="2560x1440">2560 × 1440 (QHD)</option>
-                  <option value="3840x2160">3840 × 2160 (4K UHD)</option>
-                </select>
-              </div>
-            </div>
-            <div class="row row-stacked" id="scale-group">
-              <div class="slider-header">
-                <label for="scale-slider">Render Scale</label>
-                <span id="scale-value">100%</span>
-              </div>
-              <input type="range" id="scale-slider" min="0.25" max="2.0" step="0.05" value="1.0" />
-            </div>
-          </div>
-        </section>
-
-        <section class="group">
-          <h2 class="group-header">Output</h2>
+          <h2 class="group-header">Samples</h2>
           <div class="group-card">
             <div class="row">
               <label for="target-select">Stop At</label>
@@ -344,16 +362,10 @@
               </div>
             </div>
           </div>
-          <div class="button-row">
-            <button id="save-png-btn" class="btn btn-primary" type="button">Save PNG</button>
-            <button id="copy-link-btn" class="btn" type="button">Copy Link</button>
-          </div>
-          <div class="button-row">
-            <button id="reset-btn" class="btn" type="button">Reset View</button>
-            <button id="fullscreen-btn" class="btn" type="button">Fullscreen</button>
-          </div>
+          <p class="group-footer">Stops tracing once every pixel has this many samples.</p>
         </section>
-
+        </div>
+        <div class="pane" id="pane-help" role="tabpanel" aria-labelledby="tab-help" hidden>
         <section class="group">
           <h2 class="group-header">Keyboard Shortcuts</h2>
           <div class="group-card shortcuts">
@@ -388,6 +400,14 @@
             </div>
           </details>
         </section>
+        </div>
+        </div>
+        <div class="actions">
+          <button id="save-png-btn" class="btn btn-primary" type="button">Save PNG</button>
+          <button id="copy-link-btn" class="btn" type="button">Copy Link</button>
+          <button id="reset-btn" class="btn" type="button">Reset View</button>
+          <button id="fullscreen-btn" class="btn" type="button">Fullscreen</button>
+        </div>
       </aside>
     </main>
   </div>

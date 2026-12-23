@@ -58,7 +58,8 @@ fi
 cp "${ROOT_DIR}/web/www/index.html" "${DIST_DIR}/"
 cp "${ROOT_DIR}/web/www/style.css" "${DIST_DIR}/"
 cp "${ROOT_DIR}/web/www/app.js" "${DIST_DIR}/"
-cp "${ROOT_DIR}/web/www/ui.js" "${ROOT_DIR}/web/www/play.js" "${ROOT_DIR}/web/www/explain.js" "${ROOT_DIR}/web/www/tour.js" "${DIST_DIR}/"
+cp "${ROOT_DIR}/web/www/ui.js" "${ROOT_DIR}/web/www/play.js" "${ROOT_DIR}/web/www/explain.js" "${ROOT_DIR}/web/www/tour.js" \
+  "${ROOT_DIR}/web/www/assets.js" "${ROOT_DIR}/web/www/autoscale.js" "${DIST_DIR}/"
 cp "${ROOT_DIR}/web/www/worker.js" "${DIST_DIR}/"
 cp "${ROOT_DIR}/web/www/diag.html" "${DIST_DIR}/"
 cp "${ROOT_DIR}/web/www/diag.js" "${DIST_DIR}/"
@@ -83,6 +84,37 @@ echo "[scenes] building .rtscene web bundles"
 python3 "${ROOT_DIR}/scripts/build_web_scenes.py" \
   --out-dir "${DIST_DIR}/scenes" \
   --assets-out "${ASSETS_OUT}"
+
+echo "[version] stamping files so browsers never mix old and new ones"
+python3 - "${DIST_DIR}" <<'PY'
+import glob, hashlib, json, os, re, sys
+
+# Pages lets browsers cache every file for 10 minutes. Without versions, a returning visitor
+# could get a new index.html with an old stylesheet or script.
+dist = sys.argv[1]
+digest = lambda data: hashlib.sha256(data).hexdigest()[:10]
+read = lambda p: open(p, "rb").read()
+
+files = []
+for pattern in ("scenes/*.rtscene", "assets/*"):
+    for path in sorted(glob.glob(os.path.join(dist, pattern))):
+        data = read(path)
+        files.append({"url": "./" + os.path.relpath(path, dist), "hash": digest(data), "bytes": len(data)})
+with open(os.path.join(dist, "precache.json"), "w", encoding="utf-8") as f:
+    json.dump(files, f)
+
+code = sorted(glob.glob(os.path.join(dist, "*.js")) + glob.glob(os.path.join(dist, "*.css"))
+              + glob.glob(os.path.join(dist, "*.html")) + glob.glob(os.path.join(dist, "pkg", "*")))
+version = digest(b"".join(read(p) for p in code) + json.dumps(files).encode())
+for path in code:
+    if not path.endswith((".js", ".html")) or os.sep + "pkg" + os.sep in path:
+        continue
+    text = open(path, encoding="utf-8").read().replace("__BUILD__", version)
+    # import ... from "./x.js" and src/href="./x.js|css"
+    text = re.sub(r'(from "|import\("|src="|href=")(\./[\w./-]+\.(?:js|css))"', rf'\1\2?v={version}"', text)
+    open(path, "w", encoding="utf-8").write(text)
+print(f"  build {version}, {len(files)} files to download ahead ({sum(f['bytes'] for f in files) / 1e6:.1f} MB)")
+PY
 
 echo ""
 echo "=== Web build size report (web/dist/) ==="

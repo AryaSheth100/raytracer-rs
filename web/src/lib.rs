@@ -13,6 +13,12 @@ pub struct FrameStats {
     pub fps: f64,
     pub ms_per_frame: f64,
     pub spp: u32,
+    /// Samples traced in this frame.
+    pub spp_this_frame: u32,
+    /// Measured GPU time of this image's stages in ms, 0 if the browser gives no timings:
+    /// path tracing (one sample per pixel) and denoising.
+    pub gpu_sample_ms: f64,
+    pub gpu_denoise_ms: f64,
     pub mrays_per_sec: f64,
     /// Rays traced since the last accumulation reset (as f64 for JS; exact below 2^53).
     pub total_rays: f64,
