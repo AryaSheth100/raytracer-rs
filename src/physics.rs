@@ -828,4 +828,25 @@ mod tests {
         run(&mut w, &s, 4.0);
         assert!(!w.any_awake() && w.rigids[0].pose.pos.y < 0.8);
     }
+
+    /// The playground's props stand on the floor, and waking them doesn't topple the cubes.
+    #[test]
+    fn playground_props_start_at_rest() {
+        let s = crate::scene::playground_scene(AccelMode::None).into_dynamic();
+        for (i, p) in s.props.iter().enumerate() {
+            let low = s.tri_geoms[p.tris.clone()].iter().flat_map(|g| [g.p0.y, g.p1.y, g.p2.y]).fold(f64::MAX, f64::min);
+            let expected = if i == 4 { 0.5 } else { 0.0 };
+            assert!((low - expected).abs() < 0.01, "prop {i} starts at height {low}");
+        }
+        let mut w = World::from_scene(&s);
+        w.rigids = s.props.iter().map(|p| p.body.clone()).collect();
+        let before: Vec<Point> = w.rigids.iter().map(|r| r.pose.pos).collect();
+        (2..5).for_each(|i| w.wake_rigid(i));
+        run(&mut w, &s, 3.0);
+        for i in 2..5 {
+            let moved = (w.rigids[i].pose.pos - before[i]).length();
+            assert!(moved < 0.03, "cube {i} moved {moved}");
+            assert!(!w.rigids[i].awake, "cube {i} never settles");
+        }
+    }
 }

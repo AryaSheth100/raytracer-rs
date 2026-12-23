@@ -4,7 +4,8 @@
 use crate::bsdf::Material;
 use crate::hdr::EnvMap;
 use crate::paths::{LightPath, PathEnd};
-use crate::physics::{Body, Held, World};
+use crate::physics::{Body, Held, HeldRigid, World};
+use crate::rigid::Pose;
 use crate::rng::Rng;
 use crate::bvh::PRIM_TRI_BIT;
 use crate::scene::{Camera, Scene, Sphere};
@@ -17,6 +18,8 @@ pub use crate::viewer::interact_geometry::{project_segment, view_ray};
 pub enum Target {
     /// A sphere; `movable` ones can be grabbed.
     Sphere { index: usize, movable: bool },
+    /// A movable mesh.
+    Prop { index: usize },
     /// A mesh triangle (stands for everything sharing its material).
     Mesh { tri: usize },
 }
@@ -33,6 +36,7 @@ pub struct Interaction {
     world: World,
     /// Sphere centres at the last rendered frame.
     rendered: Vec<Point>,
+    rendered_props: Vec<Pose>,
     /// Drag plane of the held ball: distance along the view axis, and the grab offset.
     grab: Option<(f64, Vec3)>,
     /// Spheres of the original scene; balls added later are recycled first.
@@ -47,10 +51,12 @@ pub struct Interaction {
 impl Interaction {
     /// `scene` must be the dynamic scene the viewer was created with.
     pub fn new(scene: Scene, max_spheres: usize) -> Self {
-        let world = World::from_scene(&scene);
+        let mut world = World::from_scene(&scene);
+        world.rigids = scene.props.iter().map(|p| p.body.clone()).collect();
         let n = scene.spheres.len();
         Self {
             rendered: scene.spheres.iter().map(|s| s.center).collect(),
+            rendered_props: scene.props.iter().map(|p| p.pose).collect(),
             scene,
             world,
             grab: None,
@@ -89,7 +95,7 @@ impl Interaction {
     }
 
     pub fn is_holding(&self) -> bool {
-        self.world.held.is_some()
+        self.world.held.is_some() || self.world.held_rigid.is_some()
     }
 
     pub fn pick(&self, cam: &Camera, x: f64, y: f64) -> Option<Pick> {
@@ -98,7 +104,11 @@ impl Interaction {
             let index = hit.prim_ref as usize;
             Target::Sphere { index, movable: !self.world.bodies[index].fixed }
         } else {
-            Target::Mesh { tri: (hit.prim_ref & !PRIM_TRI_BIT) as usize }
+            let tri = (hit.prim_ref & !PRIM_TRI_BIT) as usize;
+            match self.scene.props.iter().position(|p| p.tris.contains(&tri)) {
+                Some(index) => Target::Prop { index },
+                None => Target::Mesh { tri },
+            }
         };
         Some(Pick { target, point: hit.point, material: self.material_of(target) })
     }
@@ -106,29 +116,44 @@ impl Interaction {
     pub fn material_of(&self, target: Target) -> Material {
         match target {
             Target::Sphere { index, .. } => self.scene.spheres[index].material,
+            Target::Prop { index } => self.scene.tri_attribs[self.scene.props[index].tris.start].material,
             Target::Mesh { tri } => self.scene.tri_attribs[tri].material,
         }
     }
 
-    /// Grab the movable ball at `(x, y)`. Returns false if there is none.
+    /// Grab the ball or movable mesh at `(x, y)`. Returns false if there is none.
     pub fn grab(&mut self, cam: &Camera, x: f64, y: f64) -> bool {
-        let Some(Pick { target: Target::Sphere { index, movable: true }, point, .. }) = self.pick(cam, x, y) else {
-            return false;
-        };
-        let forward = (cam.at - cam.origin).unit();
-        let centre = self.scene.spheres[index].center;
-        self.grab = Some(((point - cam.origin).dot(forward), centre - point));
-        self.world.held = Some(Held { body: index, target: centre });
-        self.world.wake(index);
+        let Some(Pick { target, point, .. }) = self.pick(cam, x, y) else { return false };
+        let depth = (point - cam.origin).dot((cam.at - cam.origin).unit());
+        match target {
+            Target::Sphere { index, movable: true } => {
+                let centre = self.scene.spheres[index].center;
+                self.grab = Some((depth, centre - point));
+                self.world.held = Some(Held { body: index, target: centre });
+                self.world.wake(index);
+            }
+            Target::Prop { index } => {
+                let grip = self.world.rigids[index].pose.to_body(point);
+                self.grab = Some((depth, Vec3::default()));
+                self.world.held_rigid = Some(HeldRigid { index, grip, target: point });
+                self.world.wake_rigid(index);
+            }
+            _ => return false,
+        }
         true
     }
 
-    /// Move the held ball so the grabbed point stays under the pointer.
+    /// Move what is held so the grabbed point stays under the pointer.
     pub fn drag(&mut self, cam: &Camera, x: f64, y: f64) {
-        if let (Some((depth, offset)), Some(held)) = (self.grab, &mut self.world.held) {
-            let ray = view_ray(cam, x, y);
-            let cos = ray.dir.dot((cam.at - cam.origin).unit()).max(1e-3);
-            held.target = ray.origin + ray.dir * (depth / cos) + offset;
+        let Some((depth, offset)) = self.grab else { return };
+        let ray = view_ray(cam, x, y);
+        let cos = ray.dir.dot((cam.at - cam.origin).unit()).max(1e-3);
+        let target = ray.origin + ray.dir * (depth / cos) + offset;
+        if let Some(held) = &mut self.world.held {
+            held.target = target;
+        }
+        if let Some(held) = &mut self.world.held_rigid {
+            held.target = target;
         }
     }
 
@@ -139,9 +164,10 @@ impl Interaction {
         }
     }
 
-    /// Let go; the ball keeps the speed of the hand.
+    /// Let go; what was held keeps the speed of the hand.
     pub fn release(&mut self) {
         self.world.held = None;
+        self.world.held_rigid = None;
         self.grab = None;
     }
 
@@ -206,6 +232,16 @@ impl Interaction {
             *r = s.center;
         }
         app.move_spheres(&self.scene, &motion);
+
+        let mut moved = Vec::new();
+        for (i, (body, last)) in self.world.rigids.iter().zip(&mut self.rendered_props).enumerate() {
+            if body.pose != *last {
+                moved.push((i, body.pose, *last));
+                self.scene.move_prop(i, body.pose);
+                *last = body.pose;
+            }
+        }
+        app.move_props(&self.scene, &moved);
     }
 
     /// Change the material of a sphere, or of every triangle sharing the picked one's
@@ -217,7 +253,12 @@ impl Interaction {
                 self.scene.spheres[index].material = material;
                 None
             }
-            Target::Mesh { tri } => {
+            Target::Mesh { .. } | Target::Prop { .. } => {
+                let tri = match target {
+                    Target::Prop { index } => self.scene.props[index].tris.start,
+                    Target::Mesh { tri } => tri,
+                    Target::Sphere { .. } => unreachable!(),
+                };
                 let was_light = matches!(self.scene.tri_attribs[tri].material, Material::Emissive { .. });
                 if was_light || matches!(material, Material::Emissive { .. }) {
                     return false;

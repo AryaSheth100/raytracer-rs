@@ -26,7 +26,8 @@ struct TemporalUniforms {
     motion_count: u32,
     // 1 if the camera did not move since the last frame.
     camera_still: u32,
-    _pad0: u32,
+    // Moving meshes in `sphere_motion`, from PROP_BASE.
+    prop_count: u32,
     _pad1: u32,
     _pad2: u32,
 };
@@ -40,7 +41,40 @@ struct TemporalUniforms {
 // Output in raw_accum layout for GpuDenoiser (with variance_is_ready = 1)
 @group(0) @binding(4) var<storage, read_write> temporal_accum: array<vec4<f32>>;
 // Per sphere: its previous minus its current centre (sphere i has mesh id i + 1).
+// From PROP_BASE, four per moving mesh: its material record in x (mesh id -(record + 1)), and
+// the rows of the matrix from its current to its previous position.
 @group(0) @binding(5) var<storage, read> sphere_motion: array<vec4<f32>>;
+
+const PROP_BASE: u32 = 1024u;
+
+struct Moved {
+    pos: vec3<f32>,
+    normal: vec3<f32>,
+};
+
+// Where a point of the surface `mesh_id` was in the previous frame.
+fn where_before(mesh_id: f32, pos: vec3<f32>, normal: vec3<f32>) -> Moved {
+    let id = i32(round(mesh_id));
+    if (id > 0 && u32(id) <= params.motion_count) {
+        return Moved(pos + sphere_motion[u32(id) - 1u].xyz, normal);
+    }
+    if (id < 0) {
+        for (var i = 0u; i < params.prop_count; i = i + 1u) {
+            let k = PROP_BASE + i * 4u;
+            if (i32(sphere_motion[k].x) == -id - 1) {
+                let a = sphere_motion[k + 1u];
+                let b = sphere_motion[k + 2u];
+                let c = sphere_motion[k + 3u];
+                let p = vec4<f32>(pos, 1.0);
+                return Moved(
+                    vec3<f32>(dot(a, p), dot(b, p), dot(c, p)),
+                    vec3<f32>(dot(a.xyz, normal), dot(b.xyz, normal), dot(c.xyz, normal)),
+                );
+            }
+        }
+    }
+    return Moved(pos, normal);
+}
 
 fn luma(c: vec3<f32>) -> f32 {
     return 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
@@ -154,13 +188,11 @@ fn reproject_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Reflections slide over a surface as the view turns. Only average as many frames as keep
     // the reflected direction within half the lobe.
     var slide: f32 = 0.0;
+    var normal_before = curr_normal;
     if (is_geom) {
-        var world_pos = params.curr_origin.xyz + ray_dir * curr_depth;
-        if (curr_mesh_id > 0.75 && u32(curr_mesh_id + 0.5) <= params.motion_count) {
-            // Where this point of the moving sphere was in the previous frame.
-            world_pos = world_pos + sphere_motion[u32(curr_mesh_id + 0.5) - 1u].xyz;
-        }
-        proj_vec = world_pos - params.prev_origin.xyz;
+        let before = where_before(curr_mesh_id, params.curr_origin.xyz + ray_dir * curr_depth, curr_normal);
+        normal_before = before.normal;
+        proj_vec = before.pos - params.prev_origin.xyz;
         expected_prev_depth = length(proj_vec);
         let lobe = lobe_width(curr_mesh_id);
         if (lobe < 0.99) {
@@ -214,7 +246,7 @@ fn reproject_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
 
                 if (is_geom && !is_mirrored) {
                     if (abs(curr_mesh_id - h2.z) > 0.5) { continue; }
-                    if (dot(curr_normal, h1.xyz) < 0.8) { continue; }
+                    if (dot(normal_before, h1.xyz) < 0.8) { continue; }
                     if (abs(expected_prev_depth - h1.w) > depth_tol) { continue; }
                 }
 
@@ -446,12 +478,9 @@ fn resolve_taa(@builtin(global_invocation_id) gid: vec3<u32>) {
     let front_dir = pixel_ray_dir_curr(u32(front.x), u32(front.y));
     var to_point = front_dir;
     if (front_depth < 1e30) {
-        var world = params.curr_origin.xyz + front_dir * front_depth / f32(max(params.sample_count, 1u));
+        let world = params.curr_origin.xyz + front_dir * front_depth / f32(max(params.sample_count, 1u));
         let id = raw_accum[(u32(front.y) * params.width + u32(front.x)) * 3u + 2u].w;
-        if (id > 0.75 && u32(id + 0.5) <= params.motion_count) {
-            world = world + sphere_motion[u32(id + 0.5) - 1u].xyz;
-        }
-        to_point = world - params.prev_origin.xyz;
+        to_point = where_before(id, world, front_dir).pos - params.prev_origin.xyz;
     }
     let proj = project_to_prev(to_point);
     let prev = vec2<f32>(f32(x), f32(y)) + proj.xy - vec2<f32>(front);

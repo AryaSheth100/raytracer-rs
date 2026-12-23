@@ -45,7 +45,9 @@ impl Default for TemporalConfig {
 }
 
 /// Most spheres with individual motion vectors.
+/// (`PROP_BASE` in temporal.wgsl: the moving meshes follow.)
 const MAX_MOTION: usize = 1024;
+const MAX_PROP_MOTION: usize = 32;
 
 /// Camera parameters needed for 3D world-space <-> pixel reprojection.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -252,7 +254,8 @@ struct GpuTemporalUniforms {
     sigma_a_sq: f32,
     motion_count: u32,
     camera_still: u32,
-    _pad: [u32; 3],
+    prop_count: u32,
+    _pad: [u32; 2],
 }
 
 fn band_rows(width: u32, height: u32, max_pixels: u32) -> u32 {
@@ -281,6 +284,7 @@ pub struct GpuTemporal {
     bind_groups: [wgpu::BindGroup; 2],
     motion_buf: wgpu::Buffer,
     motion_count: u32,
+    prop_count: u32,
     curr_idx: usize,
     max_pixels_per_dispatch: u32,
 }
@@ -407,7 +411,7 @@ impl GpuTemporal {
 
         let motion_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("temporal-sphere-motion"),
-            size: MAX_MOTION as u64 * 16,
+            size: (MAX_MOTION + MAX_PROP_MOTION * 4) as u64 * 16,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -453,6 +457,7 @@ impl GpuTemporal {
             bind_groups,
             motion_buf,
             motion_count: 0,
+            prop_count: 0,
             curr_idx: 0,
             max_pixels_per_dispatch: MAX_PIXELS_PER_DISPATCH,
         }
@@ -532,6 +537,26 @@ impl GpuTemporal {
         }
     }
 
+    /// The same for meshes: material record, pose now and pose at the last frame.
+    pub fn set_prop_motion(&mut self, queue: &wgpu::Queue, moved: &[(u32, crate::rigid::Pose, crate::rigid::Pose)]) {
+        let moved = &moved[..moved.len().min(MAX_PROP_MOTION)];
+        self.prop_count = moved.len() as u32;
+        let mut data: Vec<[f32; 4]> = Vec::with_capacity(moved.len() * 4);
+        for (record, now, before) in moved {
+            let turn = before.rot.after(&now.rot.inverse());
+            let shift = before.pos - turn.apply(now.pos);
+            let axes = [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)]
+                .map(|(x, y, z)| turn.apply(crate::vec3::Vec3::new(x, y, z)));
+            data.push([*record as f32, 0.0, 0.0, 0.0]);
+            for row in 0..3 {
+                data.push([axes[0].get(row) as f32, axes[1].get(row) as f32, axes[2].get(row) as f32, shift.get(row) as f32]);
+            }
+        }
+        if !data.is_empty() {
+            queue.write_buffer(&self.motion_buf, MAX_MOTION as u64 * 16, bytemuck::cast_slice(&data));
+        }
+    }
+
     fn write_uniforms(
         &self,
         queue: &wgpu::Queue,
@@ -565,7 +590,8 @@ impl GpuTemporal {
             sigma_a_sq: cfg.sigma_albedo * cfg.sigma_albedo,
             motion_count: self.motion_count,
             camera_still: u32::from(c == p),
-            _pad: [0; 3],
+            prop_count: self.prop_count,
+            _pad: [0; 2],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
     }

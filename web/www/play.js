@@ -1,4 +1,4 @@
-// Direct manipulation of the scene: grab and throw balls, edit objects, time of day.
+// Direct manipulation of the scene: grab and throw balls and movable meshes, edit objects, time of day.
 // The engine (picking, physics, live scene updates) is in Rust; this maps pointer input to it
 // and owns the object editor card.
 
@@ -129,7 +129,7 @@ export function setupPlay({ viewer, canvas, clickSelects, reloadScene, sceneSky,
     const on = interactive();
     $("play-group").classList.toggle("disabled", !on);
     $("play-hint").textContent = on
-      ? "Drag any ball to pick it up and let go to throw it. Click an object to change its material."
+      ? "Drag things that can move to pick them up, let go to throw them. Click an object to change its material."
       : "Grabbing, throwing and editing need WebGPU.";
   }
   refresh();

@@ -483,6 +483,8 @@ impl WebGpuViewer {
         let Some(p) = pick else { return String::new() };
         let (kind, movable) = match p.target {
             Target::Sphere { movable, .. } => ("ball", movable),
+            // Movable meshes are edited like any other mesh surface.
+            Target::Prop { .. } => ("mesh", true),
             Target::Mesh { .. } => ("mesh", false),
         };
         format!(r#"{{"kind":"{kind}","movable":{movable},{}}}"#, describe_material(p.material))

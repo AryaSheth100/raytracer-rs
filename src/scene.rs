@@ -2589,13 +2589,13 @@ pub fn playground_scene(accel: AccelMode) -> Scene {
         rot: Rotation::about(axis, degrees.to_radians()),
     };
     let (up, side) = (Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
-    let cube = |m: Material| rounded_cube(0.3, 0.06, m);
+    let cube = |m: Material| rounded_cube(0.25, 0.05, m);
     Scene::with_prims(spheres, geoms, attribs, Vec::new(), Vec::new(), true, AccelMode::None)
-        .with_prop(torus_knot(0.6, 0.12, metal(1.0, 0.71, 0.29, 0.12)), place(1.0, 0.655, 3.35, side, 80.0))
+        .with_prop(torus_knot(0.46, 0.092, metal(1.0, 0.71, 0.29, 0.12)), place(1.15, 0.5315, 3.0, side, 80.0))
         .with_prop(torus(0.5, 0.09, glass), place(2.1, 0.09, 2.3, up, 0.0))
-        .with_prop(cube(matte(0.1, 0.5, 0.55)), place(-3.35, 0.3, 2.6, up, 20.0))
-        .with_prop(cube(matte(0.93, 0.9, 0.84)), place(-2.6, 0.3, 3.2, up, -12.0))
-        .with_prop(cube(metal(0.95, 0.6, 0.45, 0.2)), place(-2.95, 0.9, 2.9, up, 38.0))
+        .with_prop(cube(matte(0.1, 0.5, 0.55)), place(-0.95, 0.25, 3.55, up, 24.0))
+        .with_prop(cube(matte(0.93, 0.9, 0.84)), place(-0.3, 0.25, 3.75, up, 4.0))
+        .with_prop(cube(metal(0.95, 0.6, 0.45, 0.2)), place(-0.6, 0.75, 3.65, up, 40.0))
         .rebuilt(accel)
 }
 

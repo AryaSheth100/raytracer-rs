@@ -500,6 +500,17 @@ impl ViewerApp {
         self.logic.needs_reset = true;
     }
 
+    /// Upload moved meshes: index, pose now and pose at the last frame. Like `move_spheres`.
+    pub fn move_props(&mut self, scene: &Scene, moved: &[(usize, crate::rigid::Pose, crate::rigid::Pose)]) {
+        let indices: Vec<usize> = moved.iter().map(|m| m.0).collect();
+        self.renderer.update_props(scene, &indices);
+        let motion: Vec<_> =
+            moved.iter().filter_map(|&(i, now, before)| Some((self.renderer.prop_material(i)?, now, before))).collect();
+        self.temporal.set_prop_motion(&self.renderer.queue().clone(), &motion);
+        self.scene_moved = true;
+        self.logic.needs_reset = true;
+    }
+
     /// Upload a scene with added spheres (and possibly lights) without dropping history.
     pub fn add_sphere(&mut self, scene: &Scene) {
         self.renderer.update_lights(scene);
@@ -866,7 +877,9 @@ impl ViewerApp {
         let temporal_cfg = if scene_moved {
             TemporalConfig { alpha_min: 0.16, max_history_len: 8.0, ..self.temporal_cfg }
         } else {
-            self.temporal.set_sphere_motion(&self.renderer.queue().clone(), &[]);
+            let queue = self.renderer.queue().clone();
+            self.temporal.set_sphere_motion(&queue, &[]);
+            self.temporal.set_prop_motion(&queue, &[]);
             self.temporal_cfg
         };
 
