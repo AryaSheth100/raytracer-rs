@@ -1157,6 +1157,12 @@ async function main() {
     const time = play.timeOfDay();
     if (time !== null) q.set("time", time.toFixed(2));
     q.set("cam", camState().map((v) => Number(v.toPrecision(7))).join(","));
+    // What was moved, thrown and edited, packed into the link itself.
+    const things = backendMode === "webgpu" ? gpuViewer.arrangement() : [];
+    if (things.length) {
+      const text = btoa(Array.from(things, (b) => String.fromCharCode(b)).join(""));
+      q.set("things", text.replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", ""));
+    }
     return url.toString();
   }
   els.copyLinkBtn.addEventListener("click", async () => {
@@ -1417,6 +1423,17 @@ async function main() {
     }
     const time = parseFloat(params0.get("time"));
     if (Number.isFinite(time)) play.setTimeOfDay(time);
+    const things = params0.get("things");
+    if (things && backendMode === "webgpu") {
+      let ok = false;
+      try {
+        const text = atob(things.replaceAll("-", "+").replaceAll("_", "/"));
+        ok = gpuViewer.arrange(Uint8Array.from(text, (c) => c.charCodeAt(0)));
+      } catch (_) {
+        // not base64: handled like any other damage
+      }
+      if (!ok) showToast("This link is damaged, so things are where they started");
+    }
     const cam = (params0.get("cam") || "").split(",").map(Number);
     if (cam.length === 9 && cam.every(Number.isFinite)) {
       if (activeController().set_camera_state(new Float64Array(cam))) {

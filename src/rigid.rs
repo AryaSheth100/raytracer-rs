@@ -19,6 +19,16 @@ impl Rotation {
         Self { w: (angle * 0.5).cos(), v: axis * (angle * 0.5).sin() }
     }
 
+    pub fn to_array(&self) -> [f64; 4] {
+        [self.w, self.v.x, self.v.y, self.v.z]
+    }
+
+    /// From any multiple of `to_array`'s result; `None` for all zeros.
+    pub fn from_array([w, x, y, z]: [f64; 4]) -> Option<Self> {
+        let n = (w * w + x * x + y * y + z * z).sqrt();
+        (n > 1e-9).then(|| Self { w: w / n, v: Vec3::new(x, y, z) / n })
+    }
+
     pub fn apply(&self, p: Vec3) -> Vec3 {
         let t = self.v.cross(p) * 2.0;
         p + t * self.w + self.v.cross(t)

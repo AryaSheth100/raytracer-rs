@@ -508,6 +508,23 @@ impl WebGpuViewer {
         self.interaction.set_material(&mut self.app, target, material)
     }
 
+    /// What was moved, thrown and edited, for a shareable link. Empty if nothing was.
+    pub fn arrangement(&self) -> Vec<u8> {
+        let a = self.interaction.arrangement();
+        if a.is_empty() || !self.is_interactive() { Vec::new() } else { a.to_bytes() }
+    }
+
+    /// Restore such an arrangement. False if it is damaged.
+    pub fn arrange(&mut self, bytes: &[u8]) -> bool {
+        match raytracer_rs::viewer::arrangement::Arrangement::from_bytes(bytes) {
+            Some(a) if self.is_interactive() => {
+                self.interaction.arrange(&mut self.app, &a);
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn grab(&mut self, x: f64, y: f64) -> bool {
         self.is_interactive() && self.interaction.grab(&self.app.camera(), x, y)
     }

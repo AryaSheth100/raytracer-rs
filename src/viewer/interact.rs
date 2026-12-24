@@ -11,6 +11,7 @@ use crate::bvh::PRIM_TRI_BIT;
 use crate::scene::{Camera, Scene, Sphere};
 use crate::vec3::{Color, Point, Vec3};
 use crate::viewer::app::ViewerApp;
+use crate::viewer::arrangement::Arrangement;
 pub use crate::viewer::interact_geometry::{project_segment, view_ray};
 
 /// What the pointer is over.
@@ -37,6 +38,9 @@ pub struct Interaction {
     /// Sphere centres at the last rendered frame.
     rendered: Vec<Point>,
     rendered_props: Vec<Pose>,
+    /// Where things were at first, and what was edited since: see `arrangement`.
+    first: (Vec<Point>, Vec<Pose>),
+    edited: Vec<(Target, Material)>,
     /// Drag plane of the held ball: distance along the view axis, and the grab offset.
     grab: Option<(f64, Vec3)>,
     /// Spheres of the original scene; balls added later are recycled first.
@@ -54,9 +58,13 @@ impl Interaction {
         let mut world = World::from_scene(&scene);
         world.rigids = scene.props.iter().map(|p| p.body.clone()).collect();
         let n = scene.spheres.len();
+        let centres: Vec<Point> = scene.spheres.iter().map(|s| s.center).collect();
+        let poses: Vec<Pose> = scene.props.iter().map(|p| p.pose).collect();
         Self {
-            rendered: scene.spheres.iter().map(|s| s.center).collect(),
-            rendered_props: scene.props.iter().map(|p| p.pose).collect(),
+            first: (centres.clone(), poses.clone()),
+            edited: Vec::new(),
+            rendered: centres,
+            rendered_props: poses,
             scene,
             world,
             grab: None,
@@ -105,10 +113,7 @@ impl Interaction {
             Target::Sphere { index, movable: !self.world.bodies[index].fixed }
         } else {
             let tri = (hit.prim_ref & !PRIM_TRI_BIT) as usize;
-            match self.scene.props.iter().position(|p| p.tris.contains(&tri)) {
-                Some(index) => Target::Prop { index },
-                None => Target::Mesh { tri },
-            }
+            self.target_of_triangle(tri)
         };
         Some(Pick { target, point: hit.point, material: self.material_of(target) })
     }
@@ -219,6 +224,78 @@ impl Interaction {
         app.add_sphere(&self.scene);
     }
 
+    /// Everything that differs from the scene as it was opened.
+    pub fn arrangement(&self) -> Arrangement {
+        let s = &self.scene;
+        let moved = |a: Point, b: Point| (a - b).length() > 1e-6;
+        let mut out = Arrangement::default();
+        for (i, (now, first)) in s.spheres.iter().zip(&self.first.0).enumerate() {
+            if moved(now.center, *first) {
+                out.balls.push((i, now.center));
+            }
+        }
+        for (i, (now, first)) in s.props.iter().zip(&self.first.1).enumerate() {
+            if now.pose != *first {
+                out.props.push((i, now.pose));
+            }
+        }
+        out.added = s.spheres[self.base_spheres..].iter().map(|b| (b.center, b.radius, b.material)).collect();
+        for &(target, material) in &self.edited {
+            match target {
+                Target::Sphere { index, .. } if index < self.base_spheres => out.ball_materials.push((index, material)),
+                Target::Sphere { .. } => {} // saved with the added ball
+                Target::Prop { index } => out.mesh_materials.push((s.props[index].tris.start, material)),
+                Target::Mesh { tri } => out.mesh_materials.push((tri, material)),
+            }
+        }
+        out
+    }
+
+    /// Put things where a saved arrangement has them, at rest. Ignores what doesn't fit the
+    /// scene.
+    pub fn arrange(&mut self, app: &mut ViewerApp, saved: &Arrangement) {
+        for &(i, pos) in &saved.balls {
+            if i < self.base_spheres && !self.world.bodies[i].fixed {
+                self.scene.spheres[i].center = pos;
+                self.world.bodies[i].pos = pos;
+            }
+        }
+        for &(i, pose) in &saved.props {
+            if i < self.scene.props.len() {
+                self.world.rigids[i].pose = pose;
+                self.scene.move_prop(i, pose);
+            }
+        }
+        for &(center, radius, material) in &saved.added {
+            if self.scene.spheres.len() < self.max_spheres {
+                self.scene.spheres.push(Sphere { center, radius, material });
+                self.world.bodies.push(Body::new(center, radius, false));
+                self.spawned += 1;
+            }
+        }
+        self.rendered = self.scene.spheres.iter().map(|s| s.center).collect();
+        self.rendered_props = self.scene.props.iter().map(|p| p.pose).collect();
+        self.scene.rebuild_lights();
+        app.replace_things(&self.scene);
+        for &(index, material) in &saved.ball_materials {
+            if index < self.base_spheres {
+                self.set_material(app, Target::Sphere { index, movable: !self.world.bodies[index].fixed }, material);
+            }
+        }
+        for &(tri, material) in &saved.mesh_materials {
+            if tri < self.scene.tri_geoms.len() {
+                self.set_material(app, self.target_of_triangle(tri), material);
+            }
+        }
+    }
+
+    fn target_of_triangle(&self, tri: usize) -> Target {
+        match self.scene.props.iter().position(|p| p.tris.contains(&tri)) {
+            Some(index) => Target::Prop { index },
+            None => Target::Mesh { tri },
+        }
+    }
+
     /// Advance the physics and upload what moved. Call once per rendered frame.
     pub fn step(&mut self, app: &mut ViewerApp, dt_secs: f64) {
         if !self.world.step(dt_secs, &self.scene) {
@@ -272,6 +349,8 @@ impl Interaction {
                 Some((tri, material))
             }
         };
+        self.edited.retain(|(t, _)| *t != target);
+        self.edited.push((target, material));
         self.scene.rebuild_lights();
         app.apply_scene_edit(&self.scene, edited_tri);
         true

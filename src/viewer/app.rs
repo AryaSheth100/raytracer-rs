@@ -513,6 +513,12 @@ impl ViewerApp {
         self.logic.needs_reset = true;
     }
 
+    /// Upload a scene in which any spheres and props are elsewhere, without a trace of before.
+    pub fn replace_things(&mut self, scene: &Scene) {
+        self.renderer.update_props(scene, &(0..scene.props.len()).collect::<Vec<_>>());
+        self.apply_scene_edit(scene, None);
+    }
+
     /// Upload a scene with added spheres (and possibly lights) without dropping history.
     pub fn add_sphere(&mut self, scene: &Scene) {
         self.renderer.update_lights(scene);
