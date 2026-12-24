@@ -28,8 +28,9 @@ struct TemporalUniforms {
     camera_still: u32,
     // Moving meshes in `sphere_motion`, from PROP_BASE.
     prop_count: u32,
-    _pad1: u32,
-    _pad2: u32,
+    // Size of the old image in `resample_history`.
+    old_width: u32,
+    old_height: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: TemporalUniforms;
@@ -521,4 +522,42 @@ fn resolve_taa(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     history_curr[p] = vec4<f32>(taa_expand(clamp(from_ycocg(result), vec3<f32>(0.0), vec3<f32>(0.9999))), 1.0);
+}
+
+// ---- Carrying the picture over to another resolution ----
+// Bindings: raw_accum is the old accumulation (`sample_count` samples), history_prev the old
+// displayed image (one vec4 per pixel), history_curr the new history and temporal_accum the new
+// anti-aliasing history.
+
+@compute @workgroup_size(8, 4, 1)
+fn resample_history(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let x = gid.x;
+    let y = gid.y + params.row_offset;
+    if (x >= params.width || y >= params.height) {
+        return;
+    }
+    let old = vec2<i32>(i32(params.old_width), i32(params.old_height));
+    let at = (vec2<f32>(f32(x), f32(y)) + 0.5) * vec2<f32>(old) / vec2<f32>(f32(params.width), f32(params.height));
+    let corner = floor(at - 0.5);
+    let f = at - 0.5 - corner;
+    var color = vec3<f32>(0.0);
+    for (var i: i32 = 0; i < 4; i = i + 1) {
+        let d = vec2<i32>(i & 1, i >> 1u);
+        let q = clamp(vec2<i32>(corner) + d, vec2<i32>(0), old - 1);
+        let w = select(1.0 - f.x, f.x, d.x == 1) * select(1.0 - f.y, f.y, d.y == 1);
+        color = color + history_prev[u32(q.y) * params.old_width + u32(q.x)].xyz * w;
+    }
+    // What the pixel shows can't be averaged: take the nearest one's.
+    let nearest = clamp(vec2<i32>(at), vec2<i32>(0), old - 1);
+    let o = (u32(nearest.y) * params.old_width + u32(nearest.x)) * 3u;
+    let inv_n = 1.0 / f32(max(params.sample_count, 1u));
+    let depth = raw_accum[o + 1u].w * inv_n;
+    let normal = select(vec3<f32>(0.0), safe_normalize(raw_accum[o + 2u].xyz), depth > 0.0);
+    let brightness = luma(color);
+
+    let p = y * params.width + x;
+    history_curr[p * 3u] = vec4<f32>(color, min(f32(params.sample_count), params.max_history_len));
+    history_curr[p * 3u + 1u] = vec4<f32>(normal, depth);
+    history_curr[p * 3u + 2u] = vec4<f32>(brightness, brightness * brightness, raw_accum[o + 2u].w, 0.0);
+    temporal_accum[p] = vec4<f32>(color, 1.0);
 }

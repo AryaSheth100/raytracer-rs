@@ -1030,6 +1030,53 @@ mod tests {
         assert!((dim / bright - 0.1).abs() < 0.03, "{dim} after {bright}");
     }
 
+    /// Another resolution goes on from the picture at hand instead of starting from noise.
+    #[test]
+    fn resizing_keeps_the_picture() {
+        use crate::scene::{demo_camera, demo_scene, AccelMode};
+        let (scene, camera) = (demo_scene(2026, AccelMode::Bvh2), demo_camera(1.6));
+        let Ok(gpu) = crate::gpu::GpuRenderer::new(&scene, &camera, 8, 8) else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        // Error of the first frame at the new size against the settled picture there.
+        let first_frame_error = |temporal: bool| {
+            let config = ViewerConfig { denoiser: true, temporal, fixed_spp: Some(1), ..Default::default() };
+            let (device, queue) = (gpu.device().clone(), gpu.queue().clone());
+            let mut app = ViewerApp::new(device, queue, "test".into(), format, &scene, &camera, 160, 100, config).unwrap();
+            let draw = |app: &mut ViewerApp, frames: usize| -> Vec<Color> {
+                let (width, height) = app.dimensions();
+                let target = gpu.device().create_texture(&wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                for _ in 0..frames {
+                    app.render_frame(&target.create_view(&Default::default()), 16.0, true);
+                }
+                app.denoiser().read_output(gpu.device(), gpu.queue())
+            };
+            draw(&mut app, 256);
+            app.resize(240, 150);
+            let first = draw(&mut app, 1);
+            let settled = draw(&mut app, 400);
+            let shown = |v: f64| v.clamp(0.0, 1.0).sqrt();
+            let sq = |a: f64, b: f64| (shown(a) - shown(b)).powi(2);
+            let sum: f64 = first.iter().zip(&settled).map(|(a, b)| sq(a.x, b.x) + sq(a.y, b.y) + sq(a.z, b.z)).sum();
+            (sum / (3 * first.len()) as f64).sqrt()
+        };
+        let (kept, restarted) = (first_frame_error(true), first_frame_error(false));
+        eprintln!("first frame after resizing: rmse {kept:.4}, restarting {restarted:.4}");
+        assert!(kept < restarted * 0.75);
+    }
+
     /// Reflections must slide over glossy metal as the camera moves, not stick to it.
     #[test]
     fn reflections_do_not_stick_to_glossy_surfaces() {

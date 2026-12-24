@@ -255,7 +255,7 @@ struct GpuTemporalUniforms {
     motion_count: u32,
     camera_still: u32,
     prop_count: u32,
-    _pad: [u32; 2],
+    old_size: [u32; 2],
 }
 
 fn band_rows(width: u32, height: u32, max_pixels: u32) -> u32 {
@@ -272,6 +272,7 @@ pub struct GpuTemporal {
     reproject_pipeline: wgpu::ComputePipeline,
     transition_pipeline: wgpu::ComputePipeline,
     taa_pipeline: wgpu::ComputePipeline,
+    resample_pipeline: wgpu::ComputePipeline,
     /// The resolved image of the last two frames, and which one is written next.
     taa_bufs: [wgpu::Buffer; 2],
     taa_idx: usize,
@@ -398,13 +399,13 @@ impl GpuTemporal {
             })
         };
 
-            let pipelines = ["seed_history", "reproject_temporal", "transition_still", "resolve_taa"].map(make_pipeline);
+            let pipelines = ["seed_history", "reproject_temporal", "transition_still", "resolve_taa", "resample_history"].map(make_pipeline);
             (bind_group_layout, pipelines)
         };
-        let (bind_group_layout, [seed_pipeline, reproject_pipeline, transition_pipeline, taa_pipeline]) = match reuse {
+        let (bind_group_layout, [seed_pipeline, reproject_pipeline, transition_pipeline, taa_pipeline, resample_pipeline]) = match reuse {
             Some(t) => (
                 t.bind_group_layout.clone(),
-                [&t.seed_pipeline, &t.reproject_pipeline, &t.transition_pipeline, &t.taa_pipeline].map(Clone::clone),
+                [&t.seed_pipeline, &t.reproject_pipeline, &t.transition_pipeline, &t.taa_pipeline, &t.resample_pipeline].map(Clone::clone),
             ),
             None => compile(),
         };
@@ -447,6 +448,7 @@ impl GpuTemporal {
             reproject_pipeline,
             transition_pipeline,
             taa_pipeline,
+            resample_pipeline,
             taa_bufs,
             taa_idx: 0,
             taa_image: None,
@@ -591,7 +593,7 @@ impl GpuTemporal {
             motion_count: self.motion_count,
             camera_still: u32::from(c == p),
             prop_count: self.prop_count,
-            _pad: [0; 2],
+            old_size: [0; 2],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
     }
@@ -732,6 +734,39 @@ impl GpuTemporal {
         if let Some((image, _)) = &self.taa_image {
             encoder.copy_buffer_to_buffer(image, 0, &self.taa_bufs[1 - self.taa_idx], 0, image.size());
         }
+    }
+
+    /// Start from the picture of another resolution: its accumulation (`samples` per pixel) and
+    /// the image shown. The next frame can then go on as if nothing had happened.
+    #[allow(clippy::too_many_arguments)]
+    pub fn carry_over(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        old_size: (u32, u32),
+        old_accum: &wgpu::Buffer,
+        old_image: &wgpu::Buffer,
+        samples: u32,
+        cam: &Camera,
+        cfg: &TemporalConfig,
+    ) {
+        self.write_uniforms(queue, cam, cam, samples, 0.0, cfg);
+        let offset = std::mem::offset_of!(GpuTemporalUniforms, old_size) as u64;
+        queue.write_buffer(&self.uniform_buf, offset, bytemuck::cast_slice(&[old_size.0, old_size.1]));
+        // Into the buffers that the next pass reads as the previous frame.
+        let bind_group = Self::make_bind_group(
+            device,
+            &self.bind_group_layout,
+            &self.uniform_buf,
+            old_accum,
+            old_image,
+            &self.history_bufs[1 - self.curr_idx],
+            &self.taa_bufs[1 - self.taa_idx],
+            &self.motion_buf,
+        );
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("carry-over") });
+        self.dispatch_banded(&mut encoder, queue, &self.resample_pipeline, &bind_group, "resample", None);
+        queue.submit(Some(encoder.finish()));
     }
 
     /// Temporal anti-aliasing of the attached image, in place. Uses the cameras of the

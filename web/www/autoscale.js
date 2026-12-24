@@ -22,8 +22,10 @@ export function createAutoScale(apply) {
   let easy = false; // a scene expected to be fast
 
   const wanted = (ms) => {
-    const [own, other] = ms === MOVING_MS ? [known.moving, known.resting] : [known.resting, known.moving];
-    const full = own.get(scene) ?? other.get(scene);
+    const moving = ms === MOVING_MS;
+    const [own, other] = moving ? [known.moving, known.resting] : [known.resting, known.moving];
+    // Until it has been measured, guess from the other one.
+    const full = own.get(scene) ?? (other.has(scene) ? other.get(scene) * (moving ? 0.5 : 2) : undefined);
     if (full === undefined) return factor;
     return Math.min(1, Math.max(MIN_FACTOR, Math.sqrt(ms / full)));
   };
@@ -46,7 +48,7 @@ export function createAutoScale(apply) {
       if (on === enabled) return;
       enabled = on;
       samples = [];
-      if (on) factor = known.moving.has(scene) ? wanted(MOVING_MS) : easy ? 1 : FIRST_GUESS;
+      if (on) factor = known.moving.has(scene) || known.resting.has(scene) ? wanted(MOVING_MS) : easy ? 1 : FIRST_GUESS;
     },
     setScene(id, light) {
       scene = id;
@@ -54,7 +56,7 @@ export function createAutoScale(apply) {
       samples = [];
       skip = 6;
       lastMove = performance.now();
-      if (enabled) factor = known.moving.has(id) ? wanted(MOVING_MS) : light ? 1 : FIRST_GUESS;
+      if (enabled) factor = known.moving.has(id) || known.resting.has(id) ? wanted(MOVING_MS) : light ? 1 : FIRST_GUESS;
     },
     /// The user is about to move something: don't wait for the first slow frame.
     wake(now) {

@@ -687,9 +687,25 @@ impl ViewerApp {
         if (width, height) == (self.width, self.height) {
             return;
         }
+        // The same view at another resolution: keep the picture and sharpen it from there.
+        let (old_w, old_h) = (self.width, self.height);
+        let same_shape = (old_w as f64 * height as f64 / (old_h as f64 * width as f64) - 1.0).abs() < 0.01;
+        let samples = self.renderer.total_samples();
+        let keep = same_shape
+            && samples > 0
+            && self.denoised_last_frame
+            && self.logic.temporal_enabled
+            && !self.logic.hard_reset;
+        let old_accum = self.renderer.accum_buffer().clone();
+        let old_image = self.denoiser.output_buffer().clone();
+
         self.width = width;
         self.height = height;
+        let moved = !cameras_equal(&self.logic.camera.to_camera(), &self.prev_camera);
         self.logic.camera.set_aspect(width as f64 / height as f64);
+        if !moved {
+            self.prev_camera = self.logic.camera.to_camera();
+        }
         self.renderer.resize(width, height);
         self.set_split(self.split);
         self.denoiser = self.denoiser.resized(self.renderer.device(), width, height);
@@ -715,10 +731,16 @@ impl ViewerApp {
             self.renderer.accum_buffer(),
             self.denoiser.output_buffer(),
         );
-        self.history_valid = false;
-        self.in_temporal_motion = false;
+        if keep {
+            let (device, queue) = (self.renderer.device().clone(), self.renderer.queue().clone());
+            let old_size = (old_w, old_h);
+            let (cam, cfg) = (&self.prev_camera, &self.temporal_cfg);
+            self.temporal.carry_over(&device, &queue, old_size, &old_accum, &old_image, samples, cam, cfg);
+        }
+        self.history_valid = keep;
+        self.in_temporal_motion = keep;
         self.logic.needs_reset = true;
-        self.logic.hard_reset = true;
+        self.logic.hard_reset = !keep;
     }
 
     fn harvest_ready_readbacks(&mut self) {

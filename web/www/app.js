@@ -448,7 +448,10 @@ function clampToLimits(w, h) {
 }
 
 // Follows the GPU's speed when the resolution is "auto" (see autoscale.js).
-const autoScale = createAutoScale(() => main._applyResize?.());
+let resizeBeforeDrawing = false; // resizing clears the canvas, so draw right after
+const autoScale = createAutoScale(() => {
+  resizeBeforeDrawing = true;
+});
 const fitsWindow = () => els.resSelect.value === "fit" || els.resSelect.value === "auto";
 
 function computeCanvasSize(scale) {
@@ -1487,6 +1490,10 @@ async function main() {
 
     if (!sceneSwitching) {
       if (backendMode === "webgpu") {
+        if (resizeBeforeDrawing) {
+          resizeBeforeDrawing = false;
+          applyResize();
+        }
         const stats = gpuViewer.render_frame(dtMs);
         if (stats) {
           updateStatsUi(stats);
