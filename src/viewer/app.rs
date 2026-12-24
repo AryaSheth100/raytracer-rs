@@ -4,6 +4,7 @@
 //! path so both native (`winit` / headless) and WebGPU (`wasm32`) can reuse it.
 
 use crate::denoise::DenoiseConfig;
+use crate::gpu::LightCacheUse;
 use crate::gpu::{DenoiseTarget, GpuDenoiser, GpuRenderer, GpuTemporal, TemporalConfig};
 use crate::scene::{Camera, Integrator, Scene};
 use crate::viewer::camera::{CameraController, Key, MouseButton, ViewerAction};
@@ -270,7 +271,7 @@ impl ViewerApp {
         height: u32,
         config: ViewerConfig,
     ) -> Result<Self, String> {
-        let mut renderer = crate::gpu::with_split_glass(|| {
+        let mut renderer = crate::gpu::for_interactive_view(|| {
             GpuRenderer::from_device(device, queue, adapter_name, scene, initial_camera, width, height)
         })?;
         renderer.set_depth(config.max_depth);
@@ -537,6 +538,11 @@ impl ViewerApp {
         self.scene_moved |= ok;
         self.logic.needs_reset |= ok;
         ok
+    }
+
+    #[cfg(test)]
+    pub fn renderer_mut_for_test(&mut self) -> &mut GpuRenderer {
+        &mut self.renderer
     }
 
     pub fn renderer(&self) -> &GpuRenderer {
@@ -896,6 +902,7 @@ impl ViewerApp {
             self.history_valid = false;
             self.in_temporal_motion = false;
             self.temporal.encode_clear(&mut encoder);
+            self.renderer.encode_clear_light_cache(&mut encoder);
             self.renderer.set_restir(self.logic.restir_enabled);
             self.renderer.set_camera(&curr_cam);
             self.renderer.set_integrator(self.logic.integrator);
@@ -945,6 +952,11 @@ impl ViewerApp {
             let seed = if scene_moved || self.in_temporal_motion { (self.generation as u32).wrapping_mul(4096) } else { 0 };
             self.renderer.set_frame_seed(seed);
             self.renderer.set_indirect_clamp(denoiser_on.then_some(INDIRECT_CLAMP));
+            // Only in motion: at rest the picture should converge to the truth.
+            let cached = temporal_active && self.in_temporal_motion;
+            self.renderer.set_light_cache(cached.then_some(if scene_moved { LightCacheUse::CHANGING } else { LightCacheUse::STEADY }));
+        } else {
+            self.renderer.set_light_cache(None);
         }
         self.logic.needs_reset = false;
         self.logic.hard_reset = false;

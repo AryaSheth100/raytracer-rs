@@ -81,6 +81,13 @@ struct Uniforms {
     // constants, so that all scenes share one compiled shader.
     threaded_count: u32,
     threaded_stride: u32,
+    // Light cache: its place in `accum` (0 = off), and how many results a cell averages.
+    cache_base: u32,
+    cache_keep: f32,
+    // Share of paths that go on past a known cell, to check it.
+    cache_refresh: f32,
+    // First bounce that may end in the cache.
+    cache_from: u32,
 };
 
 // Bounce limit of the current pixel.
@@ -1702,6 +1709,80 @@ fn spec_cauchy_ior(ior: f32, b: f32, l_nm: f32) -> f32 {
 
 // Rare bounced paths that find a tiny bright light (e.g. the sun in a mirror ball) show up as
 // speckles; the interactive viewer caps them while its denoiser is on.
+// ---- World-space light cache (interactive view) ----
+// A hash table over small patches of the scene's matte surfaces, holding the light they send
+// out divided by their colour. A path that reaches a known patch after its first bounce takes
+// the answer from there and ends; now and then it goes on instead and improves the answer.
+// Since those longer paths end in the cache too, it converges to light bounced many times.
+//
+// A cell is one vec4: the light, and check * 256 + count as an exactly stored integer. Writes
+// may race; a lost update costs nothing, as thousands arrive every frame.
+const CACHE_CELLS: u32 = 1u << 18u;
+const CACHE_PROBES: u32 = 4u;
+const CACHE_READY: u32 = 4u; // results before a cell may answer
+const CACHE_CELL_ANGLE: f32 = 0.04; // cell size relative to the distance from the camera
+
+struct CacheKey {
+    slot: u32,
+    check: u32,
+    size: f32,
+};
+
+fn cache_key(p: vec3<f32>, n: vec3<f32>) -> CacheKey {
+    let level = floor(log2(max(distance(p, params.cam_origin_lens.xyz), 1e-6) * CACHE_CELL_ANGLE));
+    let size = exp2(level);
+    let q = bitcast<vec3<u32>>(vec3<i32>(floor(p / size)));
+    let a = abs(n);
+    var side = select(4u, 5u, n.z < 0.0);
+    if (a.x >= a.y && a.x >= a.z) {
+        side = select(0u, 1u, n.x < 0.0);
+    } else if (a.y >= a.z) {
+        side = select(2u, 3u, n.y < 0.0);
+    }
+    let lod = bitcast<u32>(i32(level));
+    let h = pcg_hash(q.x + pcg_hash(q.y + pcg_hash(q.z + pcg_hash(lod * 8u + side))));
+    return CacheKey(h % CACHE_CELLS, (pcg_hash(h ^ 0x9e3779b9u) & 0xfffeu) + 1u, size);
+}
+
+// Light leaving the patch per unit of colour, and 1 if known.
+fn cache_read(key: CacheKey) -> vec4<f32> {
+    for (var i = 0u; i < CACHE_PROBES; i = i + 1u) {
+        let cell = accum[params.cache_base + (key.slot + i) % CACHE_CELLS];
+        let tag = u32(cell.w);
+        if (tag / 256u == key.check) {
+            return vec4<f32>(cell.xyz, select(0.0, 1.0, tag % 256u >= CACHE_READY));
+        }
+    }
+    return vec4<f32>(0.0);
+}
+
+fn cache_write(key: CacheKey, light: vec3<f32>) {
+    var weakest = key.slot;
+    var weakest_count = 256u;
+    for (var i = 0u; i < CACHE_PROBES; i = i + 1u) {
+        let at = (key.slot + i) % CACHE_CELLS;
+        let cell = accum[params.cache_base + at];
+        let tag = u32(cell.w);
+        let count = tag % 256u;
+        if (tag / 256u == key.check) {
+            let n = min(f32(count) + 1.0, params.cache_keep);
+            accum[params.cache_base + at] = vec4<f32>(mix(cell.xyz, light, 1.0 / n), f32(key.check * 256u + u32(n)));
+            return;
+        }
+        if (count < weakest_count) {
+            weakest = at;
+            weakest_count = count;
+        }
+    }
+    if (weakest_count > 1u) {
+        // All places are taken: wear down the least used one until it gives way.
+        let cell = accum[params.cache_base + weakest];
+        accum[params.cache_base + weakest].w = cell.w - 1.0;
+        return;
+    }
+    accum[params.cache_base + weakest] = vec4<f32>(light, f32(key.check * 256u + 1u));
+}
+
 fn clamp_indirect(c: vec3<f32>, active_here: bool) -> vec3<f32> {
     if (!active_here || params.indirect_clamp <= 0.0) {
         return c;
@@ -1738,6 +1819,11 @@ fn trace_path(
     var companions_alive = SPECTRAL;
     // Absorption σa of the glass interior the path is in (zero = outside).
     var medium_sigma = vec3<f32>(0.0);
+    // The patch whose light this path is measuring, and the state when it got there.
+    var learning = false;
+    var learn_key = CacheKey(0u, 0u, 0.0);
+    var learn_radiance = vec3<f32>(0.0);
+    var learn_throughput = vec3<f32>(1.0);
     if (SPECTRAL) {
         spec_begin(rand_f32(rng));
     }
@@ -1912,6 +1998,25 @@ fn trace_path(
             aov_recorded = true;
         }
 
+        if (LIGHT_CACHE && params.cache_base != 0u && bounce >= params.cache_from && !prev_specular && !learning
+            && sp.mat_type == MAT_LAMBERTIAN) {
+            // Look the light up a little to the side, so that cells don't show.
+            let onb_jitter = rand2(rng) - 0.5;
+            let own = cache_key(point, ng);
+            let aside = point + (onb.t * onb_jitter.x + onb.b * onb_jitter.y) * own.size;
+            let known = cache_read(cache_key(aside, ng));
+            // Too close to where it came from, the patch is seen too large.
+            let far_enough = hit.t > own.size;
+            if (known.w > 0.5 && far_enough && rand_f32(rng) > params.cache_refresh) {
+                radiance = radiance + clamp_indirect(throughput * sp.albedo_param.xyz * known.xyz, true);
+                break;
+            }
+            learning = true;
+            learn_key = own;
+            learn_radiance = radiance;
+            learn_throughput = throughput * max(sp.albedo_param.xyz, vec3<f32>(0.02));
+        }
+
         // Next-event estimation for non-delta BSDFs
         let skip_light_nee = restir_active && bounce == 0u && restir_handles_surface(sp);
         if (skip_light_nee) {
@@ -2073,6 +2178,9 @@ fn trace_path(
         cur_dir = bs.wi;
     }
 
+    if (LIGHT_CACHE && learning) {
+        cache_write(learn_key, (radiance - learn_radiance) / max(learn_throughput, vec3<f32>(1e-4)));
+    }
     if (SPECTRAL) {
         radiance = spec_to_rgb(radiance);
     }

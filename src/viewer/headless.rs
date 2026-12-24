@@ -941,6 +941,95 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The light cache may speed things up, but not change how bright a room is, and a lamp
+    /// that is switched off must not go on lighting the room from the cache.
+    #[test]
+    fn light_cache_is_faithful_and_follows_changes() {
+        use crate::bsdf::Material;
+        use crate::rigid::{Pose, Rotation};
+        use crate::scene::{AccelMode, Sphere};
+        // A closed grey room (a box seen from inside) with one lamp hanging in it.
+        let grey = Material::Lambertian { albedo: Color::new(0.7, 0.7, 0.7) };
+        let walls = crate::shapes::rounded_cube(2.0, 0.05, grey);
+        let lamp = |power: f64| Sphere {
+            center: Point::new(0.0, 1.2, 0.0),
+            radius: 0.25,
+            material: Material::Emissive { color: Color::new(power, power, power) },
+        };
+        let room = |power: f64| Scene::with_prims(
+            vec![lamp(power)], walls.geoms.clone(), walls.attribs.clone(), vec![], vec![], false, AccelMode::None,
+        ).into_dynamic();
+        let camera = |turn: f64| {
+            let r = Pose { pos: Point::default(), rot: Rotation::about(Point::new(0.0, 1.0, 0.0), turn) };
+            Camera::new(r.to_world(Point::new(1.2, 0.2, 1.2)), Point::new(0.0, -0.3, 0.0), 60.0, 1.6, 0.0)
+        };
+        let Ok(gpu) = crate::gpu::GpuRenderer::new(&room(8.0), &camera(0.0), 8, 8) else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        let (device, queue) = (gpu.device().clone(), gpu.queue().clone());
+        let (w, h) = (192u32, 120u32);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = target.create_view(&Default::default());
+        let config = ViewerConfig { denoiser: true, temporal: true, fixed_spp: Some(1), ..Default::default() };
+        // Only this traversal can change a scene while it runs.
+        crate::gpu::TEST_TRAVERSAL_OVERRIDE.with(|c| c.set(Some(crate::gpu::TraversalMode::Threaded)));
+        let app = ViewerApp::new(device, queue, "test".into(), format, &room(8.0), &camera(0.0), w, h, config);
+        crate::gpu::TEST_TRAVERSAL_OVERRIDE.with(|c| c.set(None));
+        let mut app = app.unwrap();
+        assert!(app.renderer().is_dynamic());
+        let mean = |app: &ViewerApp| {
+            let px = app.denoiser().read_output(app.renderer().device(), app.renderer().queue());
+            px.iter().map(|c| (c.x + c.y + c.z) / 3.0).map(|v| v.min(2.0)).sum::<f64>() / px.len() as f64
+        };
+        let mut turn = 0.0;
+        let mut orbit = |app: &mut ViewerApp, frames: usize| {
+            for _ in 0..frames {
+                turn += 0.004;
+                let c = camera(turn);
+                app.camera_mut().set_pose(c.origin, c.at);
+                app.mark_reset();
+                app.render_frame(&view, 16.0, true);
+            }
+        };
+        orbit(&mut app, 60);
+        let moving = mean(&app);
+        for _ in 0..512 {
+            app.render_frame(&view, 16.0, true);
+        }
+        let still = mean(&app);
+        eprintln!("room brightness: moving {moving:.4}, at rest {still:.4}");
+        assert!((moving / still - 1.0).abs() < 0.06, "moving {moving} vs at rest {still}");
+
+        // Dim the lamp to a tenth without resetting anything, as if it had moved away.
+        orbit(&mut app, 30);
+        let bright = mean(&app);
+        app.renderer_mut_for_test().update_spheres(&room(0.8));
+        app.renderer_mut_for_test().update_lights(&room(0.8));
+        let mut trace = Vec::new();
+        for _ in 0..60 {
+            app.move_spheres(&room(0.8), &[Point::default()]);
+            orbit(&mut app, 1);
+            trace.push(mean(&app) / bright);
+        }
+        eprintln!("brightness after 10, 20, 40 frames: {:.3} {:.3} {:.3}", trace[9], trace[19], trace[39]);
+        assert!(trace[19] < 0.2, "the cache lags: {trace:?}");
+        let dim = mean(&app);
+        eprintln!("after dimming to 10%: {:.3}", dim / bright);
+        assert!((dim / bright - 0.1).abs() < 0.03, "{dim} after {bright}");
+    }
+
     /// Reflections must slide over glossy metal as the camera moves, not stick to it.
     #[test]
     fn reflections_do_not_stick_to_glossy_surfaces() {

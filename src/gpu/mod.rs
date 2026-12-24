@@ -84,6 +84,10 @@ struct GpuUniforms {
     split_depth: u32,
     threaded_count: u32,
     threaded_stride: u32,
+    cache_base: u32,
+    cache_keep: f32,
+    cache_refresh: f32,
+    cache_from: u32,
 }
 
 /// Insert `const HAS_FOG: bool` into generated WGSL, after any leading `enable` directives
@@ -214,6 +218,9 @@ pub struct GpuRenderer {
     dynamic: Option<DynamicRegion>,
     atlas_view: wgpu::TextureView,
     accum_buf: wgpu::Buffer,
+    /// The shader has a light cache, `cache_offset` bytes into `accum_buf`.
+    has_light_cache: bool,
+    cache_offset: u64,
     stats_buf: wgpu::Buffer,
     #[cfg(not(target_arch = "wasm32"))]
     readback_accum_buf: wgpu::Buffer,
@@ -321,7 +328,7 @@ pub fn configure_device_for_traversal(
 
 #[cfg(test)]
 std::thread_local! {
-    static TEST_TRAVERSAL_OVERRIDE: std::cell::Cell<Option<TraversalMode>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_TRAVERSAL_OVERRIDE: std::cell::Cell<Option<TraversalMode>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether the default (high-performance) adapter supports hardware ray queries.
@@ -362,16 +369,34 @@ pub fn traversal_mode() -> TraversalMode {
     TraversalMode::from_u32(TRAVERSAL_MODE.load(Ordering::Relaxed))
 }
 
-thread_local! {
-    static SPLIT_GLASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+/// How the interactive view uses the light cache (see pathtracer.wgsl).
+#[derive(Clone, Copy, Debug)]
+pub struct LightCacheUse {
+    /// Results a cell averages.
+    pub keep: u32,
+    /// Share of paths that go on past a known cell, to check it.
+    pub refresh: f32,
+    /// First bounce that may end in the cache.
+    pub from_bounce: u32,
 }
 
-/// Run `create` so that renderers it makes trace both the reflection and the view through
-/// clear glass while the interactive view is on (see `split_pass` in pathtracer.wgsl).
-pub fn with_split_glass<T>(create: impl FnOnce() -> T) -> T {
-    SPLIT_GLASS.with(|s| s.set(true));
+impl LightCacheUse {
+    /// Only the camera moves: the light stays as it is.
+    pub const STEADY: Self = Self { keep: 200, refresh: 0.05, from_bounce: 1 };
+    /// Things or lights move: learn fast, and trust the cache only for further bounces.
+    pub const CHANGING: Self = Self { keep: 4, refresh: 0.5, from_bounce: 2 };
+}
+
+thread_local! {
+    static INTERACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Renderers made by `create` get the parts of the shader that only the interactive view uses
+/// (`split_pass` and the light cache in pathtracer.wgsl). They cost speed even when idle.
+pub fn for_interactive_view<T>(create: impl FnOnce() -> T) -> T {
+    INTERACTIVE.with(|s| s.set(true));
     let out = create();
-    SPLIT_GLASS.with(|s| s.set(false));
+    INTERACTIVE.with(|s| s.set(false));
     out
 }
 
@@ -437,6 +462,8 @@ const MAX_PIXELS_PER_DISPATCH: u32 = 1 << 20;
 const MAX_BANDS: u32 = 4096;
 /// Bytes per pixel of the largest per-pixel buffer (the accumulation buffer: 3 x vec4<f32>).
 pub const BYTES_PER_PIXEL_MAX_BUFFER: u64 = 48;
+/// `CACHE_CELLS` in pathtracer.wgsl, one vec4 each.
+const LIGHT_CACHE_BYTES: u64 = (1 << 18) * 16;
 
 /// Rows per band for a given width: a multiple of the workgroup height (4) covering at
 /// most `MAX_PIXELS_PER_DISPATCH` pixels (at least one workgroup row).
@@ -448,7 +475,7 @@ pub(crate) fn band_rows(width: u32, height: u32, max_pixels: u32) -> u32 {
 /// Largest pixel count whose per-pixel buffers fit this device's limits.
 pub fn max_render_pixels(limits: &wgpu::Limits) -> u64 {
     let binding = limits.max_storage_buffer_binding_size;
-    binding.min(limits.max_buffer_size) / BYTES_PER_PIXEL_MAX_BUFFER
+    (binding.min(limits.max_buffer_size) - LIGHT_CACHE_BYTES) / BYTES_PER_PIXEL_MAX_BUFFER
 }
 /// Byte size of one `(sample_offset, batch_samples)` entry.
 const SAMPLE_PARAMS_STRIDE: u64 = 8;
@@ -678,10 +705,12 @@ impl GpuRenderer {
         );
         // Costs about 10% wherever it is compiled in, so only where clear glass can be seen.
         let clear = |m: &Material| matches!(m, Material::Dielectric { roughness, .. } if *roughness < 1e-3);
-        let split_glass = SPLIT_GLASS.with(|s| s.get())
+        let split_glass = INTERACTIVE.with(|s| s.get())
             && (scene.spheres.iter().any(|s| clear(&s.material))
                 || scene.tri_attribs.iter().any(|a| clear(&a.material)));
         let shader_src = with_decl(&shader_src, &format!("const SPLIT_GLASS: bool = {split_glass};\n"));
+        let light_cache = INTERACTIVE.with(|s| s.get()) && !scene.tri_geoms.is_empty() && !scene.spectral;
+        let shader_src = with_decl(&shader_src, &format!("const LIGHT_CACHE: bool = {light_cache};\n"));
         let has_fog = scene.fog.is_some();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pathtracer-wgsl"),
@@ -799,6 +828,10 @@ impl GpuRenderer {
             split_depth: 0,
             threaded_count: threaded_size.0,
             threaded_stride: threaded_size.1,
+            cache_base: 0,
+            cache_keep: 64.0,
+            cache_refresh: 0.05,
+            cache_from: 1,
         };
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1078,7 +1111,7 @@ impl GpuRenderer {
         let accum_size = (width as u64) * (height as u64) * 48;
         let accum_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("accum"),
-            size: accum_size,
+            size: accum_size + if light_cache { LIGHT_CACHE_BYTES } else { 0 },
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
@@ -1249,6 +1282,8 @@ impl GpuRenderer {
             env_view,
             atlas_view,
             accum_buf,
+            has_light_cache: light_cache,
+            cache_offset: accum_size,
             stats_buf,
             #[cfg(not(target_arch = "wasm32"))]
             readback_accum_buf,
@@ -1363,6 +1398,23 @@ impl GpuRenderer {
     /// Cap the luminance of light found by bounced rays (`None` = unbiased). Set with a reset.
     pub fn set_indirect_clamp(&mut self, max_luminance: Option<f32>) {
         self.uniforms.indirect_clamp = max_luminance.unwrap_or(0.0);
+    }
+
+    /// Use the light cache from the next sample on, or not (`None`). Does nothing without one.
+    pub fn set_light_cache(&mut self, settings: Option<LightCacheUse>) {
+        let on = self.has_light_cache && settings.is_some();
+        let LightCacheUse { keep, refresh, from_bounce } = settings.unwrap_or(LightCacheUse::STEADY);
+        self.uniforms.cache_base = if on { (self.cache_offset / 16) as u32 } else { 0 };
+        self.uniforms.cache_keep = keep.clamp(2, 250) as f32;
+        self.uniforms.cache_refresh = refresh;
+        self.uniforms.cache_from = from_bounce;
+    }
+
+    /// Forget the light cache, after an edit.
+    pub fn encode_clear_light_cache(&self, encoder: &mut wgpu::CommandEncoder) {
+        if self.has_light_cache {
+            encoder.clear_buffer(&self.accum_buf, self.cache_offset, None);
+        }
     }
 
     /// Whether spheres can be moved, added and edited (`update_spheres`, ...).
@@ -1665,9 +1717,10 @@ impl GpuRenderer {
         self.total_samples = 0;
 
         let accum_size = (width as u64) * (height as u64) * 48;
+        let old = (self.cache_offset, self.accum_buf.clone());
         self.accum_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("accum"),
-            size: accum_size,
+            size: accum_size + if self.has_light_cache { LIGHT_CACHE_BYTES } else { 0 },
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
@@ -1681,6 +1734,13 @@ impl GpuRenderer {
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
+        }
+        self.cache_offset = accum_size;
+        if self.has_light_cache {
+            // What the cache learned doesn't depend on the image size.
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            encoder.copy_buffer_to_buffer(&old.1, old.0, &self.accum_buf, accum_size, LIGHT_CACHE_BYTES);
+            self.queue.submit(Some(encoder.finish()));
         }
         self.bind_group = Self::create_bind_group(
             &self.device,
@@ -1707,7 +1767,7 @@ impl GpuRenderer {
     /// Encode non-blocking accumulation + ray-counter clear into `encoder`.
     pub fn encode_reset(&mut self, encoder: &mut wgpu::CommandEncoder) {
         self.total_samples = 0;
-        encoder.clear_buffer(&self.accum_buf, 0, None);
+        encoder.clear_buffer(&self.accum_buf, 0, Some(self.width as u64 * self.height as u64 * 48));
         encoder.clear_buffer(&self.stats_buf, 0, None);
     }
 

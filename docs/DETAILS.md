@@ -357,6 +357,24 @@ Steps 6 and 7 together, as RMSE of the displayed image against 2048-spp frames o
 
 Reference frames come from `view --headless --flythrough --reference-spp N`.
 
+#### Light cache (`cache_*` in `pathtracer.wgsl`)
+
+In a bright room most of the light has bounced many times, so one path per pixel is both long and noisy. While the camera moves, the renderer remembers the light leaving small patches of matte surfaces in a hash table in world space (2^18 cells of 16 bytes, cell size about 4% of the distance to the camera, separate for six directions). After its first bounce a path that reaches a known patch takes the answer from there and ends. One in twenty goes on instead and updates the patch; as those paths end in the cache too, it converges to light bounced any number of times.
+
+![One frame in motion: without the cache, with it, and the converged image](light_cache.jpg)
+
+*One frame of a moving camera, 1 path per pixel: without the cache, with it, and the converged image.*
+
+| Scene (874×492, software BVH) | Path tracing per frame | Motion RMSE |
+|---|---:|---:|
+| Breakfast Room | 12.0 → **7.2 ms** | 0.051 → **0.035** |
+| Living Room | 7.1 → **4.8 ms** | 0.031 → **0.026** |
+| Fireplace Room | 3.8 → **2.7 ms** | 0.037 → **0.033** |
+
+- It is used only in motion. At rest the picture converges without it, and offline renders don't contain the code.
+- When lights or objects move, cells average only the last few results and paths use the cache from the second bounce on. A test dims a lamp to a tenth: after 20 frames the room is at 17% (13% without a cache), and it settles at 10%. The same test checks that brightness in motion and at rest agree.
+- Ending paths early at random instead (stronger Russian roulette) was tried first: up to 42% faster, but up to 80% more error.
+
 #### Measured motion RMSE & pass cost (`1280×720`, `1 spp/frame`)
 
 Measured via `view --headless --width 1280 --height 720 --denoise atrous --fixed-spp 1` on **AMD Radeon RX 9070 XT (Vulkan RADV)** across a 30-frame scripted camera move, comparing every moving frame (`frames 1..29` on `cornell`/`cornell-mesh`/`demo` vs. 1024-spp unbiased references; 15 evenly spaced moving frames on `breakfast_room` vs. 512-spp unbiased references) in linear HDR space:

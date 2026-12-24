@@ -8,10 +8,13 @@ const MIN_FACTOR = 0.4; // of the full width; below this it is too blurry to be 
 const FIRST_GUESS = 0.6; // for a scene never seen before
 
 export function createAutoScale(apply) {
-  const known = new Map(); // scene -> GPU ms per full-resolution frame at 1 sample
+  // Scene -> GPU ms per full-resolution frame at 1 sample. Frames in motion are cheaper (they
+  // use the light cache), so the two are kept apart.
+  const known = { moving: new Map(), resting: new Map() };
   let scene = "";
   let factor = 1;
   let samples = [];
+  let samplesMoving = false;
   let skip = 0; // frames still from before the last change
   let lastMove = 0;
   let lastChange = 0;
@@ -19,7 +22,8 @@ export function createAutoScale(apply) {
   let easy = false; // a scene expected to be fast
 
   const wanted = (ms) => {
-    const full = known.get(scene);
+    const [own, other] = ms === MOVING_MS ? [known.moving, known.resting] : [known.resting, known.moving];
+    const full = own.get(scene) ?? other.get(scene);
     if (full === undefined) return factor;
     return Math.min(1, Math.max(MIN_FACTOR, Math.sqrt(ms / full)));
   };
@@ -42,7 +46,7 @@ export function createAutoScale(apply) {
       if (on === enabled) return;
       enabled = on;
       samples = [];
-      if (on) factor = known.has(scene) ? wanted(MOVING_MS) : easy ? 1 : FIRST_GUESS;
+      if (on) factor = known.moving.has(scene) ? wanted(MOVING_MS) : easy ? 1 : FIRST_GUESS;
     },
     setScene(id, light) {
       scene = id;
@@ -50,7 +54,7 @@ export function createAutoScale(apply) {
       samples = [];
       skip = 6;
       lastMove = performance.now();
-      if (enabled) factor = known.has(id) ? wanted(MOVING_MS) : light ? 1 : FIRST_GUESS;
+      if (enabled) factor = known.moving.has(id) ? wanted(MOVING_MS) : light ? 1 : FIRST_GUESS;
     },
     /// The user is about to move something: don't wait for the first slow frame.
     wake(now) {
@@ -66,6 +70,8 @@ export function createAutoScale(apply) {
       }
       const moving = stats.spp <= stats.spp_this_frame; // accumulation just restarted
       if (moving) lastMove = now;
+      if (moving !== samplesMoving) samples = []; // don't mix the two
+      samplesMoving = moving;
       const timed = stats.gpu_sample_ms > 0;
       // Without GPU timings only a missed frame says anything.
       const ms = timed
@@ -79,9 +85,10 @@ export function createAutoScale(apply) {
       const share = factor * factor;
       if (timed || median > 19) {
         const full = median / share;
-        const before = known.get(scene);
+        const costs = moving ? known.moving : known.resting;
+        const before = costs.get(scene);
         // Follow changes, but smoothly: timings are noisy.
-        known.set(scene, before === undefined ? full : before * 0.6 + full * 0.4);
+        costs.set(scene, before === undefined ? full : before * 0.6 + full * 0.4);
       }
       const resting = now - lastMove > REST_DELAY;
       const target = wanted(resting ? RESTING_MS : MOVING_MS);
