@@ -1,0 +1,15 @@
+import { open, check, done, sleep } from "./lib.mjs";
+const on = (p, id) => p.$eval(id, (e) => e.checked);
+let p = await open("?scene=demo"); await p.waitSpp(4); await sleep(500);
+check("GPU: denoiser on by default (engine state)", await on(p, "#denoise-toggle"));
+await p.b.close();
+p = await open("?scene=demo&dn=0&int=nee&rs=1&exp=1.5"); await p.waitSpp(4); await sleep(500);
+check("link: dn=0 turns it off", !(await on(p, "#denoise-toggle")));
+check("link: ReSTIR applied", await on(p, "#restir-toggle"));
+check("link: integrator applied", (await p.$eval("#integrator-select", (e) => e.value)) === "nee");
+check("link: exposure applied", (await p.$eval("#exposure-value", (e) => e.textContent)).includes("1.50"), await p.$eval("#exposure-value", (e) => e.textContent));
+check("no console errors", p.errors.length === 0, p.errors.join("|"));
+await p.b.close();
+p = await open("?scene=cornell&res=640x360&backend=cpu", { cpu: true }); await p.waitSpp(2); await sleep(300);
+check("CPU: denoiser stays off", !(await on(p, "#denoise-toggle")));
+await p.b.close(); done();

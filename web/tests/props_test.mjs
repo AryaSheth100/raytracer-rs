@@ -1,0 +1,13 @@
+import { open, check, done, sleep } from "./lib.mjs";
+const p = await open("?scene=playground", { w: 1600, h: 900 }); const errs = []; p.on("pageerror", (e) => errs.push(e.message)); p.on("console", (m) => { if (m.type() === "error") errs.push(m.text()); });
+await p.waitSpp(40); const b = await (await p.$("#rt-canvas")).boundingBox();
+const scan = () => p.evaluate(() => { const v = window.raytracer.viewer, out = {}; for (let y = 0.3; y < 0.98; y += 0.02) for (let x = 0.02; x < 0.98; x += 0.01) { const s = v.pick(x, y, false); if (s) { const o = JSON.parse(s); if (o.movable && o.kind === "mesh") (out[o.color + o.type] ??= []).push([x, y]); } } return Object.fromEntries(Object.entries(out).map(([k, a]) => [k, a[a.length >> 1]])); });
+const before = await scan(); check("five movable meshes", Object.keys(before).length === 5, Object.keys(before).join());
+const idle = await p.spp(); await sleep(400); check("nothing moves by itself", (await p.spp()) > idle);
+const key = "#ffdb93metal"; const q = [b.x + before[key][0] * b.width, b.y + before[key][1] * b.height];
+await p.mouse.move(...q); await sleep(150); check("grab cursor over a movable mesh", (await p.$eval("#rt-canvas", (e) => e.style.cursor)) === "grab");
+await p.mouse.down(); for (let i = 0; i < 40; i++) { await p.mouse.move(q[0] - i * 5, q[1] - Math.min(i, 25) * 9); await sleep(16); } await sleep(300);
+const held = await scan(); check("held mesh follows the pointer", held[key] && held[key][1] < before[key][1] - 0.1, JSON.stringify(held[key])); const fps = parseFloat(await p.$eval("#stat-fps", (e) => e.textContent)); check("smooth while dragging", fps > 50, `${fps}`);
+await p.mouse.up(); await sleep(6000); const after = await scan(); check("falls back down and stays elsewhere", after[key] && after[key][1] > held[key][1] + 0.05, JSON.stringify(after[key])); const s1 = await p.spp(); await sleep(500); check("comes to rest", (await p.spp()) > s1 && s1 > 20, `${s1}`);
+const k2 = after[key]; await p.mouse.click(b.x + k2[0] * b.width, b.y + k2[1] * b.height); await sleep(200); check("click opens the editor", !(await p.$eval("#object-editor", (e) => e.classList.contains("hidden")))); await p.click('#editor-kind button[data-kind="glass"]'); await sleep(300); const g = await scan(); check("only this mesh changed", Object.keys(g).filter((k) => k.endsWith("glass")).length >= 1 && !g[key] && Object.keys(g).length >= 4, Object.keys(g).join());
+check("no errors", errs.length === 0, errs.join("|")); await p.b.close(); done();

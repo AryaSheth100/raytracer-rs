@@ -1517,3 +1517,27 @@ button.toolbar-button[hidden] {
     display: none;
   }
 }
+
+/* ---------- Narrow phones: the toolbar keeps to one line ---------- */
+.toolbar-titles {
+  white-space: nowrap;
+}
+
+@media (max-width: 480px) {
+  .toolbar-trailing {
+    gap: 6px;
+  }
+
+  /* Icons speak for themselves here; the link keeps its name for screen readers. */
+  .toolbar-trailing #github-link span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .toolbar-trailing .toolbar-button {
+    padding-inline: 9px;
+  }
+}

@@ -6,7 +6,7 @@ A physically based path tracer written from scratch in Rust. It runs on the CPU 
 
 [![The browser demo](docs/web_demo.jpg)](https://aryasheth100.github.io/raytracer-rs/)
 
-[Demo video](docs/demo.mp4) · [How the hard parts were solved](docs/WRITEUP.md) · [Details and measurements](docs/DETAILS.md)
+[How it works, in five steps](https://aryasheth100.github.io/raytracer-rs/how.html) · [Demo video](docs/demo.mp4) · [How the hard parts were solved](docs/WRITEUP.md) · [Details and measurements](docs/DETAILS.md)
 
 ## What it does
 
@@ -64,7 +64,8 @@ All options are in [the details](docs/DETAILS.md#command-line).
 
 - Unit tests for the maths, file readers, BVHs, physics and denoiser; the GPU must reproduce the CPU's image.
 - The same scenes rendered in Mitsuba 3, compared pixel by pixel in linear light.
-- Every push runs the tests and lints, for desktop and for WebAssembly.
+- 21 browser test suites drive the real page in Chrome on a GPU: throwing things, sharing links, opening models, recovering from a lost GPU (`web/tests/run.sh`).
+- Every push runs the unit tests and lints, for desktop and for WebAssembly.
 
 ## Where things are
 
@@ -76,7 +77,7 @@ src/gpu/                WebGPU/Vulkan renderer, denoiser, temporal reuse, ReSTIR
 src/physics.rs, rigid.rs, props.rs   balls and movable meshes
 src/viewer/             interactive viewer shared by desktop and web
 src/obj.rs, gltf.rs, image.rs, hdr.rs, json.rs, rtscene.rs   file formats
-web/                    browser demo
+web/                    browser demo, and its tests in web/tests/
 validation/             comparison with Mitsuba 3, convergence plots
 ```
 

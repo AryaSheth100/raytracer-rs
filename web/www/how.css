@@ -1,0 +1,174 @@
+/* "How it works" page; colours and type come from style.css. */
+body.how {
+  overflow: auto;
+  height: auto;
+}
+
+.how .toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  justify-content: space-between;
+}
+
+.how main {
+  max-width: 860px;
+  margin: 0 auto;
+  padding: 56px 20px 80px;
+  font-size: 17px;
+  line-height: 1.55;
+  color: var(--label);
+}
+
+.how h1 {
+  font-size: clamp(28px, 5vw, 44px);
+  line-height: 1.12;
+  letter-spacing: -0.02em;
+  margin: 0 0 20px;
+}
+
+.how .lead {
+  font-size: 20px;
+  color: var(--label-2);
+}
+
+.how section {
+  margin-top: 64px;
+}
+
+.how h2 {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 26px;
+  letter-spacing: -0.01em;
+  margin: 0 0 8px;
+}
+
+.how h2 span {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: var(--blue);
+  color: #fff;
+  font-size: 17px;
+}
+
+.how section > img,
+.compare {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin: 20px 0 0;
+  border-radius: var(--radius-window);
+  box-shadow: var(--shadow-viewport);
+}
+
+.how .note {
+  font-size: 14px;
+  color: var(--label-2);
+}
+
+.how main a:not(.btn) {
+  color: var(--blue);
+}
+
+.compare {
+  position: relative;
+  overflow: hidden;
+}
+
+.compare img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.compare .top {
+  position: absolute;
+  inset: 0;
+  clip-path: inset(0 calc(100% - var(--at)) 0 0);
+}
+
+/* The divider with its handle. */
+.compare::after {
+  content: "‹ ›";
+  position: absolute;
+  top: 50%;
+  left: var(--at);
+  translate: -50% -50%;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: #fff;
+  color: #1d1d1f;
+  font-weight: 600;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.1), 0 2px 10px rgba(0, 0, 0, 0.4);
+  pointer-events: none;
+}
+
+.compare::before {
+  content: "";
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  bottom: 0;
+  left: var(--at);
+  width: 2px;
+  translate: -50% 0;
+  background: #fff;
+  pointer-events: none;
+}
+
+.compare input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: ew-resize;
+  touch-action: pan-y;
+}
+
+.compare:has(input:focus-visible) {
+  outline: 3px solid var(--blue);
+  outline-offset: 3px;
+}
+
+.compare .tag {
+  position: absolute;
+  top: 12px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(30, 30, 32, 0.7);
+  color: #fff;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.compare .left {
+  left: 12px;
+}
+
+.compare .right {
+  right: 12px;
+}
+
+.how .actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 24px 0;
+}
+
+.how .actions .btn {
+  text-decoration: none;
+  padding: 10px 18px;
+}

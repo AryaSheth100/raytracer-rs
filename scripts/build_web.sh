@@ -64,6 +64,8 @@ cp "${ROOT_DIR}/web/www/ui.js" "${ROOT_DIR}/web/www/play.js" "${ROOT_DIR}/web/ww
 cp "${ROOT_DIR}/web/www/worker.js" "${DIST_DIR}/"
 cp "${ROOT_DIR}/web/www/diag.html" "${DIST_DIR}/"
 cp "${ROOT_DIR}/web/www/diag.js" "${DIST_DIR}/"
+cp "${ROOT_DIR}/web/www/how.html" "${ROOT_DIR}/web/www/how.css" "${ROOT_DIR}/web/www/how.js" "${DIST_DIR}/"
+cp -r "${ROOT_DIR}/web/www/how" "${DIST_DIR}/how"
 mkdir -p "${DIST_DIR}/repro"
 cp "${ROOT_DIR}/web/www/repro/index.html" "${DIST_DIR}/repro/"
 

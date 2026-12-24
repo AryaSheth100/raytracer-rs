@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>How it works — Path Tracer</title>
+  <meta name="description" content="How a path tracer written in Rust simulates light in real time in your browser: five steps with before and after pictures." />
+  <meta property="og:title" content="How a real-time path tracer works, in five steps" />
+  <meta property="og:description" content="From one noisy ray per pixel to a clean picture at 60 frames per second, with before and after pictures." />
+  <meta property="og:image" content="https://aryasheth100.github.io/raytracer-rs/preview.jpg" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="./style.css" />
+  <link rel="stylesheet" href="./how.css" />
+</head>
+<body class="how">
+  <header class="toolbar">
+    <div class="toolbar-leading">
+      <div class="app-icon" aria-hidden="true"></div>
+      <div class="toolbar-titles">
+        <span class="toolbar-title">Path Tracer</span>
+        <span class="toolbar-subtitle">How it works</span>
+      </div>
+    </div>
+    <div class="toolbar-trailing">
+      <a class="toolbar-button" href="./?scene=playground">Open the demo</a>
+    </div>
+  </header>
+
+  <main>
+    <h1>One ray per pixel is noise.<br />Here is how it becomes a picture, 60 times a second.</h1>
+    <p class="lead">A path tracer doesn't paint shadows, reflections or glow. It follows light, and those appear by themselves. The catch is that light takes endless different ways, and there are 16 milliseconds per frame to follow some of them.</p>
+
+    <section>
+      <h2><span>1</span>Follow light backwards</h2>
+      <p>For each pixel, a ray goes out from the camera and bounces from surface to surface until it finds a lamp or the sky. Every surface on the way tints the light. These are the real paths of a single pixel; dashed lines ask “can this point see a lamp?”</p>
+      <img src="./how/paths.jpg" width="1280" height="720" loading="lazy" alt="The playground scene with the light paths of one pixel drawn as lines that bounce between the balls and the floor." />
+      <p class="note">Try it in the demo: Play → Show Light Paths, then click anywhere.</p>
+    </section>
+
+    <section>
+      <h2><span>2</span>Find what a ray hits, fast</h2>
+      <p>This room has 269,764 triangles, and every ray needs the nearest one. Testing them all is hopeless, so they are sorted into boxes within boxes: a ray that misses a box skips everything inside. In a scene of 10,000 balls this made the CPU version <strong>147 times faster</strong>. Browsers can't use the graphics card's ray tracing hardware, so the search is written by hand, and the boxes are prepared when the site is built, so that rooms open in a fraction of a second.</p>
+    </section>
+
+    <section>
+      <h2><span>3</span>Turn noise into a picture</h2>
+      <p>One path per pixel is all there is time for, and it looks like the left side. The denoiser reuses what earlier frames saw at the same spot, even while the camera moves, and smooths the rest without crossing edges. Both sides are the same moment of the same moving camera.</p>
+      <figure class="compare" style="--at: 50%">
+        <img src="./how/final.jpg" width="1280" height="720" alt="A sunlit breakfast room, clean." loading="lazy" />
+        <img class="top" src="./how/raw.jpg" width="1280" height="720" alt="The same view with one path per pixel: almost only noise." loading="lazy" />
+        <span class="tag left">One path per pixel</span><span class="tag right">What you see</span>
+        <input type="range" min="0" max="100" value="50" step="0.5" aria-label="Compare one path per pixel with the final picture" />
+      </figure>
+    </section>
+
+    <section>
+      <h2><span>4</span>Remember the light</h2>
+      <p>In a bright room, most light has bounced many times. Following all of that for every pixel is slow, and rare paths leave blotches on the walls. So the room itself remembers: small patches of wall and floor store the light they send out, and a path that reaches one can stop there. In this room a frame takes <strong>40% less time</strong> and has <strong>32% less error</strong>.</p>
+      <figure class="compare" style="--at: 50%">
+        <img src="./how/final.jpg" width="1280" height="720" alt="The room with the light cache: even walls." loading="lazy" />
+        <img class="top" src="./how/nocache.jpg" width="1280" height="720" alt="The room without the light cache: blotchy walls." loading="lazy" />
+        <span class="tag left">Without</span><span class="tag right">With light cache</span>
+        <input type="range" min="0" max="100" value="50" step="0.5" aria-label="Compare without and with the light cache" />
+      </figure>
+      <p class="note">Shortcuts like this are only used while something moves. Hold still, and the picture settles without them.</p>
+    </section>
+
+    <section>
+      <h2><span>5</span>Check that it is right</h2>
+      <p>A picture can look good and still be wrong. The same scenes are rendered with Mitsuba 3, a renderer used in research, and compared pixel by pixel. Average brightness agrees within <strong>0.08%</strong>.</p>
+      <img src="./how/check.jpg" class="wide" loading="lazy" alt="Side by side: this renderer, Mitsuba 3, and a map of the differences." />
+    </section>
+
+    <section class="end">
+      <h2>Written from scratch</h2>
+      <p>The renderer is written in Rust. The version for the processor uses nothing but the standard library, down to reading PNG files; the graphics card version shares one set of shaders between the desktop program (Vulkan) and the browser (WebGPU).</p>
+      <p class="actions">
+        <a class="btn btn-primary" href="./?scene=playground">Open the demo</a>
+        <a class="btn" href="https://github.com/AryaSheth100/raytracer-rs" target="_blank" rel="noopener noreferrer">Source code</a>
+        <a class="btn" href="https://github.com/AryaSheth100/raytracer-rs/blob/main/docs/WRITEUP.md" target="_blank" rel="noopener noreferrer">The long version</a>
+      </p>
+      <p class="note">Breakfast Room by Wig42, <a href="https://creativecommons.org/licenses/by/3.0/" target="_blank" rel="noopener noreferrer">CC BY 3.0</a>, from Morgan McGuire's <a href="https://casual-effects.com/data/" target="_blank" rel="noopener noreferrer">Computer Graphics Archive</a>. Speeds measured on a Radeon RX 9070 XT and a Ryzen 9 5900XT.</p>
+    </section>
+  </main>
+  <script type="module" src="./how.js"></script>
+</body>
+</html>

@@ -357,6 +357,10 @@ Steps 6 and 7 together, as RMSE of the displayed image against 2048-spp frames o
 
 Reference frames come from `view --headless --flythrough --reference-spp N`.
 
+#### Changing resolution
+
+The automatic resolution changes whenever motion starts or stops. The picture at hand is resampled into the new size's history (`resample_history` in `temporal.wgsl`) and sharpens from there, instead of starting from noise: 2.4× less error in the first frame (`resizing_keeps_the_picture`).
+
 #### Light cache (`cache_*` in `pathtracer.wgsl`)
 
 In a bright room most of the light has bounced many times, so one path per pixel is both long and noisy. While the camera moves, the renderer remembers the light leaving small patches of matte surfaces in a hash table in world space (2^18 cells of 16 bytes, cell size about 4% of the distance to the camera, separate for six directions). After its first bounce a path that reaches a known patch takes the answer from there and ends. One in twenty goes on instead and updates the patch; as those paths end in the cache too, it converges to light bounced any number of times.
@@ -494,6 +498,7 @@ python3 -m http.server 8080 --directory web/dist
 Opening the [live demo](https://aryasheth100.github.io/raytracer-rs/) starts a guided tour; any input takes over. These need WebGPU (the CPU fallback shows still scenes):
 
 - **Grab and throw.** Every ball can be dragged and thrown, and <kbd>B</kbd> throws a new one into any scene, including the 270k-triangle Breakfast Room, where it bounces off the actual furniture. Spheres live in a small second BVH appended to the depth-first list of the static threaded BVH and rebuilt every frame, so the cost of moving things does not depend on the mesh and the traversal shader is unchanged. Images are identical to one BVH over everything (RMSE 0 on five scenes), at 95–97% of its throughput. The physics (sequential impulses, collision against the path tracer's own triangle BVH, sleeping) is about 300 lines without dependencies.
+- **Sharing.** *Copy Link* stores the camera, the settings and everything that was moved, thrown or edited in the link itself (`viewer/arrangement.rs`), so there is no server. A link is untrusted input: it is parsed with bounds on every number, and a damaged one opens the scene as it was.
 - **Movable meshes** (`props.rs`, `rigid.rs`, `shapes.rs`). The cubes, the ring and the knot in the playground are triangle meshes with real rigid-body physics: mass, inertia tensor, friction, stacking and sleeping. A mesh collides as a cluster of spheres, so it uses the same contact tests as the balls. For rendering, each keeps its BVH in its own coordinates; when it moves, only its triangles and boxes are uploaded into a reserved part of the GPU's tree, so the traversal shader is the same as for static scenes. The denoiser follows the full motion, rotation included. A glTF model dropped onto the page becomes one too, with collision spheres fitted to its surface (`PropMesh::from_mesh`), unless it has over 60,000 triangles, cutouts or glowing parts. A moved prop renders exactly like a scene built with it in that place (`moved_props_match_a_fresh_scene`).
 - **Clean while moving.** The temporal denoiser gets per-sphere motion vectors, and moving scenes draw a new random sequence every frame. (Restarting the same sequence left the same noise in place however many frames were averaged.) While the denoiser is on, rare bright bounces are capped; with it off the image is unbiased.
 - **Edit anything.** Click an object to make it matte, metal, glass or a lamp, with live colour, roughness and brightness. Mesh surfaces can't become lamps.

@@ -23,3 +23,5 @@ assets/*.mtl
 assets/*.ply
 web/dist/
 web/pkg/
+web/tests/node_modules/
+web/tests/package-lock.json
