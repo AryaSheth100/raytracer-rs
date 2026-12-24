@@ -13,7 +13,7 @@ A physically based path tracer written from scratch in Rust. It runs on the CPU 
 - **Real light transport.** Path tracing with multiple importance sampling, GGX metals and rough glass, area lights, HDR environments, fog, tinted glass and spectral dispersion, checked against [Mitsuba 3](docs/DETAILS.md#validation).
 - **Real time.** A denoiser that reuses earlier frames keeps the picture clean while things move, at 60 fps in the browser.
 - **Hands on.** Balls and meshes have rigid-body physics: grab, throw and stack them, and edit their materials while the light updates.
-- **Any scene.** OBJ and glTF models with textures, normal maps and cutouts; drop a `.glb` onto the web page to light it.
+- **Any scene.** OBJ and glTF models with textures, normal maps and cutouts; drop a `.glb` onto the web page, then pick it up and throw it.
 - **From scratch.** The CPU renderer and its PNG, HDR, OBJ, glTF, JSON and zlib readers use only the standard library.
 
 ## Speed

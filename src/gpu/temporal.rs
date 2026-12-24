@@ -537,17 +537,17 @@ impl GpuTemporal {
         }
     }
 
-    /// The same for meshes: material record, pose now and pose at the last frame.
-    pub fn set_prop_motion(&mut self, queue: &wgpu::Queue, moved: &[(u32, crate::rigid::Pose, crate::rigid::Pose)]) {
+    /// The same for meshes: first and last material record, pose now and pose at the last frame.
+    pub fn set_prop_motion(&mut self, queue: &wgpu::Queue, moved: &[((u32, u32), crate::rigid::Pose, crate::rigid::Pose)]) {
         let moved = &moved[..moved.len().min(MAX_PROP_MOTION)];
         self.prop_count = moved.len() as u32;
         let mut data: Vec<[f32; 4]> = Vec::with_capacity(moved.len() * 4);
-        for (record, now, before) in moved {
+        for ((first, last), now, before) in moved {
             let turn = before.rot.after(&now.rot.inverse());
             let shift = before.pos - turn.apply(now.pos);
             let axes = [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)]
                 .map(|(x, y, z)| turn.apply(crate::vec3::Vec3::new(x, y, z)));
-            data.push([*record as f32, 0.0, 0.0, 0.0]);
+            data.push([*first as f32, *last as f32, 0.0, 0.0]);
             for row in 0..3 {
                 data.push([axes[0].get(row) as f32, axes[1].get(row) as f32, axes[2].get(row) as f32, shift.get(row) as f32]);
             }

@@ -276,10 +276,10 @@ impl MaterialTable {
         }
     }
 
-    /// A new record, even if there is an equal one.
-    pub(super) fn add(&mut self, a: &crate::scene::TriAttrib) -> u32 {
-        self.data.extend(encode_material(a.material, a.tex_id, 0.0));
-        (self.data.len() / 2 - 1) as u32
+    /// Make new records from now on, even if there are equal ones.
+    pub(super) fn forget(&mut self) {
+        self.map.clear();
+        self.last = None;
     }
 
     pub(super) fn intern(&mut self, a: &crate::scene::TriAttrib, light_prob: f32) -> u32 {
@@ -409,6 +409,10 @@ pub(super) fn flatten_scene_bvh(scene: &Scene, dynamic: bool) -> FlattenedBvh {
     let owned_bvh;
     let bvh = match scene.accel() {
         Accel::Bvh2(b) if dynamic || !scene.dynamic => b,
+        _ if dynamic => {
+            owned_bvh = Bvh::build(&[], &[]); // nothing but props and spheres
+            &owned_bvh
+        }
         _ => {
             owned_bvh = Bvh::build_with_attribs(&scene.spheres, &scene.tri_geoms, &scene.tri_attribs);
             &owned_bvh
@@ -446,12 +450,13 @@ pub(super) fn flatten_scene_bvh(scene: &Scene, dynamic: bool) -> FlattenedBvh {
     }
 
     if dynamic {
-        // Props follow the static triangles, in their own leaf order. Each has a material
-        // record of its own, by which the temporal denoiser recognises it.
+        // Props follow the static triangles, in their own leaf order. Each has material
+        // records of its own, by which the temporal denoiser recognises it.
         for p in &scene.props {
-            let mat_id = mat_table.add(&scene.tri_attribs[p.tris.start]);
+            mat_table.forget();
             for ti in p.tris.clone() {
                 orig_to_gpu_tri[ti] = tri_geoms.len() as u32;
+                let mat_id = mat_table.intern(&scene.tri_attribs[ti], 0.0);
                 let (tg, ta) = pack_tri(&scene.tri_geoms[ti], &scene.tri_attribs[ti], mat_id);
                 tri_geoms.push(tg);
                 tri_attribs.push(ta);
@@ -470,7 +475,11 @@ pub(super) fn flatten_scene_bvh(scene: &Scene, dynamic: bool) -> FlattenedBvh {
 
     let mut nodes = Vec::with_capacity(bvh.node_count());
     let mut leaves = Vec::new();
-    let (root, _, _) = flatten_node(bvh.nodes(), 0, &prim_order, &mut nodes, &mut leaves);
+    let root = if bvh.node_count() == 0 {
+        EMPTY_CHILD
+    } else {
+        flatten_node(bvh.nodes(), 0, &prim_order, &mut nodes, &mut leaves).0
+    };
     let prim_order_offset = leaves.len() as u32;
     if !leaves.is_empty() {
         leaves.extend(prim_order);

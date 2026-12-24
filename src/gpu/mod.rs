@@ -1432,10 +1432,13 @@ impl GpuRenderer {
         }
     }
 
-    /// The material record of a prop, which is also its mesh id in the denoiser.
-    pub fn prop_material(&self, i: usize) -> Option<u32> {
+    /// First and last material record of a prop, by which the denoiser recognises it.
+    pub fn prop_materials(&self, i: usize) -> Option<(u32, u32)> {
         let d = self.dynamic.as_ref()?;
-        d.props.get(i).map(|p| d.tri_material[p.first_tri as usize])
+        let p = d.props.get(i)?;
+        let end = d.props.get(i + 1).map_or(d.tri_material.len(), |next| next.first_tri as usize);
+        let records = &d.tri_material[p.first_tri as usize..end];
+        Some((*records.iter().min()?, *records.iter().max()?))
     }
 
     /// Upload lights and the light-selection probabilities stored with emissive surfaces.

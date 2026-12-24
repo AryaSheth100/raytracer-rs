@@ -196,16 +196,18 @@ pub fn showcase_scene_from_mesh(
         material: Material::Lambertian { albedo: Color::new(0.55, 0.55, 0.57) },
     }];
     let bumps = mesh.texture_bumps;
-    let scene = Scene::with_prims(
-        spheres,
-        tri_geoms,
-        tri_attribs,
-        mesh.textures,
-        mesh.texture_paths,
-        true,
-        accel,
-    )
-    .with_texture_bumps(bumps);
+    // The model can be picked up and thrown if it is simple enough.
+    let (prop, (tri_geoms, tri_attribs)) = match crate::props::PropMesh::from_mesh(tri_geoms, tri_attribs) {
+        Ok(prop) => (Some(prop), Default::default()),
+        Err(fixed) => (None, fixed),
+    };
+    let build = if prop.is_some() { AccelMode::None } else { accel };
+    let mut scene =
+        Scene::with_prims(spheres, tri_geoms, tri_attribs, mesh.textures, mesh.texture_paths, true, build)
+            .with_texture_bumps(bumps);
+    if let Some(prop) = prop {
+        scene = scene.with_prop(prop, crate::rigid::Pose::at(Point::default())).rebuilt(accel);
+    }
     Ok((scene, camera))
 }
 

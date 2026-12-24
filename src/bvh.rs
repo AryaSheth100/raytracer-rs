@@ -541,6 +541,12 @@ impl Bvh {
         }
     }
 
+    /// Primitives in the fullest leaf.
+    pub fn max_leaf(&self) -> usize {
+        let count = |n: &Node| if let Node::Leaf { count, .. } = n { *count } else { 0 };
+        self.nodes.iter().map(count).max().unwrap_or(0)
+    }
+
     /// Call `f` with the primitive positions (see `order`) of every leaf whose box the ray meets
     /// before the distance `f` returned last.
     pub fn visit_leaves(&self, ray: &Ray, t_min: f64, mut t_max: f64, mut f: impl FnMut(std::ops::Range<usize>) -> f64) {

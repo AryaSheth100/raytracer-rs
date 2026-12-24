@@ -41,7 +41,7 @@ struct TemporalUniforms {
 // Output in raw_accum layout for GpuDenoiser (with variance_is_ready = 1)
 @group(0) @binding(4) var<storage, read_write> temporal_accum: array<vec4<f32>>;
 // Per sphere: its previous minus its current centre (sphere i has mesh id i + 1).
-// From PROP_BASE, four per moving mesh: its material record in x (mesh id -(record + 1)), and
+// From PROP_BASE, four per moving mesh: its first and last material record (mesh id -(record + 1)), and
 // the rows of the matrix from its current to its previous position.
 @group(0) @binding(5) var<storage, read> sphere_motion: array<vec4<f32>>;
 
@@ -61,7 +61,8 @@ fn where_before(mesh_id: f32, pos: vec3<f32>, normal: vec3<f32>) -> Moved {
     if (id < 0) {
         for (var i = 0u; i < params.prop_count; i = i + 1u) {
             let k = PROP_BASE + i * 4u;
-            if (i32(sphere_motion[k].x) == -id - 1) {
+            let record = f32(-id - 1);
+            if (record >= sphere_motion[k].x && record <= sphere_motion[k].y) {
                 let a = sphere_motion[k + 1u];
                 let b = sphere_motion[k + 2u];
                 let c = sphere_motion[k + 3u];

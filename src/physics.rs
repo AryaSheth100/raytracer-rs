@@ -199,6 +199,8 @@ impl World {
         // A typical ball should feel ~20 cm wide; without balls, assume a
         // room about 14 m from corner to corner.
         let scale = if movable.len() >= 8 { movable[movable.len() / 2] / 0.2 } else { extent / 14.0 };
+        // A single model on show is treated as something the size of a hand.
+        let scale = if scene.static_tris() == 0 && !scene.props.is_empty() { extent / 0.8 } else { scale };
         Self { bodies, rigids: Vec::new(), held_rigid: None, scale: scale.max(1e-6), held: None }
     }
 

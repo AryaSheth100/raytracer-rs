@@ -506,7 +506,7 @@ impl ViewerApp {
         let indices: Vec<usize> = moved.iter().map(|m| m.0).collect();
         self.renderer.update_props(scene, &indices);
         let motion: Vec<_> =
-            moved.iter().filter_map(|&(i, now, before)| Some((self.renderer.prop_material(i)?, now, before))).collect();
+            moved.iter().filter_map(|&(i, now, before)| Some((self.renderer.prop_materials(i)?, now, before))).collect();
         self.temporal.set_prop_motion(&self.renderer.queue().clone(), &motion);
         self.scene_moved = true;
         self.logic.needs_reset = true;
