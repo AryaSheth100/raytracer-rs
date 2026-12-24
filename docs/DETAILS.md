@@ -342,6 +342,8 @@ When the denoiser is enabled (`F` or `--denoise atrous`) and temporal accumulati
 6. **Reflections slide.** A glossy reflection is not painted on: as the view turns by an angle θ, it moves over the surface. History on glossy metal and glass is therefore limited to as many frames as keep the reflected direction within half the reflection lobe (`slide` in `temporal.wgsl`; the first hit's roughness travels in the fraction of its mesh id).
 7. **Temporal anti-aliasing.** A pixel on an outline hits another surface every frame, so per-surface history never builds up there. A last pass (`resolve_taa`) averages the finished image instead: Catmull-Rom history lookup along the motion of the frontmost surface nearby, clamped to nearby colours.
 
+8. **Clear glass shows two things at once.** Picking reflection or refraction at random per ray makes glass grainy, and no filter can tell which neighbour shows what. In the interactive view the first clear-glass hit therefore traces both, each weighted by its Fresnel share, and the denoiser gets the equally weighted surface colour (`split_pass` in `pathtracer.wgsl`). Motion RMSE: Sports Car 0.046 → 0.041, Demo 0.033 → 0.031. Compiled in only for scenes with clear glass, where it costs about 10% on top of the extra rays; offline renders don't use it.
+
 Steps 6 and 7 together, as RMSE of the displayed image against 2048-spp frames of the same camera path (874×492, 1 spp/frame, fast orbit of about 2° per frame):
 
 | Scene | Before | After | On edges, before | after |

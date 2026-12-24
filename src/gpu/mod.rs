@@ -362,6 +362,19 @@ pub fn traversal_mode() -> TraversalMode {
     TraversalMode::from_u32(TRAVERSAL_MODE.load(Ordering::Relaxed))
 }
 
+thread_local! {
+    static SPLIT_GLASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `create` so that renderers it makes trace both the reflection and the view through
+/// clear glass while the interactive view is on (see `split_pass` in pathtracer.wgsl).
+pub fn with_split_glass<T>(create: impl FnOnce() -> T) -> T {
+    SPLIT_GLASS.with(|s| s.set(true));
+    let out = create();
+    SPLIT_GLASS.with(|s| s.set(false));
+    out
+}
+
 /// Select the kernel variant used by renderers created *after* this call. Diagnostics use
 /// this to isolate driver/compiler problems; normal code never needs to call it.
 ///
@@ -663,6 +676,12 @@ impl GpuRenderer {
                 SAMPLE_SEED.load(Ordering::Relaxed).wrapping_mul(0x9e37_79b9)
             ),
         );
+        // Costs about 10% wherever it is compiled in, so only where clear glass can be seen.
+        let clear = |m: &Material| matches!(m, Material::Dielectric { roughness, .. } if *roughness < 1e-3);
+        let split_glass = SPLIT_GLASS.with(|s| s.get())
+            && (scene.spheres.iter().any(|s| clear(&s.material))
+                || scene.tri_attribs.iter().any(|a| clear(&a.material)));
+        let shader_src = with_decl(&shader_src, &format!("const SPLIT_GLASS: bool = {split_glass};\n"));
         let has_fog = scene.fog.is_some();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pathtracer-wgsl"),

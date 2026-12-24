@@ -451,7 +451,9 @@ fn resolve_taa(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let p = y * params.width + x;
     let size = vec2<i32>(i32(params.width), i32(params.height));
-    let current = to_ycocg(taa_compress(temporal_accum[p].xyz));
+    var current = to_ycocg(taa_compress(temporal_accum[p].xyz));
+    var lowest = vec3<f32>(1e30);
+    var highest = vec3<f32>(-1e30);
 
     // Colours nearby, and the nearest surface nearby: outlines move with what is in front.
     var mean = vec3<f32>(0.0);
@@ -465,6 +467,10 @@ fn resolve_taa(@builtin(global_invocation_id) gid: vec3<u32>) {
             let c = to_ycocg(taa_compress(temporal_accum[qi].xyz));
             mean = mean + c;
             square = square + c * c;
+            if (dx != 0 || dy != 0) {
+                lowest = min(lowest, c);
+                highest = max(highest, c);
+            }
             let depth = raw_accum[qi * 3u + 1u].w;
             if (depth > 0.0 && depth < front_depth) {
                 front_depth = depth;
@@ -474,6 +480,12 @@ fn resolve_taa(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     mean = mean / 9.0;
     let spread = sqrt(max(square / 9.0 - mean * mean, vec3<f32>(0.0))) * TAA_SIGMA;
+
+    // Behind glass, single pixels stand out where a ray happened to bounce around inside.
+    let own_id = raw_accum[p * 3u + 2u].w;
+    if (abs(own_id - round(own_id)) > 0.25) {
+        current = clamp(current, lowest, highest);
+    }
 
     let front_dir = pixel_ray_dir_curr(u32(front.x), u32(front.y));
     var to_point = front_dir;

@@ -82,7 +82,7 @@ validation/             comparison with Mitsuba 3, convergence plots
 
 ## Known limits
 
-- Clear glass is grainy while the camera moves; it clears up within a second of standing still.
+- Clear glass still shows a little grain while the camera moves; it clears up within a second of standing still.
 - Focused light through glass (caustics) from small lamps takes many samples.
 - Browsers can't use the GPU's ray tracing cores yet, so big rooms render at a lower resolution there while moving.
 

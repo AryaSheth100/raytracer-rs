@@ -909,6 +909,18 @@ fn bsdf_is_delta(sp: SurfaceMat) -> bool {
     return false;
 }
 
+// Interactive view: seen directly (or in mirrors), clear glass shows both what is behind it
+// and what it reflects. Choosing one at random per ray makes it grainy, so such pixels trace
+// two paths, one for each, weighted by the share of light that takes it.
+const SPLIT_OFF: u32 = 0u;
+const SPLIT_REFRACT: u32 = 1u;
+const SPLIT_REFLECT: u32 = 2u;
+var<private> split_pass: u32 = 0u;
+var<private> split_share: f32 = 1.0;
+// Share of the light that was reflected at the split.
+var<private> split_mirrored: f32 = 0.0;
+var<private> split_happened: bool = false;
+
 fn bsdf_sample(
     sp: SurfaceMat,
     onb: Onb,
@@ -968,7 +980,15 @@ fn bsdf_sample(
 
         if (roughness < DELTA_ROUGHNESS) {
             let f_r = fresnel_dielectric(wo_l.z, eta_o, eta_i);
-            if (rand_f32(rng) < f_r) {
+            var reflects = rand_f32(rng) < f_r;
+            if (SPLIT_GLASS && split_pass != SPLIT_OFF) {
+                reflects = split_pass == SPLIT_REFLECT;
+                split_share = select(1.0 - f_r, f_r, reflects);
+                split_mirrored = f_r;
+                split_pass = SPLIT_OFF;
+                split_happened = true;
+            }
+            if (reflects) {
                 let wi_l = vec3<f32>(-wo_l.x, -wo_l.y, wo_l.z);
                 let pdf = max(f_r, 1e-8);
                 return BsdfSample(
@@ -1995,7 +2015,16 @@ fn trace_path(
             break;
         }
 
+        if (SPLIT_GLASS) {
+            if (aov_recorded) {
+                split_pass = SPLIT_OFF;
+            }
+            split_share = 1.0;
+        }
         let bs = bsdf_sample(sp, onb, front_face, wo, rng);
+        if (SPLIT_GLASS) {
+            throughput = throughput * split_share;
+        }
         if (bs.pdf <= 0.0) {
             break;
         }
@@ -2114,7 +2143,28 @@ fn main(
             // the path tracing itself (bindings, accumulation, ray counting).
             var tr = TraceResult(vec3<f32>(0.5), vec3<f32>(0.5), vec3<f32>(0.0, 1.0, 0.0), 1.0, 0.0);
             if (TRACE_IN_KERNEL) {
-                tr = trace_path(ray_origin, ray_dir, &rng, &local_rays, restir_active);
+                split_happened = false;
+                for (var pass_idx = 0u; pass_idx < 2u; pass_idx = pass_idx + 1u) {
+                    let split = SPLIT_GLASS && params.indirect_clamp > 0.0 && !restir_active;
+                    split_pass = select(SPLIT_OFF, SPLIT_REFRACT + pass_idx, split);
+                    let one = trace_path(ray_origin, ray_dir, &rng, &local_rays, restir_active);
+                    if (pass_idx == 0u) {
+                        tr = one;
+                    } else {
+                        // Guide the denoiser by the surface seen in the larger share, and mix
+                        // the colours like the light. Must not depend on noisy radiance.
+                        let radiance = tr.radiance + one.radiance;
+                        let albedo = mix(tr.albedo, one.albedo, split_mirrored);
+                        if (split_mirrored > 0.5) {
+                            tr = one;
+                        }
+                        tr.radiance = radiance;
+                        tr.albedo = albedo;
+                    }
+                    if (!SPLIT_GLASS || !split_happened) {
+                        break;
+                    }
+                }
             } else {
                 local_rays = local_rays + 1u;
             }

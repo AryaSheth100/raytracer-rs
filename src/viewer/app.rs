@@ -270,8 +270,9 @@ impl ViewerApp {
         height: u32,
         config: ViewerConfig,
     ) -> Result<Self, String> {
-        let mut renderer =
-            GpuRenderer::from_device(device, queue, adapter_name, scene, initial_camera, width, height)?;
+        let mut renderer = crate::gpu::with_split_glass(|| {
+            GpuRenderer::from_device(device, queue, adapter_name, scene, initial_camera, width, height)
+        })?;
         renderer.set_depth(config.max_depth);
         renderer.set_integrator(config.integrator);
         renderer.set_restir(config.restir);
